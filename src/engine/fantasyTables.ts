@@ -2398,7 +2398,7 @@ export function synthesizeProceduralCultures(
   return result;
 }
 
-interface ReligionSynthesisArchetype {
+export interface ReligionSynthesisArchetype {
   family: string;
   affinities: TerrainAffinity[];
   nameTemplates: string[];
@@ -2415,7 +2415,7 @@ interface ReligionSynthesisArchetype {
   zealousnessRange: [number, number];
 }
 
-const RELIGION_ARCHETYPES: ReligionSynthesisArchetype[] = [
+export const RELIGION_ARCHETYPES: ReligionSynthesisArchetype[] = [
   {
     family: 'Solar & Celestial Monotheism',
     affinities: ['temperate', 'arid'],
@@ -2699,6 +2699,130 @@ export function synthesizeProceduralReligions(
   }
 
   return result;
+}
+
+export const RELIGION_SYMBOL_POOL: string[] = Array.from(
+  new Set([
+    ...RELIGION_ARCHETYPES.flatMap((a) => a.symbols),
+    '⚜️',
+    '⚔️',
+    '🌙',
+    '⭐',
+    '🕯️',
+    '🕊️',
+    '⚒️',
+    '⚖️',
+    '🔱',
+    '🌿',
+    '🔥',
+    '☀️',
+    '✝️',
+    '☪️',
+    '✡️',
+    '☸️',
+    '👁️',
+    '🐍',
+    '🦁',
+    '🐉',
+    '🏛️',
+  ])
+);
+
+export const RELIGION_COLOR_PALETTE: string[] = Array.from(
+  new Set([
+    ...RELIGION_ARCHETYPES.flatMap((a) => a.colors),
+    '#EAB308',
+    '#D97706',
+    '#B45309',
+    '#0284C7',
+    '#0D9488',
+    '#16A34A',
+    '#15803D',
+    '#DC2626',
+    '#E11D48',
+    '#9333EA',
+    '#6366F1',
+    '#F97316',
+    '#64748B',
+  ])
+);
+
+export const ALL_RELIGION_TENETS: string[] = Array.from(
+  new Set([
+    ...RELIGION_ARCHETYPES.flatMap((a) => a.tenetsPool),
+    'Sacred Hospitality',
+    'Iconographic Devotion',
+    'Ecclesiastical Courts',
+    'Militant Orders',
+    'Scholastic Academies',
+    'Ancestral Veneration',
+    'Missionary Zeal',
+    'Toleration of Minorities',
+  ])
+);
+
+export function generateDraftReligionFromArchetype(
+  family?: string,
+  seedStr?: string,
+  excludeNames: Set<string> = new Set()
+): Omit<Religion, 'id'> {
+  const prng = new PRNG(seedStr || `rel_${Date.now()}_${Math.random()}`);
+  const arch =
+    (family && RELIGION_ARCHETYPES.find((a) => a.family === family)) ||
+    prng.pick(RELIGION_ARCHETYPES);
+
+  let candName = '';
+  for (let i = 0; i < 16; i++) {
+    const deityCore = prng.pick(arch.deityNames);
+    const shortDeity = deityCore.replace(/^The\s+/i, '');
+    const adj = prng.pick(RELIGION_ADJECTIVES);
+    const noun = prng.pick(RELIGION_NOUNS);
+    const attempt = prng
+      .pick(arch.nameTemplates)
+      .replace('{adj}', adj)
+      .replace('{noun}', noun)
+      .replace('{deity}', shortDeity);
+    if (!excludeNames.has(attempt.toLowerCase())) {
+      candName = attempt;
+      break;
+    }
+  }
+  if (!candName) {
+    candName = `${prng.pick(RELIGION_ADJECTIVES)} Covenant of ${prng.pick(RELIGION_NOUNS)}`;
+  }
+
+  const deityCore = prng.pick(arch.deityNames);
+  const deityTitle = prng.pick(arch.deityTitles);
+  const deity = `${deityCore}, ${deityTitle}`;
+  const sacredText = `${prng.pick(arch.sacredTextPrefixes)} ${prng.pick(arch.sacredTextNouns)}`;
+  const tenets = prngShuffle([...arch.tenetsPool], prng).slice(0, 3);
+  const familyRoot = arch.family.split(/[,\s]+/)[0] || 'Sacred';
+  const doctrine = `${familyRoot}, ${tenets.join(', ')}`;
+  const clergyTitle = prng.pick(arch.clergyTitles);
+  const pilgrimageRite = prng.pick(arch.pilgrimageRites);
+  const sacredMyth = prng
+    .pick(arch.mythTemplates)
+    .replace(/\{deity\}/g, deityCore)
+    .replace(/\{text\}/g, sacredText);
+  const symbol = prng.pick(arch.symbols);
+  const color = prng.pick(arch.colors);
+  const zealousness = prng.range(arch.zealousnessRange[0], arch.zealousnessRange[1]);
+
+  return {
+    name: candName,
+    deity,
+    doctrine,
+    sacredMyth,
+    holySiteBurgId: '',
+    symbol,
+    color,
+    theologyFamily: arch.family,
+    clergyTitle,
+    sacredText,
+    pilgrimageRite,
+    tenets,
+    zealousness,
+  };
 }
 
 function prngShuffle<T>(arr: T[], prng: PRNG): T[] {

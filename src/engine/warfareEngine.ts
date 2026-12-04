@@ -35,6 +35,7 @@ import {
   reconcileFeudalHierarchy,
   transferHoldingSovereignty,
   setRealmTruce,
+  adjustRealmWarExhaustion,
 } from './feudalEngine';
 import { computeArmyMarchPath, reverseArmyWaypoints } from './armyPathfinding';
 import {
@@ -48,7 +49,7 @@ import { getPrestigeRank, getStatusTraitMechanics } from './characterStandingEng
 import { globalModRegistry } from './modSystem/registryManager';
 import { collectAllCharacterTraits, grantCharacterTrait } from './v17TraitDB';
 import { recordCharacterMemory, maybeAwardEpithet } from './personalityEngine';
-
+import { recordRealmJournalEntry, recordRealmBudgetExtra } from './economyEngine';
 export function getActiveRegimentDefinitions(): Record<string, RegimentDefinition> {
   const reg = globalModRegistry.getRegistry<RegimentDefinition & { id: string }>('units');
   if (reg.size() === 0) return REGIMENT_DEFINITIONS;
@@ -249,6 +250,15 @@ export function recruitNonLevyTroops(
 
   if (useCrownFisc && realm) {
     realm.treasury = Math.round((treasury - finalGoldCost) * 10) / 10;
+    recordRealmBudgetExtra(realm, world, 'militaryCapex', finalGoldCost);
+    recordRealmJournalEntry(realm, world, {
+      statementScope: 'Investing',
+      debitAccount: 'Standing Forces & Chartered Fleet',
+      creditAccount: 'Crown Fisc Cash Vault',
+      amount: finalGoldCost,
+      memo: `Raised ${count} ${category} regiment`,
+      counterparty: ruler.name,
+    });
   } else {
     ruler.treasury = Math.round((treasury - finalGoldCost) * 10) / 10;
   }
@@ -372,6 +382,15 @@ export function hireMercenaryCompany(
 
   if (useCrownFisc && realm) {
     realm.treasury = Math.round((treasury - effectiveCost) * 10) / 10;
+    recordRealmBudgetExtra(realm, world, 'militaryCapex', effectiveCost);
+    recordRealmJournalEntry(realm, world, {
+      statementScope: 'Investing',
+      debitAccount: 'Standing Forces & Chartered Fleet',
+      creditAccount: 'Crown Fisc Cash Vault',
+      amount: effectiveCost,
+      memo: `Mercenary charter: ${company.name} (+${company.troops} ${company.category})`,
+      counterparty: company.name,
+    });
   } else {
     ruler.treasury = Math.round((treasury - effectiveCost) * 10) / 10;
   }
@@ -746,6 +765,12 @@ export function resolveTacticalFieldBattle(
   if (defRealm?.budget && defRealm.budget.bankruptcyUntilYear > world.currentYear) {
     defenderPower *= 0.75;
   }
+  if ((atkRealm?.warExhaustion || 0) > 15) {
+    attackerPower *= 1 - Math.min(0.25, ((atkRealm!.warExhaustion || 0) - 15) * 0.003);
+  }
+  if ((defRealm?.warExhaustion || 0) > 15) {
+    defenderPower *= 1 - Math.min(0.25, ((defRealm!.warExhaustion || 0) - 15) * 0.003);
+  }
 
   const activeWar = (world.activeWars || []).find(
     (war) =>
@@ -830,6 +855,15 @@ export function resolveTacticalFieldBattle(
   }
   army.strength = Math.max(20, totalAtkCount - attackerCasualties);
 
+  if (atkRealmId) {
+    const atkBattleExh = 1.2 + atkLossRatio * 5.5 + (attackerWon ? 0 : 1.4);
+    adjustRealmWarExhaustion(atkRealmId, atkBattleExh, world);
+  }
+  if (defRealmId) {
+    const defBattleExh = 1.0 + defLossRatio * 5.0 + (attackerWon ? 1.5 : 0);
+    adjustRealmWarExhaustion(defRealmId, defBattleExh, world);
+  }
+
   // Personality Warping: Compassionate stress on forage, Sadistic plunder, Greedy skim
   let lootedOrSurrenderOutcome: string | undefined;
   let plunderedGold = 0;
@@ -852,8 +886,30 @@ export function resolveTacticalFieldBattle(
       if (skim > 0) {
         attackerCommander.treasury = (attackerCommander.treasury || 0) + skim;
         plunderedGold -= skim;
+        // Non-cash: commander's privy purse, not the Crown Fisc.
+        if (atkRealm) {
+          recordRealmJournalEntry(atkRealm, world, {
+            statementScope: 'Financing',
+            debitAccount: 'Sovereign Privy Purse',
+            creditAccount: 'Paid-In Royal Privy Capital Equity',
+            amount: skim,
+            memo: `Commander skim of ${targetHolding.name} plunder (non-cash)`,
+            counterparty: attackerCommander.name,
+          });
+        }
       }
-      if (atkRealm?.treasury !== undefined) atkRealm.treasury += plunderedGold;
+      if (atkRealm?.treasury !== undefined && plunderedGold > 0) {
+        atkRealm.treasury += plunderedGold;
+        recordRealmBudgetExtra(atkRealm, world, 'plunderAndIndemnityIncome', plunderedGold);
+        recordRealmJournalEntry(atkRealm, world, {
+          statementScope: 'Operating',
+          debitAccount: 'Crown Fisc Cash Vault',
+          creditAccount: 'War Plunder & Requisitions Revenue',
+          amount: plunderedGold,
+          memo: `Plunder of ${targetHolding.name}`,
+          counterparty: attackerCommander.name,
+        });
+      }
     }
   }
 
@@ -1247,7 +1303,8 @@ export class SiegeAndPeaceEngine {
       description: `The host has encircled ${holding.name}. Trenches and palisades erected as the investment begins.`,
       primaryActorId: siege.attackerCommanderId,
       secondaryActorId: defenderLeader.id,
-      realmId: holding.provinceId,
+      realmId: w.provinces?.find((p) => p.id === holding.provinceId)?.realmId
+        ?? w.burgs?.find((b) => b.id === holding.id || `holding_${b.id}` === holding.id)?.stateId,
     });
 
     return siege;
@@ -1396,7 +1453,8 @@ export class SiegeAndPeaceEngine {
 
     if (attacker) {
       attacker.prestige = (attacker.prestige || 100) + 120;
-      attacker.battlesWon = (attacker.battlesWon || 0) + 1;
+      // W1 FIX: resolvePostBattleCharacterEvolution already increments
+      // battlesFought + battlesWon. The manual bump double-counted victories.
       resolvePostBattleCharacterEvolution({
         commander: attacker,
         enemyRealmId: defender?.realmId,
@@ -1452,20 +1510,24 @@ export class SiegeAndPeaceEngine {
     const siegeAtkLosses = Math.round((siege.maxGarrison || 120) * 0.12);
     const siegeDefLosses = siege.maxGarrison || 120;
     const siegeCivLosses = conductReport?.civilianCasualties || 0;
+    const siegeFallTitle =
+      conductReport?.conductTier === 'Brutal Sack & Atrocities'
+        ? `Sacked & Ravaged: ${holding.name}`
+        : conductReport?.conductTier === 'Unchecked Pillaging'
+        ? `Pillaged: ${holding.name}`
+        : `Occupied: ${holding.name}`;
+    const siegeFallSummary = `The ramparts of ${holding.name} fell after ${siege.monthsActive} months of siege to ${attacker?.name || 'the besieger'}.${conductText}`;
+
     w.history.unshift({
       id: generateUniqueId('hist_siege_fall'),
       year: w.currentYear,
-      title:
-        conductReport?.conductTier === 'Brutal Sack & Atrocities'
-          ? `Sacked & Ravaged: ${holding.name}`
-          : conductReport?.conductTier === 'Unchecked Pillaging'
-          ? `Pillaged: ${holding.name}`
-          : `Occupied: ${holding.name}`,
+      title: siegeFallTitle,
       category: 'War & Conquest',
-      description: `The ramparts of ${holding.name} fell after ${siege.monthsActive} months of siege to ${attacker?.name || 'the besieger'}.${conductText}`,
+      description: siegeFallSummary,
       primaryActorId: attacker?.id,
       secondaryActorId: defender?.id,
-      realmId: holding.provinceId,
+      // W4 FIX: was holding.provinceId (a province ID in a realmId field)
+      realmId: occupierRealmId,
       meta: {
         attackerLosses: siegeAtkLosses,
         defenderLosses: siegeDefLosses,
@@ -1473,7 +1535,6 @@ export class SiegeAndPeaceEngine {
         totalCasualties: siegeAtkLosses + siegeDefLosses + siegeCivLosses,
       },
     });
-
     // RECOMPUTE WAR SCORE DYNAMICALLY FROM ALL OCCUPIED HOLDINGS, PROVINCES & BATTLES
     const activeWar = (w.activeWars || []).find(
       (war) =>
@@ -1481,7 +1542,21 @@ export class SiegeAndPeaceEngine {
         (war.attackerLeaderId === attacker?.id && war.defenderLeaderId === defender?.id) ||
         (war.attackerLeaderId === defender?.id && war.defenderLeaderId === attacker?.id)
     );
-
+        // W3 FIX: siege falls were absent from the campaign record while their
+    // casualties WERE counted by era clustering. Add casualties + dispatch.
+    // battlesFought is deliberately NOT bumped — it counts pitched battles only.
+    if (activeWar) {
+      const warChronicleEv = w.history.find((ev) => ev.warRecord?.warId === activeWar.id);
+      if (warChronicleEv?.warRecord) {
+        warChronicleEv.warRecord.totalCasualties +=
+          siegeAtkLosses + siegeDefLosses + siegeCivLosses;
+        warChronicleEv.warRecord.chapters.push({
+          year: w.currentYear,
+          title: siegeFallTitle,
+          summary: siegeFallSummary,
+        });
+      }
+    }
     const siegeProv = w.provinces?.find((p) => p.id === holding.provinceId);
     const sx = matchingBurg?.x ?? siegeProv?.capitalX ?? army.targetX;
     const sy = matchingBurg?.y ?? siegeProv?.capitalY ?? army.targetY;
@@ -1665,6 +1740,12 @@ export class SiegeAndPeaceEngine {
     const cbMultiplier = Math.max(1, activeWar?.casusBellis?.length || 1);
     const victorRealm = w.realms?.find((r) => r.rulerId === resolvedVictor.id || r.id === resolvedVictor.realmId);
     const loserRealm = resolvedLoser ? w.realms?.find((r) => r.rulerId === resolvedLoser.id || r.id === resolvedLoser.realmId) : undefined;
+    if (loserRealm) {
+      const curY = w.currentYear || 1042;
+      loserRealm.lastConqueredYear = curY;
+      loserRealm.recentlyConqueredUntilYear = Math.max(loserRealm.recentlyConqueredUntilYear || 0, curY + 10);
+      adjustRealmWarExhaustion(loserRealm.id, 4 * cbMultiplier, w);
+    }
     const loserPurse = loserRealm?.treasury !== undefined ? loserRealm.treasury : (resolvedLoser?.treasury || 0);
     const indemnity = resolvedLoser
       ? Math.round(Math.min(Math.max(0, loserPurse), 80 * cbMultiplier) * 10) / 10
@@ -1685,6 +1766,38 @@ export class SiegeAndPeaceEngine {
         loserRealm.treasury = Math.max(0, Math.round((loserRealm.treasury - indemnity) * 10) / 10);
       } else {
         resolvedLoser.treasury = Math.max(0, Math.round(((resolvedLoser.treasury || 0) - indemnity) * 10) / 10);
+      }
+            if (victorRealm && crownShare > 0) {
+        recordRealmBudgetExtra(victorRealm, w, 'plunderAndIndemnityIncome', crownShare);
+        recordRealmJournalEntry(victorRealm, w, {
+          statementScope: 'Operating',
+          debitAccount: 'Crown Fisc Cash Vault',
+          creditAccount: 'War Indemnity Receipts',
+          amount: crownShare,
+          memo: `Treaty of ${contestedHolding.name} indemnity received`,
+          counterparty: resolvedLoser.name,
+        });
+      }
+      if (greedySkim > 0 && victorRealm) {
+        recordRealmJournalEntry(victorRealm, w, {
+          statementScope: 'Financing',
+          debitAccount: 'Sovereign Privy Purse',
+          creditAccount: 'Paid-In Royal Privy Capital Equity',
+          amount: greedySkim,
+          memo: 'Victor skim of war indemnity (non-cash)',
+          counterparty: resolvedVictor.name,
+        });
+      }
+      if (loserRealm) {
+        recordRealmBudgetExtra(loserRealm, w, 'indemnityPaid', indemnity);
+        recordRealmJournalEntry(loserRealm, w, {
+          statementScope: 'Operating',
+          debitAccount: 'War Indemnity Expense',
+          creditAccount: 'Crown Fisc Cash Vault',
+          amount: indemnity,
+          memo: `Treaty of ${contestedHolding.name} indemnity paid`,
+          counterparty: resolvedVictor.name,
+        });
       }
     }
 
@@ -1998,6 +2111,19 @@ export function applyWarConductAndPopulationCasualties(params: {
       : Math.round(settlementWealth * plunderRate);
   if (plunderedGold > 0 && commander) {
     commander.treasury = Math.round((commander.treasury || 0) + plunderedGold);
+    // Non-cash disclosure: all conduct plunder goes to the commander's privy
+    // purse, never the Crown Fisc. Exclude from any cash-tie assertion.
+    const plunderRealm = w.realms?.find((r) => r.id === (commander.realmId || army.realmId));
+    if (plunderRealm) {
+      recordRealmJournalEntry(plunderRealm, w, {
+        statementScope: 'Financing',
+        debitAccount: 'Sovereign Privy Purse',
+        creditAccount: 'Paid-In Royal Privy Capital Equity',
+        amount: plunderedGold,
+        memo: `${conductTier} at ${burg.name} — commander's purse (non-cash)`,
+        counterparty: commander.name,
+      });
+    }
   }
 
   // Commander & Sovereign reputation, tyranny, and opinion consequences

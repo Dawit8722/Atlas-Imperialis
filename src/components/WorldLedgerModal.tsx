@@ -20,6 +20,7 @@ import {
   RotateCcw,
   ExternalLink,
   Landmark,
+  Flame,
 } from 'lucide-react';
 import type {
   WorldState,
@@ -90,6 +91,7 @@ export interface WorldLedgerModalProps {
   onSelectCommodity: (commodity: CommodityType, producerBurg?: Burg) => void;
   onCenterPoint: (x: number, y: number, zoom?: number) => void;
   onOpenGovernance?: () => void;
+  onOpenReligionBuilder?: (religionKey?: string) => void;
 }
 
 interface BookMeta {
@@ -194,6 +196,7 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
   onSelectCommodity,
   onCenterPoint,
   onOpenGovernance,
+  onOpenReligionBuilder,
 }) => {
   const [activeBook, setActiveBook] = useState<LedgerBookId>(initialBook);
   const [searchQuery, setSearchQuery] = useState('');
@@ -2332,6 +2335,21 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
         { label: 'Total Settlements', value: fmtNum(filtered.reduce((s, c) => s + c.burgCount, 0)) },
       ];
     } else {
+      if (onOpenReligionBuilder) {
+        extraHeaderNode = (
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onOpenReligionBuilder();
+            }}
+            className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-600/20 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-600/30 transition-colors cursor-pointer"
+          >
+            <Flame className="h-3.5 w-3.5 text-amber-300 shrink-0" />
+            <span>Open Religion Builder</span>
+          </button>
+        );
+      }
       const filtered = religionRows.filter((rel) => !q || `${rel.name} ${rel.deity} ${rel.family} ${rel.holySiteName} ${rel.sacredText}`.toLowerCase().includes(q));
       columns = [
         { key: 'name', label: 'Faith', sortValue: (r) => r.name, render: (r) => <div className="flex items-center gap-2"><span className="h-2.5 w-2.5 rounded-xs shrink-0" style={{ backgroundColor: r.religion.color }} /><div><div className="text-stone-100 font-medium">{r.name}</div><div className="text-[11px] text-stone-400">{r.family}</div></div></div> },
@@ -2349,7 +2367,13 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
         { label: 'Average Zealousness', value: fmtFloat(filtered.length > 0 ? filtered.reduce((s, r) => s + r.zealousness, 0) / filtered.length : 0, 0) },
       ];
       onRowClick = (r) => {
-        if (r.holyBurg) { onSelectBurg(r.holyBurg); onClose(); }
+        if (onOpenReligionBuilder) {
+          onClose();
+          onOpenReligionBuilder(r.religion.id);
+        } else if (r.holyBurg) {
+          onSelectBurg(r.holyBurg);
+          onClose();
+        }
       };
     }
   } else if (activeBook === 'justice') {

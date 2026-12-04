@@ -8,6 +8,7 @@ import {
   LoreEntity,
   Point2D,
   Realm,
+  Religion,
   RouteClassification,
   TitleTier,
   WorldState,
@@ -925,9 +926,57 @@ export function updateCulture(
 export interface ReligionEditPatch {
   name?: string;
   deity?: string;
+  theologyFamily?: string;
   clergyTitle?: string;
+  sacredText?: string;
+  pilgrimageRite?: string;
+  doctrine?: string;
+  sacredMyth?: string;
+  holySiteBurgId?: string;
   symbol?: string;
   color?: string;
+  tenets?: string[];
+  zealousness?: number;
+}
+
+function syncReligionLoreEntry(next: WorldState, religion: Religion, prevName?: string): void {
+  if (!next.loreEntities) next.loreEntities = [];
+  const holyBurg = (next.burgs || []).find((b) => b.id === religion.holySiteBurgId);
+  const holySiteName = holyBurg?.name || 'Uncharted Sanctuary';
+  const loreId = `lore_${religion.id}`;
+  const prevLower = (prevName || religion.name).trim().toLowerCase();
+
+  const summary = `${religion.theologyFamily || 'Sacred Tradition'} devoted to ${religion.deity}. ${religion.doctrine}.`;
+  const details = [
+    `- **Theological Tradition**: ${religion.theologyFamily || 'Orthodox Liturgical Faith'}`,
+    `- **Supreme Deity / Principle**: ${religion.deity}`,
+    `- **High Clergy Title**: ${religion.clergyTitle || 'High Prelate'}`,
+    `- **Sacred Scripture**: ${religion.sacredText || 'Sacred Canon'}`,
+    `- **Core Tenets**: ${(religion.tenets || []).join(' · ') || religion.doctrine}`,
+    `- **Sacred Seat / Holy Site**: ${holySiteName}`,
+    `- **Pilgrimage Rite**: ${religion.pilgrimageRite || 'Seasonal Devotional Pilgrimage'}`,
+    `- **Doctrine & Zealousness**: ${religion.doctrine} (Zeal ${Math.round(religion.zealousness ?? 55)}/100)`,
+  ];
+  const body_markdown = `${details.join('\n')}${religion.sacredMyth ? `\n\n### Sacred Founding Myth\n${religion.sacredMyth}` : ''}`;
+
+  const existing = next.loreEntities.find(
+    (l) => l.id === loreId || (l.category === 'Religions & Pantheons' && l.name.trim().toLowerCase() === prevLower)
+  );
+  if (existing) {
+    existing.name = religion.name;
+    existing.summary = summary;
+    existing.body_markdown = body_markdown;
+    existing.tags = ['Religion', religion.theologyFamily || 'Theology'];
+  } else {
+    next.loreEntities.push({
+      id: loreId,
+      name: religion.name,
+      category: 'Religions & Pantheons',
+      summary,
+      body_markdown,
+      tags: ['Religion', religion.theologyFamily || 'Theology'],
+    });
+  }
 }
 
 export function updateReligion(
@@ -948,9 +997,30 @@ export function updateReligion(
   if (religion) {
     religion.name = nextName;
     if (patch.deity !== undefined && patch.deity.trim()) religion.deity = patch.deity.trim();
+    if (patch.theologyFamily !== undefined && patch.theologyFamily.trim()) {
+      religion.theologyFamily = patch.theologyFamily.trim();
+    }
     if (patch.clergyTitle !== undefined && patch.clergyTitle.trim()) religion.clergyTitle = patch.clergyTitle.trim();
+    if (patch.sacredText !== undefined) religion.sacredText = patch.sacredText.trim() || undefined;
+    if (patch.pilgrimageRite !== undefined) religion.pilgrimageRite = patch.pilgrimageRite.trim() || undefined;
+    if (patch.sacredMyth !== undefined && patch.sacredMyth.trim()) religion.sacredMyth = patch.sacredMyth.trim();
+    if (patch.holySiteBurgId !== undefined) religion.holySiteBurgId = patch.holySiteBurgId;
     if (patch.symbol !== undefined && patch.symbol.trim()) religion.symbol = patch.symbol.trim();
     if (patch.color !== undefined) religion.color = patch.color;
+    if (patch.tenets !== undefined) {
+      religion.tenets = patch.tenets.map((t) => t.trim()).filter(Boolean);
+    }
+    if (patch.doctrine !== undefined && patch.doctrine.trim()) {
+      religion.doctrine = patch.doctrine.trim();
+    } else if (patch.tenets !== undefined || patch.theologyFamily !== undefined) {
+      const famRoot = (religion.theologyFamily || 'Sacred').split(/[,\s]+/)[0] || 'Sacred';
+      const tenetList = religion.tenets || [];
+      religion.doctrine = tenetList.length > 0 ? `${famRoot}, ${tenetList.join(', ')}` : famRoot;
+    }
+    if (patch.zealousness !== undefined && Number.isFinite(patch.zealousness)) {
+      religion.zealousness = Math.max(0, Math.min(100, Math.round(patch.zealousness)));
+    }
+    syncReligionLoreEntry(next, religion, prevName);
   }
 
   if (nextName !== prevName) {
@@ -972,6 +1042,152 @@ export function updateReligion(
   }
 
   next.paintRevision = (next.paintRevision || 0) + 1;
+  next.territoryRevision = (next.territoryRevision || 0) + 1;
+  return next;
+}
+
+export function createReligion(
+  world: WorldState,
+  input: Omit<Religion, 'id'> & {
+    assignRealmIds?: string[];
+    assignCountyIds?: string[];
+    cascadeRealmCounties?: boolean;
+  }
+): { world: WorldState; religion: Religion } {
+  const next = cloneWorldState(world);
+  if (!next.religions) next.religions = [];
+
+  const baseName = (input.name || 'New Sacred Faith').trim();
+  const existingNames = new Set(next.religions.map((r) => r.name.trim().toLowerCase()));
+  let uniqueName = baseName;
+  let suffix = 2;
+  while (existingNames.has(uniqueName.toLowerCase())) {
+    uniqueName = `${baseName} (${suffix++})`;
+  }
+
+  let maxIdx = next.religions.length;
+  for (const r of next.religions) {
+    const m = /^religion_(\d+)$/.exec(r.id);
+    if (m) maxIdx = Math.max(maxIdx, parseInt(m[1], 10));
+  }
+  const newId = `religion_${maxIdx + 1}_${Date.now().toString(36)}`;
+  const tenets = (input.tenets || []).map((t) => t.trim()).filter(Boolean);
+  const famRoot = (input.theologyFamily || 'Sacred').split(/[,\s]+/)[0] || 'Sacred';
+  const doctrine =
+    (input.doctrine || '').trim() ||
+    (tenets.length > 0 ? `${famRoot}, ${tenets.join(', ')}` : `${famRoot} Tradition`);
+
+  const created: Religion = {
+    id: newId,
+    name: uniqueName,
+    deity: (input.deity || 'The Eternal Sovereign').trim(),
+    doctrine,
+    sacredMyth:
+      (input.sacredMyth || '').trim() ||
+      `First revealed when sacred law was inscribed upon stone for the faithful of ${uniqueName}.`,
+    holySiteBurgId: input.holySiteBurgId || '',
+    symbol: (input.symbol || '☀️').trim(),
+    color: input.color || '#EAB308',
+    theologyFamily: (input.theologyFamily || 'Custom Tradition').trim(),
+    clergyTitle: (input.clergyTitle || 'High Prelate').trim(),
+    sacredText: (input.sacredText || `Codex of ${uniqueName}`).trim(),
+    pilgrimageRite: (input.pilgrimageRite || 'Annual Pilgrimage to the Mother Sanctuary').trim(),
+    tenets,
+    zealousness: Math.max(0, Math.min(100, Math.round(input.zealousness ?? 55))),
+  };
+
+  next.religions.push(created);
+  syncReligionLoreEntry(next, created);
+
+  if (input.assignRealmIds?.length || input.assignCountyIds?.length) {
+    const realmSet = new Set(input.assignRealmIds || []);
+    const countySet = new Set(input.assignCountyIds || []);
+    for (const r of next.realms || []) {
+      if (realmSet.has(r.id)) {
+        r.religion = created.name;
+      }
+    }
+    for (const c of next.counties || []) {
+      if (countySet.has(c.id) || (input.cascadeRealmCounties !== false && realmSet.has(c.realmId))) {
+        c.religion = created.name;
+      }
+    }
+  }
+
+  next.paintRevision = (next.paintRevision || 0) + 1;
+  next.territoryRevision = (next.territoryRevision || 0) + 1;
+  return { world: next, religion: created };
+}
+
+export function deleteReligion(
+  world: WorldState,
+  religionIdOrName: string,
+  replacementReligionName?: string
+): WorldState {
+  const next = cloneWorldState(world);
+  const list = next.religions || [];
+  if (list.length <= 1) return next;
+
+  const key = religionIdOrName.trim();
+  const idx = list.findIndex((r) => r.id === key || r.name.toLowerCase() === key.toLowerCase());
+  if (idx === -1) return next;
+
+  const [removed] = list.splice(idx, 1);
+  const fallback =
+    (replacementReligionName && list.find((r) => r.name === replacementReligionName)?.name) ||
+    list[0].name;
+  const removedLower = removed.name.trim().toLowerCase();
+
+  for (const r of next.realms || []) {
+    if ((r.religion || '').trim().toLowerCase() === removedLower) r.religion = fallback;
+  }
+  for (const c of next.counties || []) {
+    if ((c.religion || '').trim().toLowerCase() === removedLower) c.religion = fallback;
+  }
+  if (next.loreEntities) {
+    next.loreEntities = next.loreEntities.filter(
+      (l) => l.id !== `lore_${removed.id}` && l.name.trim().toLowerCase() !== removedLower
+    );
+  }
+
+  next.paintRevision = (next.paintRevision || 0) + 1;
+  next.territoryRevision = (next.territoryRevision || 0) + 1;
+  return next;
+}
+
+export function assignReligionToTerritories(
+  world: WorldState,
+  religionNameOrId: string,
+  options: {
+    realmIds?: string[];
+    countyIds?: string[];
+    cascadeRealmCounties?: boolean;
+  }
+): WorldState {
+  const next = cloneWorldState(world);
+  const targetRel = (next.religions || []).find(
+    (r) => r.id === religionNameOrId || r.name.toLowerCase() === religionNameOrId.trim().toLowerCase()
+  );
+  const resolvedName = targetRel?.name || religionNameOrId.trim();
+  if (!resolvedName) return next;
+
+  const realmSet = new Set(options.realmIds || []);
+  const countySet = new Set(options.countyIds || []);
+  const cascade = options.cascadeRealmCounties !== false;
+
+  for (const r of next.realms || []) {
+    if (realmSet.has(r.id)) {
+      r.religion = resolvedName;
+    }
+  }
+  for (const c of next.counties || []) {
+    if (countySet.has(c.id) || (cascade && realmSet.has(c.realmId))) {
+      c.religion = resolvedName;
+    }
+  }
+
+  next.paintRevision = (next.paintRevision || 0) + 1;
+  next.territoryRevision = (next.territoryRevision || 0) + 1;
   return next;
 }
 

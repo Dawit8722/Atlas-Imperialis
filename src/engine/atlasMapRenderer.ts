@@ -1551,6 +1551,33 @@ export function renderAtlasMap(
         }
       }
 
+      if (activeMapMode === 'religious') {
+        const realmReligionById = new Map(realms.map((r) => [r.id, r.religion]));
+        for (const county of counties) {
+          const cRel = county.religion?.trim();
+          if (!cRel) continue;
+          const parentRel = county.realmId ? realmReligionById.get(county.realmId)?.trim() : undefined;
+          if (parentRel && parentRel.toLowerCase() === cRel.toLowerCase()) continue;
+          const cHex = styleColorForTheme(religionColorMap.get(cRel) || hashColor(cRel), theme);
+          const { loops, boundaryFallbackRegions } = traceMergedGroupLoops(
+            mesh,
+            (r) => elevation[r] >= seaLevel && regionCountyMap.get(r)?.id === county.id,
+            width,
+            height,
+            1
+          );
+          if (loops.length > 0 || boundaryFallbackRegions.length > 0) {
+            drawMergedLoops(
+              ctx,
+              mesh,
+              loops,
+              boundaryFallbackRegions,
+              hexToRgba(cHex, 0.58 * theme.politicalAlphaScale)
+            );
+          }
+        }
+      }
+
       const borderZoom = options.zoomLevel || 1.0;
       if (options.activeLayers.feudal) {
         // On Macro zoom (<1.25x): render subtle borders for vassal Duchies only (Crown Duchy border stays hidden unless selected);
@@ -2446,6 +2473,31 @@ export function renderAtlasMap(
             strength: isCapital ? 'medium' : 'soft',
           });
         }
+      }
+      ctx.restore();
+    }
+
+    if (activeMapMode === 'religious' && (options.religions || []).length > 0) {
+      ctx.save();
+      const burgMap = new Map(burgs.map((b) => [b.id, b]));
+      for (const rel of options.religions || []) {
+        if (!rel.holySiteBurgId) continue;
+        const hb = burgMap.get(rel.holySiteBurgId);
+        if (!hb) continue;
+        const ringR = 11 / Math.pow(Math.max(0.85, z), 0.35);
+        ctx.beginPath();
+        ctx.arc(hb.x, hb.y, ringR, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(254, 243, 199, 0.28)';
+        ctx.fill();
+        ctx.lineWidth = Math.max(0.9, 1.4 / Math.max(0.85, z));
+        ctx.strokeStyle = rel.color || '#f59e0b';
+        ctx.stroke();
+
+        ctx.font = `${Math.round(ringR * 0.95)}px "Plus Jakarta Sans", sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#fef3c7';
+        ctx.fillText(rel.symbol || '✦', hb.x, hb.y - ringR - 5 / Math.max(0.85, z));
       }
       ctx.restore();
     }

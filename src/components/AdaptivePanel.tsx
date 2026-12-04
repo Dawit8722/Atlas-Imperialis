@@ -230,6 +230,7 @@ export interface AdaptivePanelProps {
   selectionFocus?: SelectionFocus;
   onSelectionFocusChange?: (focus: SelectionFocus) => void;
   onOpenHeraldryStudio?: (target: { kind: 'realm' | 'county' | 'burg' | 'character' | 'house'; id: string; label: string; initialCoatOfArms?: CoatOfArmsData }) => void;
+  onOpenReligionBuilder?: (religionKey?: string) => void;
 }
 
 // ==========================================
@@ -413,6 +414,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
   selectionFocus,
   onSelectionFocusChange,
   onOpenHeraldryStudio,
+  onOpenReligionBuilder,
 }) => {
   // Mode selection state
   const [panelMode, setPanelMode] = useState<AdaptivePanelMode>(() => {
@@ -1415,8 +1417,14 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                     </h2>
                   </div>
                   <p className="text-xs text-stone-400 truncate mt-0.5">
-                    Tradition: {county.tradition || 'Feudal Law'} · {realm.name}
+                    Tradition: {county.tradition || 'Feudal Law'} · {county.religion || realm.religion} · {realm.name}
                   </p>
+                  {(county.ancientKingdomName || county.deJureDuchyName) && (
+                    <p className="text-[11px] text-amber-300/80 truncate">
+                      De Jure: {county.deJureDuchyName ? `${county.deJureDuchyName}, ` : ''}
+                      {county.ancientKingdomName}
+                    </p>
+                  )}
                 </div>
               </div>
             ) : (
@@ -1818,6 +1826,16 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                       >
                         <Palette className="w-3 h-3" />
                         Edit Arms
+                      </button>
+                    )}
+                    {onOpenReligionBuilder && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenReligionBuilder(county.religion || realm.religion)}
+                        className="px-2.5 py-1.5 rounded bg-stone-800 hover:bg-stone-700 border border-stone-700 text-amber-300 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                      >
+                        <Flame className="w-3 h-3" />
+                        Edit Faith
                       </button>
                     )}
                     <button
@@ -2602,27 +2620,39 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                                 Faith · {relObj?.clergyTitle || 'High Clergy'} {relObj?.symbol || ''}
                               </div>
                               {isBuilderMode && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    if (editingPolityCard === 'religion') {
-                                      setEditingPolityCard(null);
-                                    } else {
-                                      setDraftReligion({
-                                        name: relObj?.name || realm.religion,
-                                        deity: relObj?.deity || '',
-                                        clergyTitle: relObj?.clergyTitle || '',
-                                        symbol: relObj?.symbol || '',
-                                        color: relObj?.color || '#f59e0b',
-                                      });
-                                      setEditingPolityCard('religion');
-                                    }
-                                  }}
-                                  title="Edit Religion Name & Clergy"
-                                  className="p-0.5 text-stone-400 hover:text-amber-300 cursor-pointer"
-                                >
-                                  <Pencil className="w-3 h-3" />
-                                </button>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  {onOpenReligionBuilder && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onOpenReligionBuilder(realm.religion)}
+                                      title="Open Religion Builder"
+                                      className="p-0.5 text-stone-400 hover:text-amber-300 cursor-pointer"
+                                    >
+                                      <Flame className="w-3 h-3" />
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (editingPolityCard === 'religion') {
+                                        setEditingPolityCard(null);
+                                      } else {
+                                        setDraftReligion({
+                                          name: relObj?.name || realm.religion,
+                                          deity: relObj?.deity || '',
+                                          clergyTitle: relObj?.clergyTitle || '',
+                                          symbol: relObj?.symbol || '',
+                                          color: relObj?.color || '#f59e0b',
+                                        });
+                                        setEditingPolityCard('religion');
+                                      }
+                                    }}
+                                    title="Edit Religion Name & Clergy"
+                                    className="p-0.5 text-stone-400 hover:text-amber-300 cursor-pointer"
+                                  >
+                                    <Pencil className="w-3 h-3" />
+                                  </button>
+                                </div>
                               )}
                             </div>
                             {isBuilderMode && editingPolityCard === 'religion' ? (
@@ -2711,6 +2741,21 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                       </div>
                     );
                   })()}
+
+                  {((realm.warExhaustion || 0) >= 5 || (realm.pacificationPenaltyUntilYear || 0) >= world.currentYear) && (
+                    <div className="px-3 py-2 rounded-lg bg-rose-950/35 border border-rose-500/25 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      {(realm.warExhaustion || 0) >= 5 && (
+                        <span className="font-mono tabular-nums text-rose-300 font-medium">
+                          War Exhaustion: {Math.round(realm.warExhaustion || 0)}%
+                        </span>
+                      )}
+                      {(realm.pacificationPenaltyUntilYear || 0) >= world.currentYear && (
+                        <span className="text-amber-300/90 font-mono tabular-nums">
+                          Occupation Strain until {realm.pacificationPenaltyUntilYear}
+                        </span>
+                      )}
+                    </div>
+                  )}
 
                   {/* Realm Demographics Card */}
                   <div className="p-3.5 rounded-lg bg-stone-900/50 border border-white/[0.08] space-y-2.5">
@@ -6802,6 +6847,27 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                         {urbanPopTotal.toLocaleString()}
                       </div>
                     </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px]">
+                    <div className="text-stone-400 truncate">
+                      Faith:{' '}
+                      <span className="text-amber-200 font-medium">
+                        {county.religion || realm.religion}
+                      </span>
+                      {county.religion && county.religion !== realm.religion && (
+                        <span className="text-stone-500"> · Enclave</span>
+                      )}
+                    </div>
+                    {isBuilderMode && onOpenReligionBuilder && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenReligionBuilder(county.religion || realm.religion)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-stone-800 hover:bg-stone-700 border border-stone-700 text-[10px] font-medium text-amber-300 cursor-pointer shrink-0"
+                      >
+                        <Flame className="w-3 h-3" />
+                        <span>Edit Faith</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 

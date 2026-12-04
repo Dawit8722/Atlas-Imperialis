@@ -19,13 +19,13 @@ export class CarryingCapacityEngine {
     let baseCap =
       burg.type === 'Royal Metropolis' ? 165000 :
       burg.type === 'Capital Citadel' ? 115000 :
-      burg.type === 'Trade Port' ? 62000 :
-      burg.type === 'Market Town' ? 28000 :
-      burg.type === 'Fishing Port' ? 11500 :
-      burg.type === 'Border Fortress' ? 9200 :
-      burg.type === 'Ancient Sanctuary' ? 7800 :
-      burg.type === 'Farming Village' ? 6400 :
-      burg.type === 'Mountain Hamlet' ? 3500 : 7500;
+      burg.type === 'Trade Port' ? 68000 :
+      burg.type === 'Market Town' ? 36000 :
+      burg.type === 'Fishing Port' ? 13000 :
+      burg.type === 'Border Fortress' ? 12500 :
+      burg.type === 'Ancient Sanctuary' ? 8500 :
+      burg.type === 'Farming Village' ? 7800 :
+      burg.type === 'Mountain Hamlet' ? 4400 : 8500;
 
     if (cell) {
       if (cell.moisture > 0.45) baseCap *= 1 + (cell.moisture - 0.45) * 0.35;
@@ -157,6 +157,7 @@ export class CarryingCapacityEngine {
 
   static syncSettlementTierAndType(b: Burg, w: WorldState): void {
     const pop = Math.max(0, b.population || 0);
+    const dev = b.developmentLevel || 20;
     const cell = b.cellIndex !== undefined ? w.cells?.[b.cellIndex] : undefined;
     const isCoastal = Boolean(
       b.type === 'Trade Port' ||
@@ -167,16 +168,18 @@ export class CarryingCapacityEngine {
     );
 
     if (b.isCapital) {
-      if (pop >= 20000) {
+      if (pop >= 28000 && dev >= 65) {
         b.type = 'Royal Metropolis';
         b.tier = 'metropolis';
-      } else if (
-        pop < 15000 ||
-        b.type === 'Farming Village' ||
-        b.type === 'Mountain Hamlet' ||
-        b.type === 'Market Town' ||
-        b.type === 'Fishing Port'
-      ) {
+      } else if (b.type === 'Royal Metropolis') {
+        b.tier = 'metropolis';
+      } else if (b.type === 'Trade Port') {
+        b.tier = 'port';
+      } else if (b.type === 'Market Town') {
+        b.tier = 'town';
+      } else if (b.type === 'Border Fortress') {
+        b.tier = 'citadel';
+      } else {
         b.type = 'Capital Citadel';
         b.tier = 'citadel';
       }
@@ -186,51 +189,63 @@ export class CarryingCapacityEngine {
     // Preserve explicit fortress or sanctuary designations unless they swell into a full metropolis
     if (b.type === 'Border Fortress') {
       b.tier = 'citadel';
-      if (pop >= 25000) {
+      if (pop >= 28000 && dev >= 65) {
         b.type = 'Royal Metropolis';
         b.tier = 'metropolis';
       }
       return;
     }
     if (b.type === 'Ancient Sanctuary') {
-      b.tier = pop >= 20000 ? 'metropolis' : 'town';
-      if (pop >= 25000) {
-        b.type = 'Royal Metropolis';
-      }
-      return;
-    }
-
-    if (isCoastal && (b.type === 'Fishing Port' || b.type === 'Trade Port' || b.tier === 'port')) {
-      if (pop >= 28000) {
+      b.tier = pop >= 24000 ? 'metropolis' : 'town';
+      if (pop >= 28000 && dev >= 65) {
         b.type = 'Royal Metropolis';
         b.tier = 'metropolis';
-      } else if (pop >= 6500) {
-        b.type = 'Trade Port';
-        b.tier = 'port';
-      } else {
-        b.type = 'Fishing Port';
-        b.tier = 'port';
       }
       return;
     }
 
-    if (pop >= 20000) {
+    // Hysteresis guard: never demote established urban tiers on minor monthly pop dips
+    // (organic multi-year decay demotion is handled conservatively by advanceSettlementDevelopmentYear)
+    if (b.type === 'Royal Metropolis') {
+      b.tier = 'metropolis';
+      return;
+    }
+    if (b.type === 'Capital Citadel') {
+      b.tier = 'citadel';
+      return;
+    }
+    if (b.type === 'Trade Port') {
+      b.tier = 'port';
+      return;
+    }
+    if (b.type === 'Market Town') {
+      b.tier = 'town';
+      return;
+    }
+
+    if (b.type === 'Fishing Port') {
+      b.tier = 'port';
+      return;
+    }
+    if (b.type === 'Farming Village') {
+      b.tier = 'village';
+      return;
+    }
+    if (b.type === 'Mountain Hamlet') {
+      b.tier = 'hamlet';
+      return;
+    }
+
+    // Fallback for legacy or untyped burgs
+    if (pop >= 24000) {
       b.type = 'Royal Metropolis';
       b.tier = 'metropolis';
     } else if (pop >= 6000) {
       b.type = isCoastal ? 'Trade Port' : 'Market Town';
       b.tier = isCoastal ? 'port' : 'town';
-    } else if (pop >= 1500) {
-      if (b.type === 'Royal Metropolis' || b.type === 'Capital Citadel') {
-        b.type = isCoastal ? 'Trade Port' : 'Market Town';
-        b.tier = isCoastal ? 'port' : 'town';
-      } else if (b.type !== 'Market Town' && b.type !== 'Trade Port') {
-        b.type = isCoastal ? 'Fishing Port' : 'Farming Village';
-        b.tier = isCoastal ? 'port' : 'village';
-      }
     } else {
-      b.type = b.type === 'Mountain Hamlet' ? 'Mountain Hamlet' : isCoastal ? 'Fishing Port' : 'Farming Village';
-      b.tier = b.type === 'Mountain Hamlet' ? 'hamlet' : isCoastal ? 'port' : 'village';
+      b.type = isCoastal ? 'Fishing Port' : 'Farming Village';
+      b.tier = isCoastal ? 'port' : 'village';
     }
   }
 
@@ -388,9 +403,9 @@ export class CarryingCapacityEngine {
     const dev = b.developmentLevel || 30;
     const season = w.currentSeason || 'Summer';
 
-    // Environmental & trade vitality
-    const tradePull = Math.min(0.0005, ((b.connectedRouteCount || 1) - 1) * 0.00012);
-    const devVitality = 0.00055 + (dev / 100) * 0.00055 + tradePull; // ~0.66% - 1.9% baseline annual potential
+    // Environmental & trade vitality (slightly faster peaceful growth & recovery)
+    const tradePull = Math.min(0.00055, ((b.connectedRouteCount || 1) - 1) * 0.00013);
+    const devVitality = 0.00072 + (dev / 100) * 0.00072 + tradePull; // ~0.9% - 2.2% baseline annual potential
     const weatherMod = w.activeWeatherMod?.harvestMult ?? 1.0;
     const seasonalFactor = (season === 'Winter' ? 0.72 : season === 'Autumn' ? 1.15 : 1.0) * Math.max(0.6, weatherMod);
 
@@ -407,9 +422,10 @@ export class CarryingCapacityEngine {
       // Strained grain supply dampens logistic growth
       monthlyDeltaRate = devVitality * seasonalFactor * 0.45 * Math.max(-0.4, 0.96 - loadRatio);
     } else {
-      // SECURE: Smooth S-curve logistic growth r * (1 - P / K)
+      // SECURE: Smooth S-curve logistic growth r * (1 - P / K) + modest post-war recovery bounce
       // Above carrying capacity (P > K), Malthusian crowding gradually pushes emigration
-      monthlyDeltaRate = devVitality * seasonalFactor * (1.0 - loadRatio);
+      const recoveryBoost = (b.postWarRecoveryYears || 0) > 0 && loadRatio < 0.85 ? 0.0004 : 0;
+      monthlyDeltaRate = devVitality * seasonalFactor * (1.0 - loadRatio) + recoveryBoost;
       if (loadRatio > 1.0) {
         monthlyDeltaRate = Math.max(-0.0025, monthlyDeltaRate * 1.6);
       }

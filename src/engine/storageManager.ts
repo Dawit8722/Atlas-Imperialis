@@ -1,5 +1,10 @@
 import { WorldState } from '../types/world';
-import { exportBrushDiffs, rehydrateMeshAndSim, SparseBrushDiffs } from './worldGenerator';
+import {
+  exportBrushDiffs,
+  rehydrateMeshAndSim,
+  resolveDistinctWorldName,
+  SparseBrushDiffs,
+} from './worldGenerator';
 import { ensureEconomy } from './economyEngine';
 
 const STORAGE_INDEX_KEY = 'realmsmith_save_slots_v1';
@@ -89,10 +94,22 @@ export function dehydrateWorldForStorage(world: WorldState): DehydratedWorldPayl
  */
 export function rehydrateWorldFromStorage(payload: DehydratedWorldPayload): WorldState {
   const rawWorld = payload.world;
+  const rawName = rawWorld.settings?.name?.trim();
+  const seedVal = rawWorld.settings?.seed ?? 'atlas';
+  const resolvedName =
+    rawName && rawName !== 'Unnamed Realm'
+      ? rawName
+      : resolveDistinctWorldName(
+          String(seedVal),
+          Array.isArray(rawWorld.cultures) ? rawWorld.cultures : [],
+          Array.isArray(rawWorld.realms) ? rawWorld.realms : [],
+          Array.isArray(rawWorld.burgs) ? rawWorld.burgs : [],
+          Array.isArray(rawWorld.characters) ? rawWorld.characters : []
+        );
   const normalizedSettings = {
     ...rawWorld.settings,
-    name: rawWorld.settings?.name || 'Unnamed Realm',
-    seed: rawWorld.settings?.seed ?? 'atlas',
+    name: resolvedName,
+    seed: seedVal,
     template: rawWorld.settings?.template || 'Continents',
     terrainSim: rawWorld.settings?.terrainSim || {
       windAngleDeg: 35,

@@ -39,9 +39,16 @@ import { createVoronoiDualMesh, VoronoiDualMesh } from './voronoiDualMesh';
 import { runTerrainSimulation, TerrainSimulationResult, ReliefType } from './terrainSimulationEngine';
 import { generateSagaChapter } from './storyGenerator';
 import { generateTradeNetwork, evaluateSettlementSite } from './tradeRouteEngine';
-import { WorldNameRegistry, generateCommonerFullName, generateHouseMotto, formatHouseDisplayName } from './namingEngine';
+import {
+  CULTURAL_LINGUISTIC_FAMILIES,
+  WorldNameRegistry,
+  generateCommonerFullName,
+  generateHouseMotto,
+  formatHouseDisplayName,
+} from './namingEngine';
 import { globalModRegistry } from './modSystem/registryManager';
 import { canonicalizeTradeGood } from './economyEngine';
+import { ensureAncientKingdomsInitialized } from './ancientTitlesEngine';
 import { deriveRealisticBurgExports, deriveRealisticBurgImports } from './geographyExportsEngine';
 import { ensureCharacterPassions } from './personalityEngine';
 import { ensureBurgTaverns } from './tavernEngine';
@@ -435,6 +442,49 @@ function summarizeContinentsFromCells(
     });
 }
 
+export function generateWorldSeedFromNamingEngine(entropy?: string): string {
+  const nonce =
+    entropy || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const seedRng = new PRNG(`world_seed_${nonce}`);
+  const fam =
+    CULTURAL_LINGUISTIC_FAMILIES[
+      Math.floor(seedRng.next() * CULTURAL_LINGUISTIC_FAMILIES.length)
+    ];
+  const registry = new WorldNameRegistry(seedRng);
+  const baseName = registry
+    .nextRealmName(fam)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+  const tag = Math.floor(seedRng.next() * 1296 * 36)
+    .toString(36)
+    .padStart(3, '0');
+  return `${baseName}-${Date.now().toString(36).slice(-4)}-${tag}`;
+}
+
+export function resolveDistinctWorldName(
+  seed: string,
+  cultures: Culture[],
+  realms: Realm[],
+  burgs: Burg[],
+  characters: Character[]
+): string {
+  const titleRng = new PRNG(`${seed}_world_title`);
+  const registry = new WorldNameRegistry(titleRng);
+  for (const c of cultures) {
+    if (c.linguisticFamily) {
+      registry.registerCultureFamily(c.name, c.linguisticFamily);
+    }
+  }
+  registry.seedExistingNames({ realms, burgs, characters });
+  const family =
+    cultures[0]?.name ||
+    CULTURAL_LINGUISTIC_FAMILIES[
+      Math.floor(titleRng.next() * CULTURAL_LINGUISTIC_FAMILIES.length)
+    ];
+  return registry.nextRealmName(family);
+}
+
 export function generateWorld(settings: WorldSettings): WorldState {
   const prng = new PRNG(settings.seed);
   cachedNoise = new Noise2D(prng);
@@ -478,6 +528,7 @@ export interface BrushPaintOptions {
   targetRealmId?: string;
   targetDuchyId?: string;
   targetCountyId?: string;
+  targetReligionId?: string;
   targetBorderKind?: BorderKind;
 }
 
@@ -1465,6 +1516,61 @@ export function paintOnWorld(
     };
   }
 
+  // Faith / Religion Territorial Brush (converts counties under the brush; painting a realm capital adopts state faith)
+  if (mode === 'religion') {
+    const targetKey =
+      options?.targetReligionId ?? world.settings.terrainSim.targetReligionId ?? world.religions?.[0]?.id;
+    const targetReligion = (world.religions || []).find(
+      (rel) => rel.id === targetKey || rel.name === targetKey
+    );
+    if (!targetReligion) return world;
+
+    const touchedCountyIds = new Set<string>();
+    for (let r = 0; r < numRegions; r++) {
+      const d = Math.hypot(r_x[r] - worldX, r_y[r] - worldY);
+      if (d >= radius) continue;
+      const cell = world.cells[r];
+      if (!cell || cell.elevation < seaLevel || !cell.countyId) continue;
+      touchedCountyIds.add(cell.countyId);
+    }
+
+    if (touchedCountyIds.size === 0) return world;
+
+    const capitalCountyByRealm = new Map<string, string>();
+    for (const realm of world.realms || []) {
+      const capBurg = realm.capitalBurgId
+        ? world.burgs.find((b) => b.id === realm.capitalBurgId)
+        : undefined;
+      if (capBurg?.countyId) capitalCountyByRealm.set(realm.id, capBurg.countyId);
+    }
+
+    let changed = false;
+    const nextCounties = world.counties.map((c) => {
+      if (!touchedCountyIds.has(c.id)) return c;
+      if (c.religion === targetReligion.name) return c;
+      changed = true;
+      return { ...c, religion: targetReligion.name };
+    });
+
+    const nextRealms = world.realms.map((r) => {
+      const capCountyId = capitalCountyByRealm.get(r.id);
+      if (!capCountyId || !touchedCountyIds.has(capCountyId)) return r;
+      if (r.religion === targetReligion.name) return r;
+      changed = true;
+      return { ...r, religion: targetReligion.name };
+    });
+
+    if (!changed) return world;
+
+    return {
+      ...world,
+      counties: nextCounties,
+      realms: nextRealms,
+      paintRevision: (world.paintRevision || 0) + 1,
+      territoryRevision: (world.territoryRevision || 0) + 1,
+    };
+  }
+
   // Border Edge Classification Brush (paint or erase border styles along cell frontiers)
   if (mode === 'draw_border' || mode === 'clear_border') {
     const nextOverrides: Record<string, BorderKind> = { ...(world.borderKindOverrides || {}) };
@@ -1919,6 +2025,9 @@ function compileWorldState(
   const realmSeeds: { realmId: string; cellIdx: number; continentId?: number }[] = [];
   const realmTargetHierarchy: Record<string, { duchies: number; counties: number }> = {};
   const nameRegistry = new WorldNameRegistry(prng);
+  if (settings.name?.trim()) {
+    nameRegistry.reserveName(settings.name.trim(), 'realm');
+  }
   for (const c of cultures) {
     if (c.linguisticFamily) {
       nameRegistry.registerCultureFamily(c.name, c.linguisticFamily);
@@ -4941,7 +5050,37 @@ function compileWorldState(
     }
   }
 
+  const ancientKingdoms = ensureAncientKingdomsInitialized(
+    {
+      settings,
+      cells,
+      realms,
+      counties,
+      burgs,
+      cultures,
+    } as WorldState,
+    nameRegistry
+  );
+
   // Compile Core Lore Entities
+  for (const ak of ancientKingdoms) {
+    const duchyList = ak.duchyTitles.map((d) => d.name).join(', ');
+    loreEntities.push({
+      id: `lore_${ak.id}`,
+      category: 'Kingdoms & Empires',
+      name: ak.name,
+      summary: `${ak.eraLabel} spanning ${ak.duchyTitles.length} ancient duchies (${ak.countyIds.length} modern counties).`,
+      body_markdown: `
+### Ancient De Jure Patrimony
+- **Historical Era**: ${ak.eraLabel}
+- **Ancestral Culture**: ${ak.culture}
+- **Constituent Duchies**: ${duchyList || ak.name}
+- **Jurisdiction**: Covers ${ak.cellIndices.length} provinces and ${ak.countyIds.length} feudal counties across the continent.
+      `.trim(),
+      tags: ['Ancient Kingdom', 'De Jure', ak.culture],
+    });
+  }
+
   for (const r of realms) {
     const ruler = characters.find((c) => c.id === r.rulerId);
     const capital = burgs.find((b) => b.id === r.capitalBurgId);
@@ -5061,6 +5200,7 @@ ${b.lore} The stone ramparts command the surrounding terrain with imposing majes
 - **Overlord**: ${realm?.name || 'Independent March'}
 - **Ruler**: ${ruler ? `${ruler.title} ${ruler.name}` : 'Vacant Seat'}
 - **Capital Seat**: ${seat?.name || 'Stronghold'}
+- **Ancient Patrimony**: ${co.ancientKingdomName || 'Elder Frontier'}${co.deJureDuchyName ? ` (${co.deJureDuchyName})` : ''}
 - **Development Index**: ${co.development || 15} (${co.cellIndices.length} provinces)
       `.trim(),
       stateId: co.realmId,
@@ -5132,14 +5272,22 @@ ${b.lore} The stone ramparts command the surrounding terrain with imposing majes
   }
 
 
+  const resolvedSettings: WorldSettings = settings.name?.trim()
+    ? settings
+    : {
+        ...settings,
+        name: resolveDistinctWorldName(settings.seed, cultures, realms, burgs, characters),
+      };
+
   const worldState = ensureV17WorldInitialized({
-    settings,
+    settings: resolvedSettings,
     currentYear: 1042,
     cells,
     mesh,
     sim,
     realms,
     counties,
+    ancientKingdoms,
     burgs,
     characters,
     cultures,
@@ -5662,7 +5810,7 @@ function buildTerrainOnlySettings(
   baseSettings?: Partial<WorldSettings>
 ): WorldSettings {
   return {
-    seed: seed || `author-${Date.now().toString(36)}`,
+    seed: seed || generateWorldSeedFromNamingEngine(),
     year: baseSettings?.year ?? 1042,
     eraName: baseSettings?.eraName ?? 'The First Dawn',
     loreTheme: baseSettings?.loreTheme ?? 'gritty-medieval',
@@ -5750,9 +5898,16 @@ function buildEmptyWorldFromMeshAndSim(
     getModdedCustomReligions()
   );
 
+  const resolvedSettings: WorldSettings = settings.name?.trim()
+    ? settings
+    : {
+        ...settings,
+        name: resolveDistinctWorldName(settings.seed, activeCultures, [], [], []),
+      };
+
   return {
-    settings,
-    currentYear: settings.year ?? 1042,
+    settings: resolvedSettings,
+    currentYear: resolvedSettings.year ?? 1042,
     cells,
     mesh,
     sim,

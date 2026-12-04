@@ -302,7 +302,7 @@ export const ChroniclesView: React.FC<ChroniclesViewProps> = ({
             No chronicle entries match your filter.
           </div>
         ) : (
-          filteredHistory.map((ev) => {
+          filteredHistory.map((ev, idx) => {
             const actor = ev.primaryActorId ? charById.get(ev.primaryActorId) : undefined;
             const realm = world.realms.find((r) => r.id === ev.realmId);
             const canReadWar = isReadableWarEvent(ev);
@@ -310,7 +310,7 @@ export const ChroniclesView: React.FC<ChroniclesViewProps> = ({
 
             return (
               <div
-                key={ev.id}
+                key={`${ev.id}_${idx}`}
                 onClick={() => setOpenWarEvent(ev)}
                 className={`p-4 bg-stone-900/50 border border-white/[0.08] rounded-xl transition-colors flex items-start gap-4 cursor-pointer ${
                   canReadWar

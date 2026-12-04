@@ -131,7 +131,12 @@ import {
   setRealmTruce,
   transferCountySovereignty,
   transferHoldingSovereignty,
+  adjustRealmWarExhaustion,
 } from './feudalEngine';
+import {
+  ensureAncientKingdomsInitialized,
+  seedDeJureClaimsFromAncientKingdoms,
+} from './ancientTitlesEngine';
 import { cloneWorldState } from '../utils/cloneWorldState';
 import {
   computeArmyMarchPath,
@@ -2342,11 +2347,27 @@ export function getLogicalClaimTargets(
 
   const ownProvIds = new Set<string>();
   const ownProvNeighbors = new Set<string>();
+  const ownAncientKingdomIds = new Set<string>();
+  const ownDeJureDuchyIds = new Set<string>();
+  const heirAncientKingdomIds = new Set<string>();
   const ownCoastalCoords: Array<{ x: number; y: number }> = [];
+  for (const ct of w.counties || []) {
+    if (ct.realmId === c.realmId) {
+      if (ct.ancientKingdomId) ownAncientKingdomIds.add(ct.ancientKingdomId);
+      if (ct.deJureDuchyId) ownDeJureDuchyIds.add(ct.deJureDuchyId);
+    }
+  }
+  for (const ak of w.ancientKingdoms || []) {
+    if (ak.heirRealmId === c.realmId) {
+      heirAncientKingdomIds.add(ak.id);
+    }
+  }
   for (const p of w.provinces || []) {
     if (p.realmId === c.realmId) {
       ownProvIds.add(p.id);
       for (const nid of p.neighbors || []) ownProvNeighbors.add(nid);
+      if (p.ancientKingdomId) ownAncientKingdomIds.add(p.ancientKingdomId);
+      if (p.deJureDuchyId) ownDeJureDuchyIds.add(p.deJureDuchyId);
     }
   }
   for (const b of w.burgs || []) {
@@ -2360,6 +2381,7 @@ export function getLogicalClaimTargets(
     burgsByHoldingId.set(`holding_${b.id}`, b);
     burgsByHoldingId.set(b.id, b);
   }
+  const countyById = new Map((w.counties || []).map((ct) => [ct.id, ct]));
 
   const candidateScoreList: Array<{ holding: Holding; score: number }> = [];
   for (const h of holdings) {
@@ -2369,6 +2391,11 @@ export function getLogicalClaimTargets(
     if (c.claims?.some((cl) => cl.holdingId === h.id)) continue;
     if (RealmDiplomacyEngine.areRealmsAllied(c.realmId, owner.realmId, w)) continue;
     if (RealmDiplomacyEngine.isUnderTruce(c.realmId, owner.realmId, w)) continue;
+
+    const targetCounty = countyById.get(h.provinceId);
+    const sameDeJureDuchy = Boolean(targetCounty?.deJureDuchyId && ownDeJureDuchyIds.has(targetCounty.deJureDuchyId));
+    const sameAncientKingdom = Boolean(targetCounty?.ancientKingdomId && ownAncientKingdomIds.has(targetCounty.ancientKingdomId));
+    const isHeirDeJureClaim = Boolean(targetCounty?.ancientKingdomId && heirAncientKingdomIds.has(targetCounty.ancientKingdomId));
 
     const isAdjacentBorder = ownProvNeighbors.has(h.provinceId) || ownProvIds.has(h.provinceId);
     const hBurg = burgsByHoldingId.get(h.id);
@@ -2391,11 +2418,22 @@ export function getLogicalClaimTargets(
       hCulture && c.realmId && idx.realmById.get(c.realmId)?.culture === hCulture
     );
 
-    if (!isAdjacentBorder && !isReachableSeaLane && !(isEnemyRealm && sameCultureOrHeritage) && !isHouseClaim) {
+    if (
+      !sameDeJureDuchy &&
+      !isHeirDeJureClaim &&
+      !sameAncientKingdom &&
+      !isAdjacentBorder &&
+      !isReachableSeaLane &&
+      !(isEnemyRealm && sameCultureOrHeritage) &&
+      !isHouseClaim
+    ) {
       continue;
     }
 
     let score = 0;
+    if (sameDeJureDuchy) score += 65;
+    if (isHeirDeJureClaim) score += 45;
+    if (sameAncientKingdom) score += 28;
     if (isAdjacentBorder) score += 45;
     if (isReachableSeaLane) score += Math.round(32 - minSeaDist * 0.05);
     if (isEnemyRealm) score += 25;
@@ -3700,26 +3738,59 @@ export class ClaimAndWarEngine {
   }
 
   static fabricateClaim(c: Character, targetHolding: Holding, w: WorldState): boolean {
-    const cost = 300;
+    if (!c.claims) c.claims = [];
+    if (c.claims.some((cl) => cl.holdingId === targetHolding.id)) return false;
+
+    const targetCounty = w.counties?.find((ct) => ct.id === targetHolding.provinceId);
+    const realmCounties = (w.counties || []).filter((ct) => ct.realmId === c.realmId);
+    const sameDuchy = Boolean(
+      targetCounty?.deJureDuchyId &&
+        realmCounties.some((ct) => ct.deJureDuchyId === targetCounty.deJureDuchyId)
+    );
+    const sameAncientKingdom = Boolean(
+      targetCounty?.ancientKingdomId &&
+        realmCounties.some((ct) => ct.ancientKingdomId === targetCounty.ancientKingdomId)
+    );
+    const isHeirCrown = Boolean(
+      targetCounty?.ancientKingdomId &&
+        (w.ancientKingdoms || []).some(
+          (ak) => ak.id === targetCounty.ancientKingdomId && ak.heirRealmId === c.realmId
+        )
+    );
+    const isDeJureLink = sameDuchy || sameAncientKingdom || isHeirCrown;
+    const cost = isDeJureLink ? 200 : 300;
     if ((c.treasury || 0) < cost) return false;
     c.treasury = (c.treasury || 0) - cost;
 
-    if (!c.claims) c.claims = [];
-    if (c.claims.some((cl) => cl.holdingId === targetHolding.id)) return false;
+    const titleName =
+      targetCounty?.deJureDuchyName || targetCounty?.ancientKingdomName || targetCounty?.name || targetHolding.name;
+    const claimReason = isDeJureLink
+      ? `De jure charter of ${targetCounty?.ancientKingdomName || titleName}${sameDuchy && targetCounty?.deJureDuchyName ? ` (${targetCounty.deJureDuchyName})` : ''}`
+      : 'Frontier cartulary & dynastic marriage precedent';
+
     c.claims.push({
       holdingId: targetHolding.id,
       claimantId: c.id,
-      isPressed: false,
-      isStrong: false,
+      isPressed: sameDuchy || isHeirCrown,
+      isStrong: sameDuchy || isHeirCrown,
+      isDeJure: isDeJureLink,
+      deJureKingdomId: isDeJureLink ? targetCounty?.ancientKingdomId : undefined,
+      deJureTitleName: isDeJureLink ? titleName : undefined,
+      claimReason,
+      grantedYear: w.currentYear,
     });
 
     if (!w.history) w.history = [];
     w.history.unshift({
       id: generateUniqueId('hist_fab_claim'),
       year: w.currentYear,
-      title: `Claim Fabricated: ${targetHolding.name}`,
+      title: isDeJureLink
+        ? `De Jure Claim Asserted: ${targetHolding.name}`
+        : `Claim Fabricated: ${targetHolding.name}`,
       category: 'Dynastic Drama',
-      description: `Through forged genealogical scrolls and secret bribes, ${c.name} manufactured a legal claim on ${targetHolding.name}!`,
+      description: isDeJureLink
+        ? `Invoking the ancient royal charters of ${targetCounty?.ancientKingdomName || titleName}, jurists of ${c.name} established a legitimate de jure claim on ${targetHolding.name}.`
+        : `Presenting border cartularies and ancient marriage precedents, ${c.name}'s chancery asserted a formal claim on ${targetHolding.name}.`,
       primaryActorId: c.id,
       realmId: c.realmId,
     });
@@ -4999,6 +5070,8 @@ export class ClaimAndWarEngine {
       const defExhGain = (2.2 + defOccRatio * 8.5 + (defBankrupt ? 4.5 : 0) + (war.battlesFought || 0) * 0.22) * delta;
       war.attackerExhaustion = Math.min(100, Math.round(((war.attackerExhaustion || 0) + atkExhGain) * 10) / 10);
       war.defenderExhaustion = Math.min(100, Math.round(((war.defenderExhaustion || 0) + defExhGain) * 10) / 10);
+      adjustRealmWarExhaustion(atkRealm.id, atkExhGain * 0.55, w);
+      adjustRealmWarExhaustion(defRealm.id, defExhGain * 0.55, w);
 
       const warArmies = (w.armies || []).filter((a) => a.warId === war.id && !a.isReturning);
       const warSieges = (w.activeSieges || []).filter(
@@ -5019,20 +5092,22 @@ export class ClaimAndWarEngine {
 
       const atkActiveField = warArmies.filter((a) => !a.isDefender);
       const defActiveField = warArmies.filter((a) => a.isDefender);
-      if ((war.monthsActive || 0) >= 6 && war.warScore >= 62 && (war.defenderExhaustion >= 40 || defActiveField.length === 0)) {
+      const effectiveAtkExh = Math.max(war.attackerExhaustion || 0, atkRealm.warExhaustion || 0);
+      const effectiveDefExh = Math.max(war.defenderExhaustion || 0, defRealm.warExhaustion || 0);
+      if ((war.monthsActive || 0) >= 6 && war.warScore >= 62 && (effectiveDefExh >= 40 || defActiveField.length === 0)) {
         ClaimAndWarEngine.resolveWarPeace(war.id, 'attacker_win', w);
         continue;
       }
-      if ((war.monthsActive || 0) >= 6 && war.warScore <= -62 && (war.attackerExhaustion >= 40 || atkActiveField.length === 0)) {
+      if ((war.monthsActive || 0) >= 6 && war.warScore <= -62 && (effectiveAtkExh >= 40 || atkActiveField.length === 0)) {
         ClaimAndWarEngine.resolveWarPeace(war.id, 'defender_win', w);
         continue;
       }
 
       if (
         (war.monthsActive || 0) >= 24 ||
-        (war.attackerExhaustion >= 88 && war.defenderExhaustion >= 72) ||
-        (war.attackerExhaustion >= 95 && war.warScore < 20) ||
-        (war.defenderExhaustion >= 95 && war.warScore > -20)
+        (effectiveAtkExh >= 88 && effectiveDefExh >= 72) ||
+        (effectiveAtkExh >= 95 && war.warScore < 20) ||
+        (effectiveDefExh >= 95 && war.warScore > -20)
       ) {
         const outcome =
           war.warScore >= 18 ? 'attacker_win' : war.warScore <= -18 ? 'defender_win' : 'white_peace';
@@ -7587,18 +7662,19 @@ export class AutonomousAIBrain {
       if (
         canFabricateClaims &&
         (!c.claims || c.claims.length < 3) &&
-        (c.treasury || 0) >= 350 &&
+        (c.treasury || 0) >= 220 &&
         Math.random() < Math.min(0.12, 0.032 * claimMotivation)
       ) {
         const logicalCandidates = getLogicalClaimTargets(c, w, idx);
         if (logicalCandidates.length > 0) {
-          const topSlice = logicalCandidates.slice(0, Math.min(4, logicalCandidates.length));
+          const topSlice = logicalCandidates.slice(0, Math.min(3, logicalCandidates.length));
           const targetH = topSlice[Math.floor(Math.random() * topSlice.length)];
           ClaimAndWarEngine.fabricateClaim(c, targetH, w);
         }
       }
 
       const isCrownBankruptAI = Boolean(primaryRealm?.budget && primaryRealm.budget.bankruptcyUntilYear > w.currentYear);
+      const realmWarExhaustion = primaryRealm?.warExhaustion || 0;
       const hasLandedSettlements = (idx.burgsByRealm.get(c.realmId)?.length || 0) > 0;
       const reclamationClaim = (c.claims || []).find((cl) => {
         const h = w.holdings?.find((hh) => hh.id === cl.holdingId);
@@ -7615,6 +7691,7 @@ export class AutonomousAIBrain {
         hasLandedSettlements &&
         activeWarCount < maxConcurrentWars &&
         !isCrownBankruptAI &&
+        (realmWarExhaustion < 55 || Boolean(reclamationClaim)) &&
         !ClaimAndWarEngine.isRealmInActiveWar(c.realmId, w) &&
         c.claims &&
         c.claims.length > 0 &&
@@ -7654,10 +7731,12 @@ export class AutonomousAIBrain {
           const warDesireBase = isReclamation ? 0.45 : isPacifist ? 0.008 : isWarmonger ? 0.075 : 0.032;
           const targetPrestige = getPrestigeRank(targetOwner?.prestige);
           const prestigeDeterrence = Math.max(0.65, 1 - targetPrestige.diplomaticBonus * 0.015);
+          const exhaustionDeterrence = isReclamation ? 1.0 : Math.max(0.22, 1 - realmWarExhaustion / 85);
           const warDesire = Math.min(
             0.62,
             (warDesireBase + tensionBoost) *
               (isReclamation ? 1.0 : disp.amb_mult * arch.warDesireMult * prestigeDeterrence) *
+              exhaustionDeterrence *
               Math.max(0.45, rebellionWeight * 0.7)
           );
           if (Math.random() < warDesire) {
@@ -9406,6 +9485,7 @@ export function ensureV17WorldInitialized(
   options?: { forceRecalc?: boolean }
 ): WorldState {
   if (world.provinces && world.holdings && world.realmLaws) {
+    ensureAncientKingdomsInitialized(world);
     ensureGovernanceInitialized(world);
     TradeNodeEngine.ensureTradeNodesInitialized(world);
     EstatesEngine.ensureEstatesInitialized(world);
@@ -9445,6 +9525,10 @@ export function ensureV17WorldInitialized(
       const hasAncestralClaims = (world.characters || []).some((c) => (c.claims || []).some((cl) => cl.isAncestral));
       if (!hasAncestralClaims && world.holdings && world.holdings.length > 0) {
         seedBeginningHouseAncestralClaims(world);
+      }
+      const hasDeJureClaims = (world.characters || []).some((c) => (c.claims || []).some((cl) => cl.isDeJure));
+      if (!hasDeJureClaims && world.holdings && world.holdings.length > 0) {
+        seedDeJureClaimsFromAncientKingdoms(world);
       }
     }
     return world;
@@ -9684,6 +9768,7 @@ export function ensureV17WorldInitialized(
     });
   }
 
+  ensureAncientKingdomsInitialized(w);
   ensureEconomy(w);
   ensureGovernanceInitialized(w);
   TradeNodeEngine.ensureTradeNodesInitialized(w);
@@ -9691,6 +9776,7 @@ export function ensureV17WorldInitialized(
   AggressiveExpansionEngine.ensureAE(w);
   RealmDiplomacyEngine.seedInitialRealmDiplomacy(w);
   seedBeginningHouseAncestralClaims(w);
+  seedDeJureClaimsFromAncientKingdoms(w);
   cleanupDeceasedAndEnsureSuccessors(w);
   recalculateCharacterRelationships(w);
   recalculateAllGravitas(w);
@@ -9732,6 +9818,22 @@ export function advanceV17GrandStrategyStep(
   ClaimAndWarEngine.stepArmies(w, monthsDelta);
   SiegeAndPeaceEngine.step(w, monthsDelta);
   ClaimAndWarEngine.advanceWarsMonthly(w, monthsDelta);
+  // Peacetime War Exhaustion recovery for realms not engaged in active wars
+  const activeWarRealms = new Set<string>();
+  for (const war of w.activeWars || []) {
+    activeWarRealms.add(war.attackerRealmId);
+    activeWarRealms.add(war.defenderRealmId);
+    for (const aid of war.alliedRealmIds || []) activeWarRealms.add(aid);
+  }
+  for (const r of w.realms || []) {
+    if ((r.warExhaustion || 0) > 0 && !activeWarRealms.has(r.id)) {
+      const sov = r.rulerId ? idx.charById.get(r.rulerId) : undefined;
+      const dip = sov ? getCharacterV17Stat(sov, 'DIPLOMACY') : 8;
+      const stw = sov ? getCharacterV17Stat(sov, 'STEWARDSHIP') : 8;
+      const monthlyRecovery = 0.45 + Math.max(0, (dip + stw - 16) * 0.02);
+      adjustRealmWarExhaustion(r.id, -monthlyRecovery * monthsDelta, w);
+    }
+  }
   RealmDiplomacyEngine.stepAI(w);
   stepSecededRealmAmbition(w, idx);
 
@@ -10403,23 +10505,46 @@ export function stepActivePlotsAndSchemes(
         });
       }
     } else if (schemeKind.includes('claim') || schemeKind.includes('fabricat')) {
-      const targetHolding = w.holdings?.find((h) => h.ownerId === target.id);
+      const logicalTargets = getLogicalClaimTargets(char, w, idx);
+      const targetHolding =
+        logicalTargets.find((h) => h.ownerId === target.id) ||
+        w.holdings?.find((h) => h.ownerId === target.id && !char.claims?.some((cl) => cl.holdingId === h.id)) ||
+        w.holdings?.find((h) => h.ownerId === target.id);
       if (succeeded && targetHolding) {
         if (!char.claims) char.claims = [];
+        const targetCounty = w.counties?.find((ct) => ct.id === targetHolding.provinceId);
+        const realmCounties = (w.counties || []).filter((ct) => ct.realmId === char.realmId);
+        const isDeJureLink = Boolean(
+          targetCounty?.ancientKingdomId &&
+            realmCounties.some((ct) => ct.ancientKingdomId === targetCounty.ancientKingdomId)
+        );
+        const titleName =
+          targetCounty?.deJureDuchyName || targetCounty?.ancientKingdomName || targetCounty?.name;
         if (!char.claims.some((cl) => cl.holdingId === targetHolding.id)) {
           char.claims.push({
             holdingId: targetHolding.id,
             claimantId: char.id,
             isPressed: true,
             isStrong: true,
+            isDeJure: isDeJureLink,
+            deJureKingdomId: isDeJureLink ? targetCounty?.ancientKingdomId : undefined,
+            deJureTitleName: isDeJureLink ? titleName : undefined,
+            claimReason: isDeJureLink
+              ? `De jure charter of ${targetCounty?.ancientKingdomName || titleName}`
+              : 'Chancery genealogical brief',
+            grantedYear: w.currentYear,
           });
         }
         w.history.unshift({
           id: generateUniqueId('hist_plot_claim'),
           year: w.currentYear,
-          title: `Claim Fabricated on ${targetHolding.name}`,
+          title: isDeJureLink
+            ? `De Jure Claim Established on ${targetHolding.name}`
+            : `Claim Fabricated on ${targetHolding.name}`,
           category: 'Dynastic Drama',
-          description: `${char.name} forged ancient charters asserting hereditary rights to ${targetHolding.name}, held by ${target.name} ${rollNote}.`,
+          description: isDeJureLink
+            ? `${char.name} recovered ancient charters of ${targetCounty?.ancientKingdomName || titleName} asserting de jure rights to ${targetHolding.name}, held by ${target.name} ${rollNote}.`
+            : `${char.name} compiled contested border charters asserting rights to ${targetHolding.name}, held by ${target.name} ${rollNote}.`,
           primaryActorId: char.id,
           secondaryActorId: target.id,
           realmId: char.realmId,

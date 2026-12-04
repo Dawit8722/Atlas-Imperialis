@@ -20,6 +20,7 @@ import {
   computeTotalGravitas,
   getTerrainTravelModifier,
   getHoldingYields,
+  getLogicalClaimTargets,
 } from '../engine/v17GrandStrategyEngine';
 import { cloneWorldState } from '../utils/cloneWorldState';
 import { canFoundCadetBranch } from '../utils/heraldryBridge';
@@ -330,6 +331,44 @@ export const V17GrandStrategyPanels: React.FC<V17PanelsProps> = ({
   // ==========================================
   if (activeTab === 'claims') {
     const claims = activeChar.claims || [];
+    const logicalTargets = getLogicalClaimTargets(activeChar, world);
+    const logicalRankMap = new Map(logicalTargets.map((h, i) => [h.id, i]));
+    const countyById = new Map((world.counties || []).map((ct) => [ct.id, ct]));
+    const realmCounties = (world.counties || []).filter((ct) => ct.realmId === activeChar.realmId);
+    const ownDuchyIds = new Set(realmCounties.map((ct) => ct.deJureDuchyId).filter(Boolean));
+    const ownKingdomIds = new Set(realmCounties.map((ct) => ct.ancientKingdomId).filter(Boolean));
+    const heirKingdomIds = new Set(
+      (world.ancientKingdoms || [])
+        .filter((ak) => ak.heirRealmId === activeChar.realmId)
+        .map((ak) => ak.id)
+    );
+
+    const isHoldingDeJure = (h: Holding): boolean => {
+      const ct = countyById.get(h.provinceId);
+      if (!ct) return false;
+      return Boolean(
+        (ct.deJureDuchyId && ownDuchyIds.has(ct.deJureDuchyId)) ||
+          (ct.ancientKingdomId && ownKingdomIds.has(ct.ancientKingdomId)) ||
+          (ct.ancientKingdomId && heirKingdomIds.has(ct.ancientKingdomId))
+      );
+    };
+
+    const claimableHoldings = (world.holdings || [])
+      .filter((h) => h.ownerId !== activeChar.id && !claims.some((cl) => cl.holdingId === h.id))
+      .sort((a, b) => {
+        const aDeJure = isHoldingDeJure(a) ? 0 : 1;
+        const bDeJure = isHoldingDeJure(b) ? 0 : 1;
+        if (aDeJure !== bDeJure) return aDeJure - bDeJure;
+        const aRank = logicalRankMap.has(a.id) ? logicalRankMap.get(a.id)! : 9999;
+        const bRank = logicalRankMap.has(b.id) ? logicalRankMap.get(b.id)! : 9999;
+        if (aRank !== bRank) return aRank - bRank;
+        return a.name.localeCompare(b.name);
+      });
+
+    const selectedHolding =
+      claimableHoldings.find((h) => h.id === targetHoldingId) || claimableHoldings[0];
+    const selectedIsDeJure = selectedHolding ? isHoldingDeJure(selectedHolding) : false;
+    const fabricationCost = selectedIsDeJure ? 200 : 300;
 
     const handleDeclareWar = (claim: Claim) => {
       const updated = cloneWorldState(world);
@@ -342,18 +381,23 @@ export const V17GrandStrategyPanels: React.FC<V17PanelsProps> = ({
     };
 
     const handleFabricate = () => {
-      if (!targetHoldingId) return;
+      const holdingIdToFabricate = selectedHolding?.id || targetHoldingId;
+      if (!holdingIdToFabricate) return;
       const updated = cloneWorldState(world);
       const actor = updated.characters.find((c) => c.id === activeChar.id);
-      const holding = updated.holdings?.find((h) => h.id === targetHoldingId);
+      const holding = updated.holdings?.find((h) => h.id === holdingIdToFabricate);
       if (!actor || !holding) return;
 
       const success = ClaimAndWarEngine.fabricateClaim(actor, holding, updated);
       if (success) {
         onUpdateWorld(updated);
-        emitNotify(`FABRICATED: Claim on ${holding.name} manufactured!`);
+        emitNotify(
+          selectedIsDeJure
+            ? `DE JURE CLAIM: Charter asserted over ${holding.name}!`
+            : `FABRICATED: Claim on ${holding.name} manufactured!`
+        );
       } else {
-        emitNotify(`FAILED: Insufficient gold treasury (requires 300g).`);
+        emitNotify(`FAILED: Insufficient gold treasury (requires ${fabricationCost}g).`);
       }
     };
 
@@ -377,17 +421,22 @@ export const V17GrandStrategyPanels: React.FC<V17PanelsProps> = ({
 
               return (
                 <div
-                  key={idx}
+                  key={`${cl.holdingId}_${idx}`}
                   className="p-3 bg-stone-900/45 border border-white/[0.08] rounded-lg space-y-2"
                 >
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <div className="text-xs font-semibold text-stone-200">{holding?.name || 'Ancient Holding'}</div>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-stone-200 truncate">{holding?.name || 'Ancient Holding'}</div>
                       <div className="text-[11px] text-stone-400">
                         Current Lord: <strong className="text-amber-300">{holdingOwner?.name || 'The Crown'}</strong>
                       </div>
+                      {(cl.deJureTitleName || cl.claimReason) && (
+                        <div className="text-[10px] text-amber-200/80 mt-0.5 truncate">
+                          {cl.isDeJure ? `De Jure · ${cl.deJureTitleName || 'Ancient Crown'}` : cl.claimReason}
+                        </div>
+                      )}
                     </div>
-                    <div className="flex items-center gap-2 text-[11px] font-mono">
+                    <div className="flex items-center gap-2 text-[11px] font-mono shrink-0">
                       <span className={cl.isStrong ? 'text-amber-300 font-semibold' : 'text-stone-400'}>
                         {cl.isStrong ? 'Strong Claim' : 'Weak Claim'}
                       </span>
@@ -412,37 +461,51 @@ export const V17GrandStrategyPanels: React.FC<V17PanelsProps> = ({
           </div>
         ) : (
           <div className="p-3 bg-stone-950/60 border border-stone-800 rounded-xl text-center text-xs text-stone-400">
-            No active hereditary claims held. Fabricate new legal claims using intrigue and gold below.
+            No active hereditary claims held. Assert de jure charters or fabricate frontier claims below.
           </div>
         )}
 
         {/* Fabricate Claim Tool */}
         <div className="p-3 bg-stone-900/90 border border-stone-800 rounded-xl space-y-2.5">
-          <div className="text-[11px] font-bold text-stone-200 flex items-center gap-1.5">
-            <Coins className="w-3.5 h-3.5 text-amber-400" />
-            <span>Fabricate New Claim (Cost: 300g)</span>
+          <div className="text-[11px] font-bold text-stone-200 flex items-center justify-between gap-1.5">
+            <span className="flex items-center gap-1.5">
+              <Coins className="w-3.5 h-3.5 text-amber-400" />
+              <span>{selectedIsDeJure ? 'Assert De Jure Claim' : 'Fabricate Frontier Claim'}</span>
+            </span>
+            <span className="font-mono text-amber-300">{fabricationCost}g</span>
           </div>
 
           <select
-            value={targetHoldingId}
+            value={selectedHolding?.id || targetHoldingId}
             onChange={(e) => setTargetHoldingId(e.target.value)}
             className="w-full p-1.5 bg-stone-950 border border-stone-800 rounded-lg text-xs text-stone-200"
           >
-            {world.holdings
-              ?.filter((h) => h.ownerId !== activeChar.id)
-              .map((h) => (
+            {claimableHoldings.map((h) => {
+              const ct = countyById.get(h.provinceId);
+              const deJure = isHoldingDeJure(h);
+              const tag = deJure
+                ? `De Jure · ${ct?.ancientKingdomName || 'Ancient Crown'} · 200g`
+                : logicalRankMap.has(h.id)
+                ? 'Frontier · 300g'
+                : 'Distant · 300g';
+              return (
                 <option key={h.id} value={h.id}>
-                  {h.name} ({h.estateType} · Dev {h.dev})
+                  {h.name} ({tag} · Dev {h.dev})
                 </option>
-              ))}
+              );
+            })}
           </select>
 
           <button
             onClick={handleFabricate}
-            disabled={(activeChar.treasury || 100) < 300}
+            disabled={!selectedHolding || (activeChar.treasury || 100) < fabricationCost}
             className="w-full py-1.5 bg-amber-700 hover:bg-amber-600 disabled:opacity-50 text-white rounded-lg text-xs font-bold transition-all shadow flex items-center justify-center gap-1.5 cursor-pointer"
           >
-            <span>Forge Genealogical Scrolls (300g)</span>
+            <span>
+              {selectedIsDeJure
+                ? `Invoke Ancient Charter (${fabricationCost}g)`
+                : `Forge Border Cartulary (${fabricationCost}g)`}
+            </span>
           </button>
         </div>
       </div>
@@ -506,13 +569,13 @@ export const V17GrandStrategyPanels: React.FC<V17PanelsProps> = ({
         {/* Cadet Houses List */}
         {cadetHouses.length > 0 ? (
           <div className="space-y-2">
-            {cadetHouses.map((house) => {
+            {cadetHouses.map((house, idx) => {
               const founder = world.characters.find((c) => c.id === house.founderId);
               const isFeuding = Boolean(house.feudTargetDynasty);
 
               return (
                 <div
-                  key={house.name}
+                  key={`${house.name}_${idx}`}
                   className="p-3 bg-stone-900/45 border border-white/[0.08] rounded-lg space-y-1.5"
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -663,8 +726,8 @@ export const V17GrandStrategyPanels: React.FC<V17PanelsProps> = ({
                 </div>
                 <div className="text-[11px] text-stone-400 flex flex-wrap gap-1.5 mt-1">
                   <span>Infected Lands:</span>
-                  {ep.infectedProvinceIds.map((pid) => (
-                    <span key={pid} className="text-red-300">
+                  {ep.infectedProvinceIds.map((pid, idx) => (
+                    <span key={`${pid}_${idx}`} className="text-red-300">
                       {world.provinces?.find((p) => p.id === pid)?.name || pid}
                     </span>
                   ))}

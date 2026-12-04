@@ -182,8 +182,8 @@ export interface ChapterCanonBrief {
     name: string;
     title: string;
     traits: string[];
-    ambition: string;
-    tragicFlaw: string;
+    ambition?: string;
+    tragicFlaw?: string;
     darkSecret?: string;
   };
   foilCharacter: {

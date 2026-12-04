@@ -56,6 +56,7 @@ import {
 } from './engine/weatherSimulation';
 import {
   generateWorld,
+  generateWorldSeedFromNamingEngine,
   paintOnWorld,
   captureBrushSnapshot,
   restoreBrushSnapshot,
@@ -124,6 +125,7 @@ import {
   randomizeAllWorldHeraldry,
 } from './engine/worldEditor';
 import { HeraldryStudioModal, HeraldryEditTarget } from './components/builder/HeraldryStudioModal';
+import { ReligionBuilderModal } from './components/builder/ReligionBuilderModal';
 import { NewWorldModal } from './components/builder/NewWorldModal';
 import { BuilderPalette } from './components/builder/BuilderPalette';
 import { RoyalBudgetModal } from './components/RoyalBudgetModal';
@@ -307,11 +309,7 @@ const DEFAULT_SETTINGS = {
 // ============================================================================
 
 function createFreshWorldSeed(): string {
-  const prefixes = ['aethel', 'valen', 'korv', 'solis', 'drak', 'myr', 'calen', 'ost', 'vorn', 'thal'];
-  const prefix = prefixes[Math.floor(Math.random() * prefixes.length)];
-  const randPart = Math.random().toString(36).slice(2, 6);
-  const timePart = Date.now().toString(36).slice(-4);
-  return `${prefix}-${timePart}-${randPart}`;
+  return generateWorldSeedFromNamingEngine();
 }
 
 export default function App() {
@@ -387,6 +385,8 @@ export default function App() {
   const [acknowledgedBankruptcyKey, setAcknowledgedBankruptcyKey] = useState<string | null>(null);
   const [isToolsMenuOpen, setIsToolsMenuOpen] = useState<boolean>(false);
   const [heraldryTarget, setHeraldryTarget] = useState<HeraldryEditTarget | null>(null);
+  const [isReligionBuilderOpen, setIsReligionBuilderOpen] = useState<boolean>(false);
+  const [religionBuilderTargetKey, setReligionBuilderTargetKey] = useState<string | null>(null);
 
   // World Builder Placement Drafts (River Pen, Route Pen, Border Pen, Settlement Stamp, Map Pins)
   const [draftRiverPoints, setDraftRiverPoints] = useState<Point2D[]>([]);
@@ -551,6 +551,11 @@ export default function App() {
         ? cfg.targetCountyId
         : prev.counties[0]?.id || '';
       const targetBorderKind = cfg.targetBorderKind || 'inter_duchy';
+      const targetReligionId = prev.religions?.some(
+        (r) => r.id === cfg.targetReligionId || r.name === cfg.targetReligionId
+      )
+        ? cfg.targetReligionId
+        : prev.religions?.[0]?.id || '';
       return paintOnWorld(
         prev,
         worldX,
@@ -564,6 +569,7 @@ export default function App() {
           targetDuchyId,
           targetCountyId,
           targetBorderKind,
+          targetReligionId,
         }
       );
     });
@@ -697,7 +703,8 @@ export default function App() {
           isRoyalBudgetOpen ||
           isCourtEventModalOpen ||
           isHouseModalOpen ||
-          Boolean(heraldryTarget);
+          Boolean(heraldryTarget) ||
+          isReligionBuilderOpen;
         if (!anyModalOpen && worldRef.current.appMode !== 'builder') {
           e.preventDefault();
           setIsPlaying((prev) => !prev);
@@ -747,6 +754,7 @@ export default function App() {
     isCourtEventModalOpen,
     isHouseModalOpen,
     heraldryTarget,
+    isReligionBuilderOpen,
   ]);
 
   const handleToggleLayer = (layer: MapLayer) => {
@@ -1188,11 +1196,18 @@ export default function App() {
   }, [world.characters, world.monarchId, selectedCharacterId, activeBurg, activeCounty, activeRealm]);
 
   const handleRegenerateFromSeed = (seedOverride?: string) => {
-    const cleanSeed = (seedOverride ?? String(world.settings.seed || '')).trim() || `seed_${Date.now()}`;
+    const cleanSeed =
+      (seedOverride ?? String(world.settings.seed || '')).trim() ||
+      generateWorldSeedFromNamingEngine();
+    const isDifferentSeed = cleanSeed !== String(world.settings.seed || '').trim();
     setIsPlaying(false);
     monthAccumRef.current = 0;
     setMonthProgress(0);
-    const newWorld = generateWorld({ ...world.settings, seed: cleanSeed });
+    const newWorld = generateWorld({
+      ...world.settings,
+      seed: cleanSeed,
+      ...(isDifferentSeed ? { name: undefined } : {}),
+    });
     setWorld(newWorld);
     setSelectedBurgId(null);
     setSelectedCharacterId(null);
@@ -1209,7 +1224,7 @@ export default function App() {
   };
 
   const handleRegenerateWorld = () => {
-    handleRegenerateFromSeed(`seed_${Date.now()}`);
+    handleRegenerateFromSeed(generateWorldSeedFromNamingEngine());
   };
 
   const handleCopySeedRaw = async () => {
@@ -1864,6 +1879,10 @@ export default function App() {
                     setWorld(updated);
                     showStatusBanner('Randomized heraldry across all realms, dynasties, and settlements.');
                   }}
+                  onOpenReligionBuilder={(religionKey) => {
+                    setReligionBuilderTargetKey(religionKey || null);
+                    setIsReligionBuilderOpen(true);
+                  }}
                 />
               )}
 
@@ -2156,6 +2175,14 @@ export default function App() {
                     onOpenCompendiumForEntity={handleOpenCompendiumForEntity}
                     onWeaveStoryForCharacter={handleWeaveStoryForCharacter}
                     onOpenHeraldryStudio={world.appMode === 'builder' ? setHeraldryTarget : undefined}
+                    onOpenReligionBuilder={
+                      world.appMode === 'builder'
+                        ? (religionKey) => {
+                            setReligionBuilderTargetKey(religionKey || null);
+                            setIsReligionBuilderOpen(true);
+                          }
+                        : undefined
+                    }
                   />
                 </div>
               )}
@@ -2419,6 +2446,14 @@ export default function App() {
             mapCanvasRef.current?.centerOnPoint(x, y, zoom ?? 1.5);
           }}
           onOpenGovernance={() => setActiveTab('v17')}
+          onOpenReligionBuilder={
+            world.appMode === 'builder'
+              ? (religionKey) => {
+                  setReligionBuilderTargetKey(religionKey || null);
+                  setIsReligionBuilderOpen(true);
+                }
+              : undefined
+          }
         />
 
         <HouseDynastyModal
@@ -2452,6 +2487,8 @@ export default function App() {
             setSelectedArmyId(null);
             if (loadedWorld.appMode !== 'builder') {
               setHeraldryTarget(null);
+              setIsReligionBuilderOpen(false);
+              setReligionBuilderTargetKey(null);
             }
             setBrushUndoStack([]);
             setBrushRedoStack([]);
@@ -2546,6 +2583,35 @@ export default function App() {
               return updateCharacter(prev, target.id, { coatOfArms: nextArms }).world;
             });
             showStatusBanner(`Saved Heraldry for ${target.label}: ${nextArms.blazon || 'Custom Escutcheon'}`);
+          }}
+        />
+
+        <ReligionBuilderModal
+          isOpen={world.appMode === 'builder' && isReligionBuilderOpen}
+          onClose={() => {
+            setIsReligionBuilderOpen(false);
+            setReligionBuilderTargetKey(null);
+          }}
+          world={world}
+          initialReligionKey={religionBuilderTargetKey}
+          onUpdateWorld={setWorld}
+          onNotify={showStatusBanner}
+          onPaintReligionOnMap={(religionIdOrName) => {
+            const rel = world.religions?.find(
+              (r) => r.id === religionIdOrName || r.name === religionIdOrName
+            );
+            const targetId = rel?.id || religionIdOrName;
+            handleUpdateBrushConfig({
+              brushMode: 'religion',
+              targetReligionId: targetId,
+            });
+            setActiveTab('overview');
+            mapCanvasRef.current?.setMapMode('religious');
+            setIsReligionBuilderOpen(false);
+            setReligionBuilderTargetKey(null);
+            showStatusBanner(
+              `Faith brush ready for ${rel?.name || religionIdOrName}. Paint across counties or realms on the map.`
+            );
           }}
         />
 

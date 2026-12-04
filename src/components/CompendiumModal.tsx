@@ -1256,9 +1256,9 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
                     </div>
                   ) : (
                     <div className="flex flex-wrap gap-x-2 gap-y-1 text-[11px]">
-                      {activeChapter.backlinks.map((bl) => (
+                      {activeChapter.backlinks.map((bl, idx) => (
                         <button
-                          key={bl.sourceId}
+                          key={`${bl.sourceId}_${idx}`}
                           type="button"
                           onClick={() => handleNavigateToLink(bl.sourceId)}
                           className="text-amber-300/90 hover:text-amber-200 underline decoration-dotted underline-offset-2 text-left cursor-pointer"
@@ -1778,7 +1778,7 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
                                 <div>
                                   <span className="font-semibold text-stone-700">Referenced By: </span>
                                   {activeChapter.backlinks.map((bl, idx) => (
-                                    <React.Fragment key={bl.sourceId}>
+                                    <React.Fragment key={`${bl.sourceId}_${idx}`}>
                                       {idx > 0 && <span className="mx-1.5 text-stone-400">·</span>}
                                       <button
                                         type="button"

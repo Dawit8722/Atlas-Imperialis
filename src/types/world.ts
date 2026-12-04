@@ -520,6 +520,9 @@ export interface Burg {
   postWarRecoveryYears?: number;
   promotionStreakYears?: number;
   decayStreakYears?: number;
+  lastConqueredYear?: number;
+  pacifiedUntilYear?: number;
+  recentConquestCount?: number;
   lockedFromAutoSim?: boolean;
   coatOfArms?: CoatOfArmsData;
   customHeraldry?: boolean;
@@ -660,6 +663,13 @@ export interface County {
   coatOfArms?: CoatOfArmsData;
   customHeraldry?: boolean;
   lockedFromAutoSim?: boolean;
+  ancientKingdomId?: string;
+  ancientKingdomName?: string;
+  deJureDuchyId?: string;
+  deJureDuchyName?: string;
+  lastConqueredYear?: number;
+  pacifiedUntilYear?: number;
+  recentConquestCount?: number;
 }
 
 export type TaxPolicy = 'Low' | 'Normal' | 'High' | 'Extortionate';
@@ -681,6 +691,8 @@ export interface RealmBudgetReport {
   buildingSubsidies: number;
   loanInterest: number;
   netBalance: number;
+    /** NEW: configured civil-list rate as a percentage, for statement disclosure. */
+  civilListRatePct?: number;
 }
 
 export interface RealmFinancialJournalEntry {
@@ -714,6 +726,15 @@ export interface RealmFinancialPeriodSnapshot {
   debtRepaid: number;
   buildingCapex: number;
   privyTransfer: number;
+  /** NEW: explicit ship-charter / maritime spend, if any was booked this cycle. */
+  fleetCharterOutflow?: number;
+  /** NEW: explicit military recruitment & mercenary capex booked this cycle. */
+  militaryCapex?: number;
+  /** NEW: negative treasury drift the engine could not attribute to a known flow. */
+  unreconciledMovement?: number;
+  /** NEW: monarch treasury at cycle open/close, for privy disclosure (P4). */
+  privyOpening?: number;
+  privyClosing?: number;
 }
 
 export interface RealmBudgetState {
@@ -735,6 +756,10 @@ export interface RealmBudgetState {
     debtRepaid?: number;
     privyContribution?: number;
     debasementProceeds?: number;
+    fleetCharter?: number;
+    militaryCapex?: number;
+    plunderAndIndemnityIncome?: number;
+    indemnityPaid?: number;
   };
   financialJournal?: RealmFinancialJournalEntry[];
   periodHistory?: RealmFinancialPeriodSnapshot[];
@@ -803,6 +828,12 @@ export interface Realm {
   lastFrontierCharterYear?: number;
   lastBillProposalYear?: number;
   lastWarDeclaredYear?: number;
+  warExhaustion?: number;                  // 0-100 persistent realm war fatigue
+  lastConqueredYear?: number;              // Most recent year territory/throne was conquered
+  recentlyConqueredUntilYear?: number;     // Window during which reconquest triggers double-conquest penalties
+  recentConquestCount?: number;            // Cumulative recent conquest upheaval count
+  pacificationPenaltyUntilYear?: number;   // Conqueror fiscal pacification burden window
+  pacificationPenaltyRate?: number;        // Ongoing monthly Crown Fisc pacification burden
 }
 
 export interface Culture {
@@ -889,6 +920,8 @@ export interface WorldCell {
   populationDensity?: number;
   trafficVolume?: number;
   isManualForest?: boolean;
+  ancientKingdomId?: string;
+  deJureDuchyId?: string;
 }
 
 export interface SagaStory {
@@ -999,6 +1032,7 @@ export type PaintBrushMode =
   | 'realm'
   | 'duchy'
   | 'county'
+  | 'religion'
   | 'draw_border'
   | 'clear_border'
   | 'draw_route'
@@ -1020,6 +1054,7 @@ export interface TerrainSimConfig {
   targetRealmId?: string;
   targetDuchyId?: string;
   targetCountyId?: string;
+  targetReligionId?: string;
   targetBorderKind?: BorderKind;
   routeCategory?: RouteClassification;
   routeUsePathfinding?: boolean;
@@ -1146,6 +1181,10 @@ export interface Province {
   capitalY: number;
   isQuarantined?: boolean;
   isExclave?: boolean;
+  ancientKingdomId?: string;
+  ancientKingdomName?: string;
+  deJureDuchyId?: string;
+  deJureDuchyName?: string;
 }
 
 export type EstateType = 'Castle' | 'City' | 'Temple';
@@ -1162,6 +1201,9 @@ export interface Holding {
   ownerId: string;
   occupiedByRealmId?: string;
   occupiedSinceYear?: number;
+  lastConqueredYear?: number;
+  pacifiedUntilYear?: number;
+  recentConquestCount?: number;
 }
 
 export interface Claim {
@@ -1170,6 +1212,10 @@ export interface Claim {
   isPressed: boolean;
   isStrong: boolean;
   isAncestral?: boolean;
+  isDeJure?: boolean;
+  deJureKingdomId?: string;
+  deJureTitleName?: string;
+  claimReason?: string;
   originHouse?: string;
   grantedYear?: number;
   revokedByDecree?: boolean;
@@ -1578,6 +1624,31 @@ export interface CoalitionState {
   activeWarId?: string;
 }
 
+export interface AncientDuchyTitle {
+  id: string;
+  name: string;
+  ancientKingdomId: string;
+  culture: string;
+  countyIds: string[];
+  cellIndices: number[];
+}
+
+export interface AncientKingdomTitle {
+  id: string;
+  name: string;
+  continentId?: number;
+  culture: string;
+  eraLabel: string;
+  capitalCountyId?: string;
+  capitalBurgId?: string;
+  capitalCellIndex: number;
+  color: string;
+  countyIds: string[];
+  cellIndices: number[];
+  duchyTitles: AncientDuchyTitle[];
+  heirRealmId?: string;
+}
+
 export interface WorldState {
   settings: WorldSettings;
   currentYear: number;
@@ -1604,6 +1675,7 @@ export interface WorldState {
   burgRevision?: number;
 
   // V17 Grand Strategy Extensions
+  ancientKingdoms?: AncientKingdomTitle[];
   provinces?: Province[];
   holdings?: Holding[];
   factions?: Faction[];

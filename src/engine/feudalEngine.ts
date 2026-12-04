@@ -2218,6 +2218,65 @@ export function autoEnfeoffExcessHoldings(owner: Character, world: WorldState): 
   }
 }
 
+export function adjustRealmWarExhaustion(
+  realmId: string | undefined,
+  delta: number,
+  w: WorldState
+): number {
+  if (!realmId || !Number.isFinite(delta) || delta === 0) return 0;
+  const realm = w.realms?.find((r) => r.id === realmId);
+  if (!realm) return 0;
+  const next = Math.max(0, Math.min(100, Math.round(((realm.warExhaustion || 0) + delta) * 10) / 10));
+  realm.warExhaustion = next;
+  return next;
+}
+
+function bookPacificationExpenseOnRealm(
+  realm: Realm | undefined,
+  spender: Character,
+  amount: number,
+  memo: string,
+  counterparty: string,
+  w: WorldState
+): number {
+  const rawCost = Math.round(Math.max(0, amount) * 10) / 10;
+  if (rawCost <= 0) return 0;
+
+  if (realm && realm.treasury !== undefined) {
+    const paid = Math.round(Math.min(Math.max(0, realm.treasury), rawCost) * 10) / 10;
+    realm.treasury = Math.max(0, Math.round((realm.treasury - paid) * 10) / 10);
+    if (paid > 0 && realm.budget) {
+      realm.budget.pendingCycleTotals = realm.budget.pendingCycleTotals || {};
+      realm.budget.pendingCycleTotals.administrationAndJustice =
+        Math.round(((realm.budget.pendingCycleTotals.administrationAndJustice || 0) + paid) * 10) / 10;
+      if (realm.budget.lastReport) {
+        realm.budget.lastReport.administrationAndJustice =
+          Math.round(((realm.budget.lastReport.administrationAndJustice || 0) + paid) * 10) / 10;
+      }
+      realm.budget.financialJournal = realm.budget.financialJournal || [];
+      realm.budget.financialJournal.push({
+        id: `je-pacify-${realm.id}-${w.currentYear}-${w.month || 1}-${Math.floor(Math.random() * 10000)}`,
+        year: w.currentYear || 1042,
+        month: w.month || 1,
+        statementScope: 'Operating',
+        debitAccount: 'Occupation & Pacification Expense',
+        creditAccount: 'Crown Fisc Cash Vault',
+        amount: paid,
+        memo,
+        counterparty,
+      });
+      if (realm.budget.financialJournal.length > 140) {
+        realm.budget.financialJournal = realm.budget.financialJournal.slice(-140);
+      }
+    }
+    return paid;
+  }
+
+  const paidPersonal = Math.round(Math.min(Math.max(0, spender.treasury || 0), rawCost) * 10) / 10;
+  spender.treasury = Math.max(0, Math.round(((spender.treasury || 0) - paidPersonal) * 10) / 10);
+  return paidPersonal;
+}
+
 export function transferCountySovereignty(
   countyId: string,
   newOwner: Character,
@@ -2226,6 +2285,7 @@ export function transferCountySovereignty(
   const county = w.counties?.find((c) => c.id === countyId);
   if (!county || !newOwner) return;
 
+  const curYear = w.currentYear || 1042;
   const oldRealmId = county.realmId;
   const newRealmId = newOwner.realmId;
   county.rulerId = newOwner.id;
@@ -2233,14 +2293,89 @@ export function transferCountySovereignty(
   if (newRealmId && oldRealmId !== newRealmId) {
     const oldRealm = w.realms?.find((r) => r.id === oldRealmId);
     const newRealm = w.realms?.find((r) => r.id === newRealmId);
+
+    // Detect if the county OR the defending state was recently conquered (within 10 years)
+    const yearsSinceCountyConquest =
+      county.lastConqueredYear !== undefined ? curYear - county.lastConqueredYear : Infinity;
+    const yearsSinceRealmConquest =
+      oldRealm?.lastConqueredYear !== undefined ? curYear - oldRealm.lastConqueredYear : Infinity;
+    const countyRecentlyConquered =
+      yearsSinceCountyConquest <= 10 || (county.pacifiedUntilYear || 0) >= curYear;
+    const stateRecentlyConquered = Boolean(
+      oldRealm &&
+        (yearsSinceRealmConquest <= 10 ||
+          (oldRealm.recentlyConqueredUntilYear || 0) >= curYear ||
+          (oldRealm.foundedBySecession && yearsSinceRealmConquest <= 10))
+    );
+    const isRecentlyConquered = countyRecentlyConquered || stateRecentlyConquered;
+    const priorStacks = Math.max(
+      county.recentConquestCount || 0,
+      oldRealm?.recentConquestCount || 0
+    );
+
     if (oldRealm) {
       oldRealm.countyIds = (oldRealm.countyIds || []).filter((id) => id !== county.id);
+      oldRealm.lastConqueredYear = curYear;
+      oldRealm.recentlyConqueredUntilYear = Math.max(oldRealm.recentlyConqueredUntilYear || 0, curYear + 10);
+      oldRealm.recentConquestCount = (oldRealm.recentConquestCount || 0) + 1;
     }
     if (newRealm) {
       newRealm.countyIds = newRealm.countyIds || [];
       if (!newRealm.countyIds.includes(county.id)) newRealm.countyIds.push(county.id);
     }
     county.realmId = newRealmId;
+
+    // Stamp conquest & apply War Exhaustion + Financial Pacification Penalty when conquering a recently conquered state/county
+    county.lastConqueredYear = curYear;
+    county.pacifiedUntilYear = curYear + 10;
+    county.recentConquestCount = (county.recentConquestCount || 0) + 1;
+
+    const countyBurgsList = (w.burgs || []).filter((b) => b.countyId === county.id);
+    const countyPop = countyBurgsList.reduce((sum, b) => sum + (b.population || 1200), 0);
+    const countyDev = county.development || 25;
+
+    if (newRealm) {
+      const baseExh = isRecentlyConquered
+        ? 11 + Math.min(12, priorStacks * 3.5) + (stateRecentlyConquered ? 4 : 0)
+        : 2.5;
+      adjustRealmWarExhaustion(newRealm.id, baseExh, w);
+
+      if (isRecentlyConquered) {
+        const recencyYears = Math.min(yearsSinceCountyConquest, yearsSinceRealmConquest);
+        const recencyMult = Number.isFinite(recencyYears) ? Math.max(0.65, 1.35 - recencyYears * 0.06) : 1.1;
+        const targetRawPenalty = Math.min(
+          260,
+          Math.max(45, (countyPop / 220 + countyDev * 1.35 + priorStacks * 18) * recencyMult)
+        );
+        const paidPenalty = bookPacificationExpenseOnRealm(
+          newRealm,
+          newOwner,
+          targetRawPenalty,
+          `Garrison & pacification indemnity for recently conquered ${county.name}`,
+          oldRealm?.name || county.name,
+          w
+        );
+        newRealm.pacificationPenaltyUntilYear = Math.max(
+          newRealm.pacificationPenaltyUntilYear || 0,
+          curYear + 8
+        );
+        newRealm.pacificationPenaltyRate = Math.min(
+          45,
+          Math.round(((newRealm.pacificationPenaltyRate || 0) + Math.max(3, targetRawPenalty * 0.075)) * 10) / 10
+        );
+
+        if (!w.history) w.history = [];
+        w.history.unshift({
+          id: `hist_reconq_${county.id}_${curYear}_${w.history.length}`,
+          year: curYear,
+          title: `Pacification Strain: ${county.name}`,
+          category: 'War & Conquest',
+          description: `Annexing recently conquered ${county.name}${oldRealm ? ` from war-weary ${oldRealm.name}` : ''} strained ${newRealm.name} (+${Math.round(baseExh)}% War Exhaustion${paidPenalty > 0 ? `, -${Math.round(paidPenalty)}g Crown pacification outlay` : ''}, +8yr occupation burden).`,
+          primaryActorId: newOwner.id,
+          realmId: newRealm.id,
+        });
+      }
+    }
 
     // Clear or reassign conquered county's duchy link so it never pushes any duchy above 3 counties
     if (county.tier !== 'Duchy') {
@@ -2296,6 +2431,15 @@ export function transferCountySovereignty(
         }
       }
     }
+
+    // Apply unrest & pacification window on conquered burgs
+    for (const b of countyBurgsList) {
+      b.lastConqueredYear = curYear;
+      b.pacifiedUntilYear = curYear + 10;
+      b.recentConquestCount = (b.recentConquestCount || 0) + 1;
+      b.unrest = Math.min(100, Math.round((b.unrest || 0) + (isRecentlyConquered ? 26 : 12)));
+      b.postWarRecoveryYears = Math.max(b.postWarRecoveryYears || 0, 4);
+    }
   }
 
   // Transfer all sibling burgs and holdings in this county
@@ -2318,6 +2462,11 @@ export function transferCountySovereignty(
       Array.from(siblingBurgIds).some((bid) => h.id === `holding_${bid}` || h.id.endsWith(bid))
     ) {
       h.ownerId = newOwner.id;
+      if (newRealmId && oldRealmId !== newRealmId) {
+        h.lastConqueredYear = curYear;
+        h.pacifiedUntilYear = curYear + 10;
+        h.recentConquestCount = (h.recentConquestCount || 0) + 1;
+      }
     }
   }
 
@@ -2341,8 +2490,11 @@ export function transferHoldingSovereignty(
   if (targetCountyId && w.counties?.some((c) => c.id === targetCountyId)) {
     transferCountySovereignty(targetCountyId, newOwner, w);
   }
+  const curYear = w.currentYear || 1042;
   if (holding) {
     holding.ownerId = newOwner.id;
+    holding.lastConqueredYear = holding.lastConqueredYear ?? curYear;
+    holding.pacifiedUntilYear = holding.pacifiedUntilYear ?? curYear + 10;
   }
   if (matchingBurg) {
     matchingBurg.ownerId = newOwner.id;

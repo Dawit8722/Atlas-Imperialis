@@ -22,6 +22,7 @@ import {
 } from '../../types/world';
 import {
   generateWorld,
+  generateWorldSeedFromNamingEngine,
   createBlankOceanWorld,
   createWorldFromHeightmap,
 } from '../../engine/worldGenerator';
@@ -81,9 +82,7 @@ function clampSeaLevel(value: number, mode: CreationMode): number {
 }
 
 function makeFreshSeed(): string {
-  const prefixes = ['aethel', 'valen', 'korv', 'solis', 'drak', 'myr', 'calen', 'ost', 'vorn', 'thal'];
-  const p = prefixes[Math.floor(Math.random() * prefixes.length)];
-  return `${p}-${Date.now().toString(36).slice(-4)}-${Math.random().toString(36).slice(2, 5)}`;
+  return generateWorldSeedFromNamingEngine();
 }
 
 export const NewWorldModal: React.FC<NewWorldModalProps> = ({
@@ -302,6 +301,7 @@ export const NewWorldModal: React.FC<NewWorldModalProps> = ({
           if (mode === 'procedural') {
             const nextWorld = generateWorld({
               ...currentSettings,
+              name: undefined,
               seed: cleanSeed,
               template,
               climateTemplate: climate,
@@ -328,6 +328,7 @@ export const NewWorldModal: React.FC<NewWorldModalProps> = ({
           if (mode === 'blank') {
             const blank = createBlankOceanWorld(cleanSeed, {
               ...currentSettings,
+              name: undefined,
               climateTemplate: climate,
               seaLevel,
               terrainSim: {
@@ -358,6 +359,7 @@ export const NewWorldModal: React.FC<NewWorldModalProps> = ({
               cleanSeed,
               {
                 ...currentSettings,
+                name: undefined,
                 climateTemplate: climate,
                 seaLevel,
                 terrainSim: {

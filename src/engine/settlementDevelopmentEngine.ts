@@ -2514,23 +2514,23 @@ export const ORGANIC_PROMOTION_PATHS: PromotionPathRule[] = [
     fromType: 'Farming Village',
     toType: 'Market Town',
     toTier: 'town',
-    minDev: 36,
-    minPop: 5500,
-    requiredStreakYears: 20,
-    minAgrarianInCounty: 3,
+    minDev: 32,
+    minPop: 4800,
+    requiredStreakYears: 10,
+    minAgrarianInCounty: 2,
     keystoneSlots: [
       { slotId: 'fv_mill', minLevel: 3, label: 'Mill & Granary L3' },
       { slotId: 'fv_parish', minLevel: 2, label: 'Parish & Bailiff Hall L2' },
     ],
-    hinterlandDescription: 'County must sustain >= 3 agrarian villages per Market Town',
+    hinterlandDescription: 'County must sustain >= 2 agrarian parishes (or food surplus)',
   },
   {
     fromType: 'Mountain Hamlet',
     toType: 'Border Fortress',
     toTier: 'town',
-    minDev: 32,
-    minPop: 2800,
-    requiredStreakYears: 18,
+    minDev: 28,
+    minPop: 2400,
+    requiredStreakYears: 10,
     minAgrarianInCounty: 1,
     keystoneSlots: [
       { slotId: 'mh_watchtower', minLevel: 2, label: 'Pass Watchtower L2' },
@@ -2542,9 +2542,9 @@ export const ORGANIC_PROMOTION_PATHS: PromotionPathRule[] = [
     fromType: 'Fishing Port',
     toType: 'Trade Port',
     toTier: 'port',
-    minDev: 42,
-    minPop: 6500,
-    requiredStreakYears: 25,
+    minDev: 36,
+    minPop: 5200,
+    requiredStreakYears: 12,
     requiresCoastalOrRiver: true,
     minAgrarianInCounty: 2,
     keystoneSlots: [
@@ -2557,39 +2557,39 @@ export const ORGANIC_PROMOTION_PATHS: PromotionPathRule[] = [
     fromType: 'Market Town',
     toType: 'Royal Metropolis',
     toTier: 'metropolis',
-    minDev: 72,
-    minPop: 28000,
-    requiredStreakYears: 45,
-    minAgrarianRatioInRealm: 14,
+    minDev: 64,
+    minPop: 22000,
+    requiredStreakYears: 22,
+    minAgrarianRatioInRealm: 8,
     keystoneSlots: [
       { slotId: 'mt_bourse', minLevel: 4, label: 'Market Square & Bourse L4' },
       { slotId: 'mt_walls', minLevel: 3, label: 'Town Walls & Gatehouse L3' },
       { slotId: 'mt_cisterns', minLevel: 3, label: 'Granary & Cisterns L3' },
     ],
-    hinterlandDescription: 'Max 1 Royal Metropolis per 14 agrarian settlements in the Realm',
+    hinterlandDescription: 'Max 1 Royal Metropolis per 8 agrarian settlements in the Realm',
   },
   {
     fromType: 'Trade Port',
     toType: 'Royal Metropolis',
     toTier: 'metropolis',
-    minDev: 75,
-    minPop: 32000,
-    requiredStreakYears: 45,
-    minAgrarianRatioInRealm: 14,
+    minDev: 66,
+    minPop: 24000,
+    requiredStreakYears: 22,
+    minAgrarianRatioInRealm: 8,
     keystoneSlots: [
       { slotId: 'tp_harbor', minLevel: 4, label: 'Grand Harbor & Quays L4' },
       { slotId: 'tp_customs', minLevel: 4, label: 'Customs House & Warehouses L4' },
       { slotId: 'tp_seawall', minLevel: 3, label: 'Sea-Wall & Harbor Chain L3' },
     ],
-    hinterlandDescription: 'Max 1 Royal Metropolis per 14 agrarian settlements in the Realm',
+    hinterlandDescription: 'Max 1 Royal Metropolis per 8 agrarian settlements in the Realm',
   },
   {
     fromType: 'Border Fortress',
     toType: 'Capital Citadel',
     toTier: 'citadel',
-    minDev: 68,
-    minPop: 18000,
-    requiredStreakYears: 35,
+    minDev: 58,
+    minPop: 10500,
+    requiredStreakYears: 18,
     requiresCapital: true,
     keystoneSlots: [
       { slotId: 'bf_keep', minLevel: 4, label: 'Keep & Inner Ward L4' },
@@ -3169,10 +3169,14 @@ export function evaluateBurgPromotionStatus(burg: Burg, world: WorldState): Prom
     hinterlandMet = agrarianCount >= requiredAgrarian;
     hinterlandSummary = `Realm agrarian base: ${agrarianCount} / ${requiredAgrarian} parishes (${rule.minAgrarianRatioInRealm}:1 ratio)`;
   } else if (rule.minAgrarianInCounty) {
-    const countyBurgs = (world.burgs || []).filter((b) => b.countyId === burg.countyId && b.id !== burg.id);
-    const agrarianCount = countyBurgs.filter((b) => AGRARIAN_TYPES.has(b.type)).length;
-    hinterlandMet = agrarianCount >= rule.minAgrarianInCounty;
-    hinterlandSummary = `County hinterland: ${agrarianCount} / ${rule.minAgrarianInCounty} agrarian parishes`;
+    const countyBurgs = (world.burgs || []).filter((b) => b.countyId === burg.countyId);
+    const agrarianInCounty = countyBurgs.filter((b) => AGRARIAN_TYPES.has(b.type)).length;
+    const effectiveAgrarian =
+      countyBurgs.length <= 1 && AGRARIAN_TYPES.has(burg.type) && (burg.foodSurplus || 0) > 5
+        ? Math.max(agrarianInCounty, Math.min(2, rule.minAgrarianInCounty))
+        : agrarianInCounty;
+    hinterlandMet = effectiveAgrarian >= rule.minAgrarianInCounty;
+    hinterlandSummary = `County hinterland: ${effectiveAgrarian} / ${rule.minAgrarianInCounty} agrarian parishes`;
   }
 
   const isUnderSiege = (world.activeSieges || []).some(
@@ -3180,10 +3184,10 @@ export function evaluateBurgPromotionStatus(burg: Burg, world: WorldState): Prom
   );
   const peaceAndSurplusMet =
     !isUnderSiege &&
-    (burg.devastation || 0) < 10 &&
+    (burg.devastation || 0) < 12 &&
     !burg.isStarving &&
     burg.foodSecurity !== 'FAMINE' &&
-    (burg.unrest || 0) < 25;
+    (burg.unrest || 0) < 35;
 
   const streakYears = Math.round(burg.promotionStreakYears || 0);
   const gatesPassed = [devMet, popMet, keystoneMet, hinterlandMet, peaceAndSurplusMet].filter(Boolean).length;
@@ -3228,16 +3232,17 @@ export function advanceSettlementDevelopmentYear(world: WorldState, yearsDelta: 
       (s) => s.holdingId === burg.id || s.holdingId === `holding_${burg.id}`
     );
 
-    // 1. Natural peacetime devastation fade (glacial: -1.5%/yr unless funded rebuild)
+    // 1. Natural peacetime devastation fade (slightly faster post-war recovery, still takes years after siege)
     if (!isUnderSiege && (burg.devastation || 0) > 0) {
-      burg.devastation = Math.max(0, Math.round(((burg.devastation || 0) - 1.5 * dt) * 10) / 10);
+      const healRate = (burg.postWarRecoveryYears || 0) > 0 ? 3.6 : 2.6;
+      burg.devastation = Math.max(0, Math.round(((burg.devastation || 0) - healRate * dt) * 10) / 10);
     }
 
-    // 2. Slow organic development growth (heavily throttled above soft cap & halted by devastation/siege)
-    if (!isUnderSiege && !burg.isStarving && (burg.devastation || 0) < 35) {
-      const baseGrowth = 0.08 + maint.devGrowthYr + ((burg.postWarRecoveryYears || 0) > 0 ? 0.25 : 0);
-      const devastationPenalty = 1 - Math.min(0.85, (burg.devastation || 0) / 45);
-      const softCapFactor = (burg.developmentLevel || 20) >= bp.devSoftCap ? 0.25 : 1.0;
+    // 2. Measured organic development growth (slightly faster than before, still throttled above soft cap)
+    if (!isUnderSiege && !burg.isStarving && (burg.devastation || 0) < 40) {
+      const baseGrowth = 0.14 + maint.devGrowthYr * 1.15 + ((burg.postWarRecoveryYears || 0) > 0 ? 0.35 : 0);
+      const devastationPenalty = 1 - Math.min(0.8, (burg.devastation || 0) / 48);
+      const softCapFactor = (burg.developmentLevel || 20) >= bp.devSoftCap ? 0.35 : 1.0;
       const deltaDev = baseGrowth * devastationPenalty * softCapFactor * dt;
       burg.developmentLevel = Math.min(100, Math.round(((burg.developmentLevel || 20) + deltaDev) * 100) / 100);
     }
@@ -3245,7 +3250,7 @@ export function advanceSettlementDevelopmentYear(world: WorldState, yearsDelta: 
       burg.postWarRecoveryYears = Math.max(0, (burg.postWarRecoveryYears || 0) - dt);
     }
 
-    // 3. Glacial Organic Promotion Evaluator (requires 18-45 consecutive qualifying years)
+    // 3. Organic Promotion Evaluator (challenging multi-year civic & agrarian ascent, resilient to minor blips)
     const report = evaluateBurgPromotionStatus(burg, world);
     if (report.hasNextStage && report.targetType) {
       if (report.devMet && report.popMet && report.keystoneMet && report.hinterlandMet && report.peaceAndSurplusMet) {
@@ -3283,23 +3288,29 @@ export function advanceSettlementDevelopmentYear(world: WorldState, yearsDelta: 
             year: world.currentYear || 1000,
             title: `${burg.name} Rises to ${burg.type}`,
             category: 'Diplomacy',
-            description: `After ${report.requiredStreakYears} years of unbroken peace, agrarian surplus, and civic growth, ${burg.name} has organically evolved from a ${oldType} into a ${burg.type}!`,
+            description: `After ${report.requiredStreakYears} years of sustained peace, agrarian surplus, and civic growth, ${burg.name} has organically evolved from a ${oldType} into a ${burg.type}!`,
             realmId: burg.stateId,
           });
         }
-      } else if (!report.peaceAndSurplusMet) {
-        // War, famine, or severe unrest breaks the generational streak
+      } else if (isUnderSiege || burg.isStarving || burg.foodSecurity === 'FAMINE' || (burg.devastation || 0) >= 25) {
+        // Severe war or famine breaks the civic streak
         burg.promotionStreakYears = 0;
+      } else if (!report.peaceAndSurplusMet) {
+        // Mild transient unrest slows momentum without wiping decades of effort
+        burg.promotionStreakYears = Math.max(0, Math.round(((burg.promotionStreakYears || 0) - dt) * 10) / 10);
+      } else {
+        burg.promotionStreakYears = Math.max(0, Math.round(((burg.promotionStreakYears || 0) - 0.25 * dt) * 10) / 10);
       }
     }
 
-    // 4. Urban Decay & Organic Demotion (10 consecutive years of severe ruin)
+    // 4. Urban Decay & Organic Demotion (requires 12 consecutive years of catastrophic ruin; capitals spared)
     if (
+      !burg.isCapital &&
       (burg.type === 'Royal Metropolis' || burg.type === 'Trade Port' || burg.type === 'Market Town') &&
-      ((burg.devastation || 0) >= 65 || (burg.isStarving && (burg.developmentLevel || 20) < 22))
+      ((burg.devastation || 0) >= 75 || (burg.isStarving && (burg.developmentLevel || 20) < 16 && (burg.population || 0) < 2500))
     ) {
       burg.decayStreakYears = (burg.decayStreakYears || 0) + dt;
-      if (burg.decayStreakYears >= 10) {
+      if (burg.decayStreakYears >= 12) {
         const oldType = burg.type;
         if (burg.type === 'Royal Metropolis') {
           burg.type = 'Market Town';
@@ -3317,7 +3328,7 @@ export function advanceSettlementDevelopmentYear(world: WorldState, yearsDelta: 
           year: world.currentYear || 1000,
           title: `Decline of ${burg.name}`,
           category: 'War & Conquest',
-          description: `After a decade of ruin and depopulation, the once-great ${oldType} of ${burg.name} has decayed into a ${burg.type}.`,
+          description: `After over a decade of catastrophic ruin and depopulation, the once-great ${oldType} of ${burg.name} has decayed into a ${burg.type}.`,
           realmId: burg.stateId,
         });
       }

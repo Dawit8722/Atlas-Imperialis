@@ -2,7 +2,7 @@ import React, { useRef, useEffect, useState, useCallback, useMemo, useImperative
 import { WorldState, WorldCell, Burg, Realm, County, Army, Point2D, TradeRoute, Season, WeatherEvent, SeasonalState, TerrainSimConfig, PaintBrushMode, MapMode, RouteClassification } from '../types/world';
 import { renderAtlasMap, AtlasRenderOptions } from '../engine/atlasMapRenderer';
 import { getArmyPositionAtProgress } from '../engine/armyPathfinding';
-import { getCachedTerrainSim } from '../engine/worldGenerator';
+import { getCachedTerrainSim, resolveDistinctWorldName } from '../engine/worldGenerator';
 import { FlowEconomyEngine } from '../engine/flowEconomyEngine';
 import {
   ZoomIn,
@@ -60,6 +60,7 @@ export interface MapCanvasHandle {
   centerOnRealm: (realm: Realm) => void;
   centerOnPoint: (worldX: number, worldY: number, zoom?: number) => void;
   resetView: () => void;
+  setMapMode: (mode: MapMode) => void;
 }
 
 interface MapCanvasProps {
@@ -137,6 +138,7 @@ const BRUSH_MODE_LABELS: Record<PaintBrushMode, string> = {
   realm: 'Paint Interstate Border',
   duchy: 'Paint Inter-Duchy Border',
   county: 'Paint County Border',
+  religion: 'Paint Faith / Religion',
   draw_border: 'Border Pen & Classifier',
   clear_border: 'Erase Border Override',
   draw_route: 'Draw Route (Overland / Sea)',
@@ -216,10 +218,18 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
   const [isEditingPlate, setIsEditingPlate] = useState(false);
   const [plateDraft, setPlateDraft] = useState('');
 
-  const resolvedWorldName =
-    world.settings.name?.trim() ||
-    world.realms[0]?.name.replace(/^(Kingdom of|High Realm of|Archduchy of)\s*/i, '') ||
-    'Atlas Imperialis';
+  const resolvedWorldName = useMemo(
+    () =>
+      world.settings.name?.trim() ||
+      resolveDistinctWorldName(
+        String(world.settings.seed || 'atlas'),
+        world.cultures || [],
+        world.realms || [],
+        world.burgs || [],
+        world.characters || []
+      ),
+    [world.settings.name, world.settings.seed, world.cultures, world.realms, world.burgs, world.characters]
+  );
 
   useEffect(() => {
     if (isEditingPlate) {
@@ -1833,6 +1843,7 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
       centerOnRealm,
       centerOnPoint,
       resetView,
+      setMapMode,
     }),
     [centerOnBurg, centerOnCounty, centerOnRealm, centerOnPoint, resetView]
   );
@@ -1845,6 +1856,13 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
     if (brushMode === 'realm') {
       const r = world.realms.find((rm) => rm.id === brushConfig?.targetRealmId);
       return r?.color || '#f59e0b';
+    }
+    if (brushMode === 'religion') {
+      const rel =
+        world.religions?.find(
+          (r) => r.id === brushConfig?.targetReligionId || r.name === brushConfig?.targetReligionId
+        ) || world.religions?.[0];
+      return rel?.color || '#f59e0b';
     }
     if (brushMode === 'duchy') return '#f59e0b';
     if (brushMode === 'county') return '#c084fc';
@@ -1859,7 +1877,14 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
     if (brushMode === 'swamp') return '#2dd4bf';
     if (brushMode === 'smooth' || brushMode === 'clear_biome') return '#d6d3d1';
     return '#f59e0b';
-  }, [brushMode, brushConfig?.targetRealmId, world.realms, routeCategory]);
+  }, [
+    brushMode,
+    brushConfig?.targetRealmId,
+    brushConfig?.targetReligionId,
+    world.realms,
+    world.religions,
+    routeCategory,
+  ]);
 
   const screenBrushRadius = isPlacementTool ? 10 : brushSize * zoom;
   const falloffRatio = brushFalloff === 'soft' ? 0.35 : brushFalloff === 'hard' ? 0.76 : 0.55;

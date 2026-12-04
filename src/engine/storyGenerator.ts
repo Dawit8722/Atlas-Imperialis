@@ -111,6 +111,7 @@ const CULTURAL_FLAVORS: Record<CulturalLinguisticFamily, CulturalFlavor> = {
     hall: 'frescoed palatine loggia',
     drink: 'sweet lagoon malvasia',
     weapon: 'basket-hilted rapier',
+    oathSubject: 'the ancient maritime charters and harbor bells',
     courtyard: 'lantern-lit marble quay',
   },
 };

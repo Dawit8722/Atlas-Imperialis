@@ -625,6 +625,10 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
   const netNonOperating = round1(mintingIncome - buildingSubsidies - loanInterest);
   const netIncome = round1(operatingIncome + netNonOperating);
 
+  // PATCH 3: Calculate actual civil list percentage dynamically instead of hardcoding 18%
+  const civilListPct =
+    report.civilListRatePct ?? (totalRevenue > 0 ? Math.round((civilList / totalRevenue) * 100) : 0);
+
   const revDenom = Math.max(0.1, totalRevenue);
   const makePnLLine = (
     id: string,
@@ -661,7 +665,8 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
     makePnLLine('is-def-tot', 'Cost of Defense', '5099', 'Total Direct Defense Cost', 'All standing and mobilized military outlays', -defenseCostTotal, { isSubtotal: true, tone: 'negative' }),
     makePnLLine('is-gross', 'Cost of Defense', '5999', 'Gross Fiscal Surplus (Before Court & Admin)', 'Operating revenue net of military readiness', grossSurplus, { isSubtotal: true, tone: grossSurplus >= 0 ? 'positive' : 'negative' }),
 
-    makePnLLine('is-opx-civ', 'Operating Expenses', '6010', 'Royal Household & Civil List', '18% stipend funding court staff, liveries & hospitality', -civilList, { tone: 'negative' }),
+    // PATCH 3 APPLIED HERE
+    makePnLLine('is-opx-civ', 'Operating Expenses', '6010', 'Royal Household & Civil List', `${civilListPct}% of crown revenue funding court staff, liveries & hospitality`, -civilList, { tone: 'negative' }),
     makePnLLine('is-opx-adm', 'Operating Expenses', '6020', 'Administration, Sheriffs & Justice', 'Chancery writs, assizes, judges & royal progresses', -adminJustice, { tone: 'negative' }),
     makePnLLine('is-opx-dip', 'Operating Expenses', '6030', 'Diplomacy & Noble Patronage', 'Foreign envoys, vassal favors & court gifts', -diplomacyPatronage, { tone: 'negative' }),
     makePnLLine('is-opx-rel', 'Operating Expenses', '6040', 'Ecclesiastical & Abbey Patronage', 'Monastic endowments & sacred tithes', -religiousPatronage, { tone: 'negative' }),
@@ -688,10 +693,23 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
     : round1(operatingIncome + mintingIncome - loanInterest + workingCapitalAdj);
 
   const buildingCapexOutflow = latestPeriod ? -Math.abs(latestPeriod.buildingCapex) : -buildingSubsidies;
-  const fleetInvestmentOutflow = round1(-charteredShips * 1.2);
+  
+  // PATCH 1: Read explicit fleet charter & military capex outflows if available (falls back to heuristic for Turn 0)
+  const fleetInvestmentOutflow = latestPeriod
+    ? -Math.abs(latestPeriod.fleetCharterOutflow ?? 0)
+    : round1(-charteredShips * 1.2);
+  const militaryCapexOutflow = latestPeriod
+    ? -Math.abs(latestPeriod.militaryCapex ?? 0)
+    : 0;
+
   const investingCashFlow = latestPeriod
     ? latestPeriod.investingCashFlow
-    : round1(buildingCapexOutflow + fleetInvestmentOutflow);
+    : round1(buildingCapexOutflow + fleetInvestmentOutflow + militaryCapexOutflow);
+
+  // PATCH 1: Calculate the unreconciled residual plug transparently
+  const unreconciledOutflow = round1(
+    investingCashFlow - buildingCapexOutflow - fleetInvestmentOutflow - militaryCapexOutflow
+  );
 
   const debtIssued = latestPeriod ? latestPeriod.debtIssued : round1(realm.budget?.pendingCycleTotals?.debtIssued || 0);
   const debtRepaid = latestPeriod ? latestPeriod.debtRepaid : round1(realm.budget?.pendingCycleTotals?.debtRepaid || 0);
@@ -756,13 +774,33 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
       amount: buildingCapexOutflow,
       tone: buildingCapexOutflow < 0 ? 'negative' : 'neutral',
     },
+    // PATCH 1 APPLIED HERE: Separate Fleet and Unreconciled lines
     {
       id: 'cf-inv-fleet',
       section: 'Investing Activities',
       code: 'CFI-2',
       account: 'Chartered Naval Transport & Logistics',
       note: 'Ship charters & maritime logistics deployment',
-      amount: round1(investingCashFlow - buildingCapexOutflow),
+      amount: fleetInvestmentOutflow,
+      tone: fleetInvestmentOutflow < 0 ? 'negative' : 'neutral',
+    },
+    {
+      id: 'cf-inv-mil',
+      section: 'Investing Activities',
+      code: 'CFI-3',
+      account: 'Troop Levies & Mercenary Charters',
+      note: 'Standing men-at-arms recruitment & mercenary contracts',
+      amount: militaryCapexOutflow,
+      tone: militaryCapexOutflow < 0 ? 'negative' : 'neutral',
+    },
+    {
+      id: 'cf-inv-unrec',
+      section: 'Investing Activities',
+      code: 'CFI-4',
+      account: 'Unreconciled Treasury Movement',
+      note: 'Outflow not attributable to a recorded capital or financing event — investigate',
+      amount: unreconciledOutflow,
+      tone: unreconciledOutflow < 0 ? 'negative' : 'neutral',
     },
     {
       id: 'cf-inv-total',
@@ -991,7 +1029,7 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
   // =========================================================================
   const loanUnit = Math.max(60, Math.round(gdpMonthly * 0.45));
   const maxLoans = Math.max(3, Math.floor(gdpMonthly / 40));
-const creditLimit = Math.max(240, Math.round(gdpMonthly * 4.5));
+  const creditLimit = Math.max(240, Math.round(gdpMonthly * 4.5));
   const currentRatio =
     currentLiabilitiesTotal > 0 ? round2(currentAssetsTotal / currentLiabilitiesTotal) : round2(currentAssetsTotal);
   const debtToAssetsPct = totalAssets > 0 ? round1((totalLiabilities / totalAssets) * 100) : 0;

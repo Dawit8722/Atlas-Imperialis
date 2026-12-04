@@ -539,8 +539,8 @@ export const RealmFinancialStatementsView: React.FC<RealmFinancialStatementsView
                     </td>
                   </tr>
                 ) : (
-                  filteredJournal.map((je) => (
-                    <tr key={je.id} className="hover:bg-white/[0.02]">
+                  filteredJournal.map((je, idx) => (
+                    <tr key={`${je.id}_${idx}`} className="hover:bg-white/[0.02]">
                       <td className="px-3 py-2 font-mono tabular-nums text-stone-400 whitespace-nowrap">
                         Y{je.year} M{String(je.month).padStart(2, '0')}
                       </td>
