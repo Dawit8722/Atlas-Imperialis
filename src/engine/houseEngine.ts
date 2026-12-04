@@ -1,4 +1,5 @@
 import type {
+  AllianceType,
   Character,
   Claim,
   CoatOfArmsData,
@@ -6,7 +7,14 @@ import type {
   WorldState,
 } from '../types/world';
 import { isNobleOrigin } from '../utils/heraldryBridge';
-import { checkMarriageLegality } from './deathAndJusticeEngine';
+import {
+  checkMarriageLegality,
+  evaluateMarriageHindrance,
+  isLandedNobleCharacter,
+} from './deathAndJusticeEngine';
+import type { WorldTickIndex } from '../utils/worldIndex';
+import { getPrestigeRank, computeCharacterInfluence } from './characterStandingEngine';
+import { sanitizeHouseName } from './namingEngine';
 
 export type HousePowerTier =
   | 'Paramount Dynasty'
@@ -107,11 +115,38 @@ function classifyHouseTier(influenceScore: number, holdsRealm: boolean): HousePo
   return 'Minor House';
 }
 
-export function computeHouseProfile(houseName: string, world: WorldState): HouseProfile {
-  const normalized = (houseName || '').trim();
-  const members = (world.characters || []).filter(
-    (c) => (c.houseName || '').trim() === normalized
-  );
+export function computeHouseProfile(
+  houseName: string,
+  world: WorldState,
+  idx?: WorldTickIndex
+): HouseProfile {
+  const normalized = sanitizeHouseName(houseName);
+  const isUnlandedCommoner = !normalized || /^unknown$/i.test(normalized);
+  if (isUnlandedCommoner) {
+    return {
+      houseName: 'Commoners',
+      motto: 'Hearth, Plow & Honest Labor',
+      livingMembers: [],
+      ancestors: [],
+      allMembers: [],
+      cadetBranchNames: [],
+      heldRealmIds: [],
+      heldCountyIds: [],
+      heldBurgIds: [],
+      ancestralClaims: [],
+      revokedAncestralClaims: [],
+      maritalAllianceHouses: [],
+      alliedRealmNames: [],
+      totalPrestige: 0,
+      influenceScore: 6,
+      powerTier: 'Minor House',
+      negotiatingPower: -6,
+      marriageAppeal: 12,
+    };
+  }
+  const members = idx
+    ? (idx.charsByHouse.get(normalized) || []).slice()
+    : (world.characters || []).filter((c) => (c.houseName || '').trim() === normalized);
   const livingMembers = members
     .filter((c) => c.isAlive !== false)
     .sort(
@@ -133,12 +168,26 @@ export function computeHouseProfile(houseName: string, world: WorldState): House
   const heldCountyIds = (world.counties || [])
     .filter((ct) => ct.rulerId && memberIds.has(ct.rulerId))
     .map((ct) => ct.id);
-  const heldBurgIds = (world.burgs || [])
-    .filter((b) => b.ownerId && memberIds.has(b.ownerId))
-    .map((b) => b.id);
+  const heldBurgIds: string[] = [];
+  if (idx) {
+    for (const m of members) {
+      const mBurgs = idx.burgsByOwner.get(m.id);
+      if (mBurgs) {
+        for (const b of mBurgs) heldBurgIds.push(b.id);
+      }
+    }
+  } else {
+    for (const b of world.burgs || []) {
+      if (b.ownerId && memberIds.has(b.ownerId)) heldBurgIds.push(b.id);
+    }
+  }
 
   const primaryRealmId = heldRealmIds[0] || head?.realmId;
-  const primaryRealm = (world.realms || []).find((r) => r.id === primaryRealmId);
+  const primaryRealm = idx
+    ? primaryRealmId
+      ? idx.realmById.get(primaryRealmId)
+      : undefined
+    : (world.realms || []).find((r) => r.id === primaryRealmId);
 
   const cadetRec = world.cadetHouses?.[normalized];
   const cadetBranchNames = Object.values(world.cadetHouses || {})
@@ -151,15 +200,24 @@ export function computeHouseProfile(houseName: string, world: WorldState): House
   const seenClaimKey = new Set<string>();
 
   for (const m of members) {
-    for (const cl of m.claims || []) {
+    if (!m.claims || m.claims.length === 0) continue;
+    for (const cl of m.claims) {
       if (!cl.isAncestral && cl.originHouse !== normalized) continue;
       const key = `${cl.holdingId}::${m.id}`;
       if (seenClaimKey.has(key)) continue;
       seenClaimKey.add(key);
 
       const holding = (world.holdings || []).find((h) => h.id === cl.holdingId);
-      const owner = holding ? (world.characters || []).find((c) => c.id === holding.ownerId) : undefined;
-      const ownerRealm = owner ? (world.realms || []).find((r) => r.id === owner.realmId) : undefined;
+      const owner = holding
+        ? idx
+          ? idx.charById.get(holding.ownerId)
+          : (world.characters || []).find((c) => c.id === holding.ownerId)
+        : undefined;
+      const ownerRealm = owner
+        ? idx
+          ? idx.realmById.get(owner.realmId)
+          : (world.realms || []).find((r) => r.id === owner.realmId)
+        : undefined;
 
       const entry: HouseAncestralClaimEntry = {
         claim: cl,
@@ -180,13 +238,15 @@ export function computeHouseProfile(houseName: string, world: WorldState): House
   const maritalHouseSet = new Set<string>();
   for (const m of livingMembers) {
     if (!m.spouseId) continue;
-    const sp = (world.characters || []).find((c) => c.id === m.spouseId && c.isAlive !== false);
-    if (sp && sp.houseName && sp.houseName !== normalized) {
+    const sp = idx
+      ? idx.charById.get(m.spouseId)
+      : (world.characters || []).find((c) => c.id === m.spouseId && c.isAlive !== false);
+    if (sp && sp.isAlive !== false && sp.houseName && sp.houseName !== normalized) {
       maritalHouseSet.add(sp.houseName);
     }
   }
   const alliedRealmNames = (primaryRealm?.alliedRealmIds || [])
-    .map((id) => (world.realms || []).find((r) => r.id === id)?.name)
+    .map((id) => (idx ? idx.realmById.get(id)?.name : (world.realms || []).find((r) => r.id === id)?.name))
     .filter(Boolean) as string[];
 
   // Compute Canonical House Prestige
@@ -360,8 +420,8 @@ export function evaluateMarriageProspect(
   candidate: Character,
   world: WorldState
 ): MarriageProspectEvaluation {
-  const suitorHouse = computeHouseProfile(suitor.houseName || 'Unknown', world);
-  const candidateHouse = computeHouseProfile(candidate.houseName || 'Unknown', world);
+  const suitorHouse = computeHouseProfile(suitor.houseName || '', world);
+  const candidateHouse = computeHouseProfile(candidate.houseName || '', world);
   const reasons: string[] = [];
 
   const legality = checkMarriageLegality(suitor, candidate, world);
@@ -378,16 +438,30 @@ export function evaluateMarriageProspect(
 
   let score = 16; // Base willingness for a suitable noble union
 
-  // 1. Direct impact of House Prestige & Influence on marriage prospects
+  // 1. Direct impact of House Prestige & Influence + Personal Standing on marriage prospects
   const influenceDelta = suitorHouse.influenceScore - candidateHouse.influenceScore;
   const prestigeTerm = Math.round(influenceDelta * 0.7 + suitorHouse.negotiatingPower * 0.45);
   score += prestigeTerm;
+  const suitorHouseLabel =
+    suitorHouse.houseName === 'Commoners' ? 'Commoner' : `House ${suitorHouse.houseName}`;
+  const candHouseLabel =
+    candidateHouse.houseName === 'Commoners' ? 'Commoner' : `House ${candidateHouse.houseName}`;
   if (prestigeTerm >= 8) {
-    reasons.push(`House ${suitorHouse.houseName} (${suitorHouse.powerTier}) commands high prestige (+${prestigeTerm})`);
+    reasons.push(`${suitorHouseLabel} (${suitorHouse.powerTier}) commands high prestige (+${prestigeTerm})`);
   } else if (prestigeTerm <= -8) {
-    reasons.push(`House ${candidateHouse.houseName} (${candidateHouse.powerTier}) outranks House ${suitorHouse.houseName} (${prestigeTerm})`);
+    reasons.push(`${candHouseLabel} (${candidateHouse.powerTier}) outranks ${suitorHouseLabel} (${prestigeTerm})`);
   } else {
     reasons.push(`Comparable dynastic prestige (${prestigeTerm >= 0 ? '+' : ''}${prestigeTerm})`);
+  }
+
+  const suitorPrestige = getPrestigeRank(suitor.prestige);
+  const suitorInf = computeCharacterInfluence(suitor, world);
+  const personalStandingDelta = Math.round(suitorPrestige.diplomaticBonus * 0.55 + suitorInf.diplomaticLeverage * 0.4);
+  if (personalStandingDelta !== 0) {
+    score += personalStandingDelta;
+    reasons.push(
+      `Personal Renown (${suitorPrestige.rank}, ${suitorInf.rank}: ${personalStandingDelta >= 0 ? '+' : ''}${personalStandingDelta})`
+    );
   }
 
   // 2. Personal rank & diplomacy
@@ -445,6 +519,132 @@ export function evaluateMarriageProspect(
     reasons.push('Royal House Prestige (+10)');
   }
 
+  // 5. Landed Fief Security, House Strength & Alliance Military Power
+  const suitorLanded = isLandedNobleCharacter(suitor, world);
+  const candidateLanded = isLandedNobleCharacter(candidate, world);
+  const suitorRealm = (world.realms || []).find((r) => r.id === suitor.realmId);
+  const suitorRealmBurgs = (world.burgs || []).filter((b) => b.stateId === suitor.realmId);
+  const isSuitorRealmExiled = Boolean(suitorRealm && (world.burgs?.length || 0) > 0 && suitorRealmBurgs.length === 0);
+
+  if (suitorLanded && !candidateLanded) {
+    const fiefBonus =
+      suitor.titleTier === 'Emperor' || suitor.titleTier === 'King' || suitor.titleTier === 'Duke'
+        ? 20
+        : suitor.titleTier === 'Count'
+        ? 14
+        : 10;
+    score += fiefBonus;
+    reasons.push(`Landed Estate & Title Security (+${fiefBonus})`);
+  } else if (isSuitorRealmExiled || (!suitorLanded && suitor.role === 'Exiled Claimant')) {
+    score -= 22;
+    reasons.push('Unlanded Exiled Claim (-22)');
+  }
+
+  // House numerical strength & dynastic permanence
+  const houseStrengthBonus =
+    suitorHouse.livingMembers.length >= 6
+      ? 12
+      : suitorHouse.livingMembers.length >= 3
+      ? 6
+      : suitorHouse.livingMembers.length <= 1 && !suitorLanded
+      ? -10
+      : 0;
+  if (houseStrengthBonus !== 0) {
+    score += houseStrengthBonus;
+    reasons.push(
+      houseStrengthBonus > 0
+        ? `Deep Dynastic Line (${suitorHouse.livingMembers.length} living kin, +${houseStrengthBonus})`
+        : `Fragile House Continuity (${suitorHouse.livingMembers.length} member, ${houseStrengthBonus})`
+    );
+  }
+
+  // Alliance military levy power brought by the suitor's realm
+  if (suitorRealm && !isSuitorRealmExiled) {
+    const levyPool = suitorRealmBurgs.reduce((acc, b) => acc + (b.levyPool || 0), 0);
+    const realmChars = (world.characters || []).filter((c) => c.isAlive !== false && c.realmId === suitorRealm.id);
+    const totalMaa = realmChars.reduce((acc, c) => acc + (c.menAtArms || 0), 0);
+    const allyCount = suitorRealm.alliedRealmIds?.length || 0;
+    const militaryPower = totalMaa + Math.round(levyPool * 0.45) + allyCount * 350;
+    const powerBonus =
+      militaryPower >= 3500 ? 18 : militaryPower >= 1800 ? 12 : militaryPower >= 800 ? 6 : 0;
+    if (powerBonus > 0) {
+      score += powerBonus;
+      reasons.push(`Alliance Military Power (~${militaryPower.toLocaleString()} host, +${powerBonus})`);
+    }
+  }
+
+  // 6. Hindering Trait Penalties & Oathbreaker Dishonor
+  const suitorHind = evaluateMarriageHindrance(suitor);
+  if (suitorHind.prospectPenalty < 0) {
+    score += suitorHind.prospectPenalty;
+    reasons.push(`Suitor Hindering Traits (${suitorHind.hinderingTraits.slice(0, 2).join(', ')}, ${suitorHind.prospectPenalty})`);
+  }
+  const curYear = world.currentYear || 1042;
+  if ((suitor.oathbreakerUntilYear ?? 0) > curYear || (suitorRealm?.oathbreakerUntilYear ?? 0) > curYear) {
+    score -= 28;
+    reasons.push('Oathbreaker House Dishonor (-28)');
+  }
+  if ((suitor.trucebreakerUntilYear ?? 0) > curYear || (suitorRealm?.trucebreakerUntilYear ?? 0) > curYear) {
+    score -= 32;
+    reasons.push('Trucebreaker Infamy (-32)');
+  }
+
+  // 7. Strict Fertility, Reproductive Window & Age Compatibility
+  const femalePartner = suitor.gender === 'female' ? suitor : candidate.gender === 'female' ? candidate : undefined;
+  const suitorHasLivingHeir = Boolean(
+    suitor.heirId ||
+      (suitor.children || []).some((cid) =>
+        (world.characters || []).some((c) => c.id === cid && c.isAlive !== false)
+      )
+  );
+  const candidateHasLivingHeir = Boolean(
+    candidate.heirId ||
+      (candidate.children || []).some((cid) =>
+        (world.characters || []).some((c) => c.id === cid && c.isAlive !== false)
+      )
+  );
+  const needsHeir = !suitorHasLivingHeir || !candidateHasLivingHeir;
+
+  if (femalePartner) {
+    const fAge = femalePartner.age || 22;
+    const fTraits = new Set([
+      ...(femalePartner.personalityTraits || []),
+      ...(femalePartner.congenitalTraits || []),
+      ...(femalePartner.physicalHealthTraits || []),
+    ]);
+    let fertDelta = 0;
+    if (fAge >= 18 && fAge <= 30) fertDelta = needsHeir ? 18 : 10;
+    else if (fAge <= 36) fertDelta = needsHeir ? 8 : 4;
+    else if (fAge <= 41) fertDelta = needsHeir ? -12 : -4;
+    else if (fAge <= 45) fertDelta = needsHeir ? -38 : -20;
+    else fertDelta = needsHeir ? -95 : -65;
+
+    if (fTraits.has('Fecund') || fTraits.has('Fertile') || fTraits.has('Lustful')) fertDelta += 10;
+    if (fTraits.has('Infertile') || fTraits.has('Barren') || fTraits.has('Sterile') || fTraits.has('Chaste')) fertDelta -= 45;
+
+    score += fertDelta;
+    reasons.push(
+      fertDelta >= 0
+        ? `Strong Fertility Prospect (age ${fAge}, +${fertDelta})`
+        : `Low Reproductive Fertility (age ${fAge}, ${fertDelta})`
+    );
+  }
+
+  const ageGap = Math.abs((suitor.age || 22) - (candidate.age || 22));
+  const minAge = Math.min(suitor.age || 22, candidate.age || 22);
+  const maxAge = Math.max(suitor.age || 22, candidate.age || 22);
+  if (minAge <= 25 && maxAge >= 42) {
+    score -= 105;
+    reasons.push(`Incompatible Youth-Elder Match (${minAge} vs ${maxAge}, -105)`);
+  } else if (ageGap > 18) {
+    const gapPen = -Math.min(110, 35 + (ageGap - 18) * 6);
+    score += gapPen;
+    reasons.push(`Wide Age Disparity (${ageGap} yrs, ${gapPen})`);
+  } else if (ageGap >= 14) {
+    score -= 14;
+    reasons.push(`Noticeable Age Gap (${ageGap} yrs, -14)`);
+  }
+
   const accepted = score >= 0;
   const chanceLabel: MarriageProspectEvaluation['chanceLabel'] =
     score >= 30 ? 'Certain' : score >= 5 ? 'Favorable' : score >= 0 ? 'Reluctant' : 'Refused';
@@ -462,7 +662,8 @@ export function evaluateMarriageProspect(
 export function evaluateAllianceNegotiation(
   realmAId: string,
   realmBId: string,
-  world: WorldState
+  world: WorldState,
+  allianceType: AllianceType = 'Full Military Alliance'
 ): AllianceNegotiationEvaluation {
   const ra = (world.realms || []).find((r) => r.id === realmAId);
   const rb = (world.realms || []).find((r) => r.id === realmBId);
@@ -472,7 +673,14 @@ export function evaluateAllianceNegotiation(
   const houseB = rulerB?.houseName ? computeHouseProfile(rulerB.houseName, world) : undefined;
 
   const reasons: string[] = [];
-  let score = 10;
+  let score =
+    allianceType === 'Defensive Pact'
+      ? 18
+      : allianceType === 'Mercantile League'
+      ? 16
+      : allianceType === 'Dynastic Marriage Pact'
+      ? 6
+      : 4;
 
   // House Prestige & Negotiating Power impact on Alliance acceptance
   if (houseA && houseB) {
@@ -497,20 +705,35 @@ export function evaluateAllianceNegotiation(
     (houseA.maritalAllianceHouses.includes(houseB.houseName) ||
       houseB.maritalAllianceHouses.includes(houseA.houseName));
   if (hasMaritalTie) {
-    score += 28;
-    reasons.push('Dynastic Marriage Tie (+28)');
+    const tieBonus = allianceType === 'Dynastic Marriage Pact' ? 36 : 28;
+    score += tieBonus;
+    reasons.push(`Dynastic Marriage Tie (+${tieBonus})`);
+  } else if (allianceType === 'Dynastic Marriage Pact') {
+    score -= 18;
+    reasons.push('No Active Royal Marriage Tie (-18)');
   }
 
   // Shared enemy boosts alliance
   const sharedEnemy = (ra?.enemyRealmIds || []).some((id) => rb?.enemyRealmIds?.includes(id));
   if (sharedEnemy) {
-    score += 20;
-    reasons.push('Common Rival State (+20)');
+    const rivalBoost = allianceType === 'Defensive Pact' || allianceType === 'Full Military Alliance' ? 22 : 12;
+    score += rivalBoost;
+    reasons.push(`Common Rival State (+${rivalBoost})`);
+  }
+
+  const curYear = world.currentYear || 1042;
+  if ((ra?.oathbreakerUntilYear ?? 0) > curYear || (rulerA?.oathbreakerUntilYear ?? 0) > curYear) {
+    score -= 45;
+    reasons.push('Oathbreaker Reputation (-45)');
+  }
+  if ((ra?.trucebreakerUntilYear ?? 0) > curYear || (rulerA?.trucebreakerUntilYear ?? 0) > curYear) {
+    score -= 50;
+    reasons.push('Trucebreaker Reputation (-50)');
   }
 
   if (ra?.enemyRealmIds?.includes(realmBId)) {
-    score -= 60;
-    reasons.push('Proclaimed Enmity (-60)');
+    score -= 70;
+    reasons.push('Proclaimed Enmity (-70)');
   }
 
   const accepted = score >= 0;
@@ -547,7 +770,8 @@ export function evaluateBilateralConsent(
   realmAId: string,
   realmBId: string,
   kind: DiplomaticProposalKind,
-  world: WorldState
+  world: WorldState,
+  allianceType?: AllianceType
 ): BilateralConsentEvaluation {
   const ra = (world.realms || []).find((r) => r.id === realmAId);
   const rb = (world.realms || []).find((r) => r.id === realmBId);
@@ -590,7 +814,22 @@ export function evaluateBilateralConsent(
   const isEmbargoedByB = Boolean(rb.embargoedRealmIds?.includes(realmAId));
   const isEmbargoedByA = Boolean(ra.embargoedRealmIds?.includes(realmBId));
 
-  let score = kind === 'trade_pact' ? 10 : kind === 'non_aggression' ? 14 : kind === 'end_rivalry' ? -4 : kind === 'lift_embargo' ? 4 : 4;
+  let score =
+    kind === 'trade_pact'
+      ? 10
+      : kind === 'non_aggression'
+      ? 14
+      : kind === 'end_rivalry'
+      ? -4
+      : kind === 'lift_embargo'
+      ? 4
+      : kind === 'alliance' && allianceType === 'Defensive Pact'
+      ? 10
+      : kind === 'alliance' && allianceType === 'Mercantile League'
+      ? 8
+      : kind === 'alliance' && allianceType === 'Full Military Alliance'
+      ? 0
+      : 4;
 
   const relTerm = Math.round(rel * 0.55);
   score += relTerm;
@@ -637,12 +876,25 @@ export function evaluateBilateralConsent(
   if (hasMaritalTie) {
     score += 22;
     reasons.push('Dynastic Marriage Tie (+22)');
+  } else if (kind === 'alliance' && allianceType === 'Dynastic Marriage Pact') {
+    score -= 14;
+    reasons.push('Lacks Royal Marriage Bond (-14)');
   }
 
   const sharedEnemy = (ra.enemyRealmIds || []).some((eid) => rb.enemyRealmIds?.includes(eid));
   if (sharedEnemy) {
     score += 15;
     reasons.push('Common Rival State (+15)');
+  }
+
+  const curYear = world.currentYear || 1042;
+  if ((ra.oathbreakerUntilYear ?? 0) > curYear || (rulerA?.oathbreakerUntilYear ?? 0) > curYear) {
+    score -= 42;
+    reasons.push('Oathbreaker Diplomatic Infamy (-42)');
+  }
+  if ((ra.trucebreakerUntilYear ?? 0) > curYear || (rulerA?.trucebreakerUntilYear ?? 0) > curYear) {
+    score -= 48;
+    reasons.push('Trucebreaker Diplomatic Infamy (-48)');
   }
 
   // Conflicting sovereign territorial claims between the two rulers create friction
@@ -678,7 +930,14 @@ export function evaluateBilateralConsent(
     reasons.push(`Aggressive Expansion Distrust (-${aePen})`);
   }
 
-  const threshold = kind === 'alliance' ? 12 : kind === 'end_rivalry' ? 4 : kind === 'lift_embargo' ? 0 : 0;
+  const threshold =
+    kind === 'alliance'
+      ? allianceType === 'Defensive Pact' || allianceType === 'Mercantile League'
+        ? 6
+        : 12
+      : kind === 'end_rivalry'
+      ? 4
+      : 0;
   const recipientConsent = score >= threshold && (!isEnemies || kind === 'end_rivalry');
   const proposerConsent = Boolean(rulerA) && (!isEmbargoedByB || kind === 'lift_embargo' || kind === 'end_rivalry');
   const accepted = recipientConsent && proposerConsent;

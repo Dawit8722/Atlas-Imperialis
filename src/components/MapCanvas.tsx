@@ -21,6 +21,7 @@ import {
   Sparkles,
   Handshake,
   Users,
+  Pencil,
 } from 'lucide-react';
 import { onAtlasLoaded, preloadAllAtlasBrushes, ReliefAtlasStyle, getForestBrushPreviewUrl } from '../engine/reliefAtlas';
 import { computeSeasonalState } from '../engine/weatherSimulation';
@@ -94,21 +95,28 @@ interface MapCanvasProps {
   onRedoBrush?: () => void;
   canUndoBrush?: boolean;
   canRedoBrush?: boolean;
-  sandboxBrushUnlocked?: boolean;
   onPlaceCustomBurg?: (worldX: number, worldY: number) => void;
   draftRiverPoints?: Point2D[];
   onAddDraftRiverPoint?: (pt: Point2D) => void;
+  onPopDraftRiverPoint?: () => void;
   onFinishDraftRiver?: () => void;
+  onCancelDraftRiver?: () => void;
   draftRoutePoints?: Point2D[];
   routeCategory?: RouteClassification;
   onAddDraftRoutePoint?: (pt: Point2D) => void;
+  onPopDraftRoutePoint?: () => void;
   onFinishDraftRoute?: () => void;
+  onCancelDraftRoute?: () => void;
   draftBorderPoints?: Point2D[];
   borderDrawMode?: 'brush' | 'polyline';
   onAddDraftBorderPoint?: (pt: Point2D) => void;
+  onPopDraftBorderPoint?: () => void;
   onFinishDraftBorder?: () => void;
+  onCancelDraftBorder?: () => void;
   onPlaceMapPin?: (worldX: number, worldY: number) => void;
   onOpenNewWorldModal?: () => void;
+  onRenameWorld?: (nextName: string) => void;
+  simSpeed?: number;
 }
 
 const BRUSH_MODE_LABELS: Record<PaintBrushMode, string> = {
@@ -140,7 +148,7 @@ const BRUSH_MODE_LABELS: Record<PaintBrushMode, string> = {
 const SPATIAL_GRID_COLS = 25;
 const SPATIAL_GRID_ROWS = 18;
 
-export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
+export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
   world,
   isPlaying = false,
   activeLayers,
@@ -172,31 +180,59 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
   onRedoBrush,
   canUndoBrush,
   canRedoBrush,
-  sandboxBrushUnlocked = false,
   onPlaceCustomBurg,
   draftRiverPoints = [],
   onAddDraftRiverPoint,
+  onPopDraftRiverPoint,
   onFinishDraftRiver,
+  onCancelDraftRiver,
   draftRoutePoints = [],
   routeCategory = 'Merchant Road',
   onAddDraftRoutePoint,
+  onPopDraftRoutePoint,
   onFinishDraftRoute,
+  onCancelDraftRoute,
   draftBorderPoints = [],
   borderDrawMode = 'brush',
   onAddDraftBorderPoint,
+  onPopDraftBorderPoint,
   onFinishDraftBorder,
+  onCancelDraftBorder,
   onPlaceMapPin,
   onOpenNewWorldModal,
+  onRenameWorld,
+  simSpeed = 1,
 }, ref) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const staticCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const dynamicCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const plateInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeMapStyle: CartographyStyle = propMapStyle || 'atlas';
   const [reliefStyle, setReliefStyle] = useState<ReliefAtlasStyle>('watercolor');
   const [mapMode, setMapMode] = useState<MapMode>('political');
   const [selectionFocus, setSelectionFocus] = useState<'auto' | 'burg' | 'county' | 'duchy' | 'realm'>('auto');
   const [atlasLoadedTick, setAtlasLoadedTick] = useState(0);
+  const [isEditingPlate, setIsEditingPlate] = useState(false);
+  const [plateDraft, setPlateDraft] = useState('');
+
+  const resolvedWorldName =
+    world.settings.name?.trim() ||
+    world.realms[0]?.name.replace(/^(Kingdom of|High Realm of|Archduchy of)\s*/i, '') ||
+    'Atlas Imperialis';
+
+  useEffect(() => {
+    if (isEditingPlate) {
+      plateInputRef.current?.focus();
+      plateInputRef.current?.select();
+    }
+  }, [isEditingPlate]);
+
+  useEffect(() => {
+    if (world.appMode !== 'builder' && isEditingPlate) {
+      setIsEditingPlate(false);
+    }
+  }, [world.appMode, isEditingPlate]);
 
   useEffect(() => {
     preloadAllAtlasBrushes();
@@ -246,16 +282,32 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
   const [isBrushing, setIsBrushing] = useState(false);
   const [isSpaceDown, setIsSpaceDown] = useState(false);
   const [hoverContainerPos, setHoverContainerPos] = useState<{ x: number; y: number } | null>(null);
+  const [hoverTerrainReadout, setHoverTerrainReadout] = useState<{
+    biome: string;
+    elevM: number;
+    isLand: boolean;
+  } | null>(null);
+  const hoverWorldRef = useRef<Point2D | null>(null);
   const isBrushingRef = useRef(false);
   const justPaintedRef = useRef(false);
   const dragStartClientRef = useRef<{ x: number; y: number } | null>(null);
   const paintRafRef = useRef<number | null>(null);
   const latestPaintClientRef = useRef<{ x: number; y: number } | null>(null);
+  const touchStartClientRef = useRef<{ x: number; y: number } | null>(null);
+  const touchPanMovedRef = useRef(false);
+  const suppressClickUntilRef = useRef(0);
+  const pinchStateRef = useRef<{
+    dist: number;
+    zoom: number;
+    pan: { x: number; y: number };
+    midX: number;
+    midY: number;
+  } | null>(null);
 
   const brushMode: PaintBrushMode = brushConfig?.brushMode || 'inspect';
   const brushSize = brushConfig?.brushSize ?? 40;
   const brushFalloff = brushConfig?.brushFalloff || 'medium';
-  const canUseBrushes = world.appMode === 'builder' || sandboxBrushUnlocked;
+  const canUseBrushes = world.appMode === 'builder';
   const isBrushToolActive = canUseBrushes && brushMode !== 'inspect';
   const isPlacementTool =
     brushMode === 'place_burg' ||
@@ -407,8 +459,41 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
       } else if (e.key === ']' && isBrushToolActive && onUpdateBrushConfig) {
         e.preventDefault();
         onUpdateBrushConfig({ brushSize: Math.max(10, Math.min(120, brushSize + 6)) });
-      } else if (e.key === 'Escape' && isBrushToolActive && onUpdateBrushConfig) {
-        onUpdateBrushConfig({ brushMode: 'inspect' });
+      } else if (e.key === 'Enter' && isBrushToolActive) {
+        if (brushMode === 'draw_river' && draftRiverPoints.length >= 2) {
+          e.preventDefault();
+          onFinishDraftRiver?.();
+        } else if (brushMode === 'draw_route' && draftRoutePoints.length >= 2) {
+          e.preventDefault();
+          onFinishDraftRoute?.();
+        } else if (brushMode === 'draw_border' && borderDrawMode === 'polyline' && draftBorderPoints.length >= 2) {
+          e.preventDefault();
+          onFinishDraftBorder?.();
+        }
+      } else if (e.key === 'Backspace' && isBrushToolActive) {
+        if (brushMode === 'draw_river' && draftRiverPoints.length > 0) {
+          e.preventDefault();
+          onPopDraftRiverPoint?.();
+        } else if (brushMode === 'draw_route' && draftRoutePoints.length > 0) {
+          e.preventDefault();
+          onPopDraftRoutePoint?.();
+        } else if (brushMode === 'draw_border' && borderDrawMode === 'polyline' && draftBorderPoints.length > 0) {
+          e.preventDefault();
+          onPopDraftBorderPoint?.();
+        }
+      } else if (e.key === 'Escape' && isBrushToolActive) {
+        if (brushMode === 'draw_river' && draftRiverPoints.length > 0 && onCancelDraftRiver) {
+          e.preventDefault();
+          onCancelDraftRiver();
+        } else if (brushMode === 'draw_route' && draftRoutePoints.length > 0 && onCancelDraftRoute) {
+          e.preventDefault();
+          onCancelDraftRoute();
+        } else if (brushMode === 'draw_border' && borderDrawMode === 'polyline' && draftBorderPoints.length > 0 && onCancelDraftBorder) {
+          e.preventDefault();
+          onCancelDraftBorder();
+        } else if (onUpdateBrushConfig) {
+          onUpdateBrushConfig({ brushMode: 'inspect' });
+        }
       }
     };
 
@@ -426,7 +511,25 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, [isBrushToolActive, brushSize, onUpdateBrushConfig]);
+  }, [
+    isBrushToolActive,
+    brushMode,
+    borderDrawMode,
+    brushSize,
+    draftRiverPoints.length,
+    draftRoutePoints.length,
+    draftBorderPoints.length,
+    onUpdateBrushConfig,
+    onFinishDraftRiver,
+    onFinishDraftRoute,
+    onFinishDraftBorder,
+    onPopDraftRiverPoint,
+    onPopDraftRoutePoint,
+    onPopDraftBorderPoint,
+    onCancelDraftRiver,
+    onCancelDraftRoute,
+    onCancelDraftBorder,
+  ]);
 
   useEffect(() => {
     if (isBrushToolActive) {
@@ -438,6 +541,8 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
       isBrushingRef.current = false;
       justPaintedRef.current = false;
       latestPaintClientRef.current = null;
+      hoverWorldRef.current = null;
+      setHoverTerrainReadout(null);
       if (paintRafRef.current !== null) {
         cancelAnimationFrame(paintRafRef.current);
         paintRafRef.current = null;
@@ -447,14 +552,8 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
     }
   }, [isBrushToolActive]);
 
-  const staticSeasonalState = useMemo(() => {
-    const curSeason = seasonalState?.currentSeason || currentSeason || 'Summer';
-    const phase =
-      curSeason === 'Spring' ? 0.5 :
-      curSeason === 'Summer' ? 1.5 :
-      curSeason === 'Autumn' ? 2.5 : 3.5;
-    return computeSeasonalState(phase, activeWeather);
-  }, [seasonalState?.currentSeason, currentSeason, activeWeather]);
+  // Freeze static terrain seasonal baseline so playback moves seasonal snow/autumn tinting onto the <1ms dynamic overlay
+  const staticSeasonalState = useMemo(() => computeSeasonalState(1.0), []);
 
   // =========================================================================
   // 1. STATIC CANVAS (Re-rasterizes sharply at settled zoom levels; zero lag during gesture)
@@ -525,7 +624,7 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
         selectedCountyId,
         selectedCharacterId,
         selectionFocus: activeSelectionFocus,
-        worldName: world.realms[0]?.name.replace(/^(Kingdom of|High Realm of|Archduchy of)\s*/i, '') || 'Uncharted Atlas',
+        worldName: resolvedWorldName,
         currentYear: world.currentYear,
         tradeNetwork: world.tradeNetwork,
         caravanTick: 0,
@@ -567,7 +666,12 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
     ctx.restore();
   }, [
     world.settings.seed,
-    world.currentYear,
+    world.settings.name,
+    resolvedWorldName,
+    world.settings.climateTemplate,
+    world.settings.terrainSim?.seaLevel,
+    world.settings.terrainSim?.raininess,
+    world.settings.terrainSim?.windAngleDeg,
     world.paintRevision,
     world.territoryRevision,
     world.burgRevision,
@@ -611,7 +715,6 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
     activeLayers.weather,
     activeLayers.banners,
     activeLayers.devastation,
-    staticSeasonalState.currentSeason,
   ]);
 
   const activeSelectionMask = useMemo<SelectedTerritoryMask | null>(() => {
@@ -669,6 +772,7 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
   const dynamicStateRef = useRef({
     world,
     isPlaying,
+    simSpeed,
     activeLayers,
     seasonalState,
     currentSeason,
@@ -686,6 +790,7 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
     dynamicStateRef.current = {
       world,
       isPlaying,
+      simSpeed,
       activeLayers,
       seasonalState,
       currentSeason,
@@ -719,7 +824,7 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
       const rawDt = Math.min(0.1, Math.max(0, (now - lastTime) * 0.001));
       lastTime = now;
       // Halt caravans, weather, and map motion completely when paused or on the starting screen
-      const dt = state.isPlaying ? rawDt : 0;
+      const dt = state.isPlaying ? rawDt * (state.simSpeed || 1) : 0;
       animTime += dt;
 
       const dpr = Math.max(1.5, window.devicePixelRatio || 1);
@@ -732,6 +837,14 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
         const hoverKey = state.hoveredTerritoryMask
           ? `${state.hoveredTerritoryMask.kind}:${state.hoveredTerritoryMask.label}`
           : '';
+        const hasActiveDraft =
+          (state.draftRiverPoints?.length || 0) > 0 ||
+          (state.draftRoutePoints?.length || 0) > 0 ||
+          (state.draftBorderPoints?.length || 0) > 0;
+        const draftCursorSig =
+          hasActiveDraft && hoverWorldRef.current
+            ? `${Math.round(hoverWorldRef.current.x)},${Math.round(hoverWorldRef.current.y)}`
+            : '';
         const occupiedCount = (state.world.holdings || []).filter((h) => Boolean(h.occupiedByRealmId)).length;
         const sig = [
           targetW,
@@ -748,6 +861,7 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
           state.draftRiverPoints?.length || 0,
           state.draftRoutePoints?.length || 0,
           state.draftBorderPoints?.length || 0,
+          draftCursorSig,
           state.routeCategory,
           state.world.armies?.length || 0,
           occupiedCount,
@@ -760,6 +874,7 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
           state.activeLayers.epidemics !== false ? 1 : 0,
           state.activeLayers.caravans ? 1 : 0,
           state.currentSeason || '',
+          Math.round((state.seasonalState?.phase || 0) * 10),
           state.activeWeather || '',
           Math.round(zoomRef.current * 20),
         ].join('|');
@@ -812,6 +927,9 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
           lockedDownProvinces: state.world.lockedDownProvinces,
           characters: state.world.characters,
           armies: state.world.armies,
+          activeSieges: state.world.activeSieges,
+          activeWars: state.world.activeWars,
+          recentBattles: state.world.recentBattles,
           selectedArmyId: state.selectedArmyId,
           hoveredTerritoryMask: state.hoveredTerritoryMask,
           zoomLevel: zoomRef.current,
@@ -851,6 +969,16 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
           ctx.setLineDash([5, 4]);
           ctx.stroke();
         }
+        if (hoverWorldRef.current) {
+          const lastPt = state.draftRiverPoints[state.draftRiverPoints.length - 1];
+          ctx.beginPath();
+          ctx.moveTo(lastPt.x, lastPt.y);
+          ctx.lineTo(hoverWorldRef.current.x, hoverWorldRef.current.y);
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
+          ctx.lineWidth = 2;
+          ctx.setLineDash([3, 4]);
+          ctx.stroke();
+        }
         ctx.setLineDash([]);
         for (const pt of state.draftRiverPoints) {
           ctx.beginPath();
@@ -873,6 +1001,11 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
           : isRiverDraft
           ? 'rgba(45, 212, 191, 0.92)'
           : 'rgba(245, 158, 11, 0.92)';
+        const previewColor = isSeaDraft
+          ? 'rgba(56, 189, 248, 0.45)'
+          : isRiverDraft
+          ? 'rgba(45, 212, 191, 0.45)'
+          : 'rgba(245, 158, 11, 0.45)';
         const dotFill = isSeaDraft ? '#bae6fd' : isRiverDraft ? '#99f6e4' : '#fde68a';
         const dotStroke = isSeaDraft ? '#0284c7' : isRiverDraft ? '#0f766e' : '#92400e';
         ctx.save();
@@ -887,6 +1020,16 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
           ctx.strokeStyle = strokeColor;
           ctx.lineWidth = 2.4;
           ctx.setLineDash([5, 4]);
+          ctx.stroke();
+        }
+        if (hoverWorldRef.current) {
+          const lastPt = state.draftRoutePoints[state.draftRoutePoints.length - 1];
+          ctx.beginPath();
+          ctx.moveTo(lastPt.x, lastPt.y);
+          ctx.lineTo(hoverWorldRef.current.x, hoverWorldRef.current.y);
+          ctx.strokeStyle = previewColor;
+          ctx.lineWidth = 1.8;
+          ctx.setLineDash([3, 4]);
           ctx.stroke();
         }
         ctx.setLineDash([]);
@@ -916,6 +1059,16 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
           ctx.strokeStyle = 'rgba(244, 63, 94, 0.9)';
           ctx.lineWidth = 2.2;
           ctx.setLineDash([6, 4]);
+          ctx.stroke();
+        }
+        if (hoverWorldRef.current) {
+          const lastPt = state.draftBorderPoints[state.draftBorderPoints.length - 1];
+          ctx.beginPath();
+          ctx.moveTo(lastPt.x, lastPt.y);
+          ctx.lineTo(hoverWorldRef.current.x, hoverWorldRef.current.y);
+          ctx.strokeStyle = 'rgba(244, 63, 94, 0.45)';
+          ctx.lineWidth = 1.8;
+          ctx.setLineDash([3, 4]);
           ctx.stroke();
         }
         ctx.setLineDash([]);
@@ -954,7 +1107,11 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
 
     if (e.button === 0 && isBrushToolActive) {
       e.preventDefault();
-      const wm = screenToWorld(e.clientX, e.clientY);
+      const rawWm = screenToWorld(e.clientX, e.clientY);
+      const wm = {
+        x: Math.max(0, Math.min(BASE_WIDTH, rawWm.x)),
+        y: Math.max(0, Math.min(BASE_HEIGHT, rawWm.y)),
+      };
       if (isPlacementTool) {
         justPaintedRef.current = true;
         if (brushMode === 'place_burg') {
@@ -962,11 +1119,20 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
         } else if (brushMode === 'place_pin') {
           onPlaceMapPin?.(wm.x, wm.y);
         } else if (brushMode === 'draw_river') {
-          onAddDraftRiverPoint?.(wm);
+          const prev = draftRiverPoints[draftRiverPoints.length - 1];
+          if (!prev || Math.hypot(wm.x - prev.x, wm.y - prev.y) > 1.5) {
+            onAddDraftRiverPoint?.(wm);
+          }
         } else if (brushMode === 'draw_route') {
-          onAddDraftRoutePoint?.(wm);
+          const prev = draftRoutePoints[draftRoutePoints.length - 1];
+          if (!prev || Math.hypot(wm.x - prev.x, wm.y - prev.y) > 1.5) {
+            onAddDraftRoutePoint?.(wm);
+          }
         } else if (brushMode === 'draw_border' && borderDrawMode === 'polyline') {
-          onAddDraftBorderPoint?.(wm);
+          const prev = draftBorderPoints[draftBorderPoints.length - 1];
+          if (!prev || Math.hypot(wm.x - prev.x, wm.y - prev.y) > 1.5) {
+            onAddDraftBorderPoint?.(wm);
+          }
         }
         return;
       }
@@ -1004,6 +1170,7 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
             latestPaintClientRef.current.x,
             latestPaintClientRef.current.y
           );
+          hoverWorldRef.current = wm;
           onPaintAtWorld?.(wm.x, wm.y);
         });
       }
@@ -1011,6 +1178,23 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
     }
 
     if (isBrushToolActive) {
+      const rawWm = screenToWorld(e.clientX, e.clientY);
+      const wm = {
+        x: Math.max(0, Math.min(BASE_WIDTH, rawWm.x)),
+        y: Math.max(0, Math.min(BASE_HEIGHT, rawWm.y)),
+      };
+      hoverWorldRef.current = wm;
+      const cell = findCellAtPoint(wm);
+      if (cell) {
+        const seaLevel = world.settings.terrainSim?.seaLevel ?? 0.28;
+        const isLand = cell.elevation >= seaLevel;
+        const elevM = Math.round((cell.elevation - seaLevel) * 4200);
+        setHoverTerrainReadout((prev) =>
+          prev && prev.biome === cell.biome && prev.elevM === elevM && prev.isLand === isLand
+            ? prev
+            : { biome: cell.biome, elevM, isLand }
+        );
+      }
       return;
     }
 
@@ -1050,12 +1234,13 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
     let foundBurg: Burg | null = null;
     const canInteractWithBurgs =
       activeLayers.burgs !== false &&
-      (selectionFocus === 'burg' || (selectionFocus === 'auto' && zoom >= 2.2));
+      (selectionFocus === 'burg' || selectionFocus === 'auto');
     if (!foundArmy && canInteractWithBurgs) {
-      // Consistent screen-space hover radius when zoomed in to settlement level
+      // Consistent screen-space hover radius when zoomed in to settlement level (capitals stay clickable at regional zoom)
       const baseScreenRadius = 18;
       let bestHoverScore = baseScreenRadius / Math.max(0.6, zoom);
       for (const burg of world.burgs) {
+        if (selectionFocus === 'auto' && zoom < 2.2 && !burg.isCapital) continue;
         const by = burg.y;
         const iconDist = Math.hypot(burg.x - wm.x, by - wm.y);
         // Also allow hovering the village/city name directly below the icon at close zoom
@@ -1159,6 +1344,8 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
 
   const handleMouseLeave = () => {
     setHoverContainerPos(null);
+    hoverWorldRef.current = null;
+    setHoverTerrainReadout(null);
     setHoveredArmy(null);
     setHoveredBurg(null);
     setHoveredRoute(null);
@@ -1183,6 +1370,9 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
   );
 
   const handleClick = (e: React.MouseEvent) => {
+    if (Date.now() < suppressClickUntilRef.current) {
+      return;
+    }
     if (isBrushToolActive || justPaintedRef.current) {
       justPaintedRef.current = false;
       return;
@@ -1197,7 +1387,175 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
       if (moved > 10) return;
     }
 
-    const wm = screenToWorld(e.clientX, e.clientY);
+    selectAtClientPoint(e.clientX, e.clientY);
+  };
+
+  const handleTouchStart = (e: React.TouchEvent) => {
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest('button, select, input, textarea, a, label')) {
+      return;
+    }
+
+    if (e.touches.length === 2) {
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      const container = containerRef.current;
+      const rect = container?.getBoundingClientRect();
+      const midX = (t0.clientX + t1.clientX) / 2 - (rect?.left ?? 0);
+      const midY = (t0.clientY + t1.clientY) / 2 - (rect?.top ?? 0);
+      isBrushingRef.current = false;
+      setIsBrushing(false);
+      setIsPanning(false);
+      touchStartClientRef.current = null;
+      pinchStateRef.current = {
+        dist: Math.max(10, dist),
+        zoom,
+        pan: { ...pan },
+        midX,
+        midY,
+      };
+      return;
+    }
+
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    pinchStateRef.current = null;
+
+    if (isBrushToolActive) {
+      const rawWm = screenToWorld(t.clientX, t.clientY);
+      const wm = {
+        x: Math.max(0, Math.min(BASE_WIDTH, rawWm.x)),
+        y: Math.max(0, Math.min(BASE_HEIGHT, rawWm.y)),
+      };
+      if (isPlacementTool) {
+        justPaintedRef.current = true;
+        if (brushMode === 'place_burg') {
+          onPlaceCustomBurg?.(wm.x, wm.y);
+        } else if (brushMode === 'place_pin') {
+          onPlaceMapPin?.(wm.x, wm.y);
+        } else if (brushMode === 'draw_river') {
+          const prev = draftRiverPoints[draftRiverPoints.length - 1];
+          if (!prev || Math.hypot(wm.x - prev.x, wm.y - prev.y) > 1.5) {
+            onAddDraftRiverPoint?.(wm);
+          }
+        } else if (brushMode === 'draw_route') {
+          const prev = draftRoutePoints[draftRoutePoints.length - 1];
+          if (!prev || Math.hypot(wm.x - prev.x, wm.y - prev.y) > 1.5) {
+            onAddDraftRoutePoint?.(wm);
+          }
+        } else if (brushMode === 'draw_border' && borderDrawMode === 'polyline') {
+          const prev = draftBorderPoints[draftBorderPoints.length - 1];
+          if (!prev || Math.hypot(wm.x - prev.x, wm.y - prev.y) > 1.5) {
+            onAddDraftBorderPoint?.(wm);
+          }
+        }
+        return;
+      }
+      isBrushingRef.current = true;
+      justPaintedRef.current = true;
+      setIsBrushing(true);
+      onBrushStrokeStart?.();
+      onPaintAtWorld?.(wm.x, wm.y);
+      return;
+    }
+
+    touchStartClientRef.current = { x: t.clientX, y: t.clientY };
+    touchPanMovedRef.current = false;
+    setIsPanning(true);
+    setPanStart({ x: t.clientX - pan.x, y: t.clientY - pan.y });
+  };
+
+  const handleTouchMove = (e: React.TouchEvent) => {
+    if (e.touches.length === 2 && pinchStateRef.current) {
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      const start = pinchStateRef.current;
+      const newZoom = Math.max(0.5, Math.min(4.5, start.zoom * (dist / start.dist)));
+      const container = containerRef.current;
+      const rect = container?.getBoundingClientRect();
+      const curMidX = (t0.clientX + t1.clientX) / 2 - (rect?.left ?? 0);
+      const curMidY = (t0.clientY + t1.clientY) / 2 - (rect?.top ?? 0);
+      const worldAtStartMidX = (start.midX - start.pan.x) / start.zoom;
+      const worldAtStartMidY = (start.midY - start.pan.y) / start.zoom;
+      setPan({
+        x: curMidX - worldAtStartMidX * newZoom,
+        y: curMidY - worldAtStartMidY * newZoom,
+      });
+      setZoom(newZoom);
+      return;
+    }
+
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+
+    if (isBrushingRef.current) {
+      latestPaintClientRef.current = { x: t.clientX, y: t.clientY };
+      if (paintRafRef.current === null) {
+        paintRafRef.current = requestAnimationFrame(() => {
+          paintRafRef.current = null;
+          if (!isBrushingRef.current || !latestPaintClientRef.current) return;
+          const wm = screenToWorld(
+            latestPaintClientRef.current.x,
+            latestPaintClientRef.current.y
+          );
+          hoverWorldRef.current = wm;
+          onPaintAtWorld?.(wm.x, wm.y);
+        });
+      }
+      return;
+    }
+
+    if (isPanning && touchStartClientRef.current) {
+      if (
+        Math.hypot(
+          t.clientX - touchStartClientRef.current.x,
+          t.clientY - touchStartClientRef.current.y
+        ) > 8
+      ) {
+        touchPanMovedRef.current = true;
+      }
+      setPan({
+        x: t.clientX - panStart.x,
+        y: t.clientY - panStart.y,
+      });
+    }
+  };
+
+  const handleTouchEnd = (e: React.TouchEvent) => {
+    if (e.touches.length < 2) {
+      pinchStateRef.current = null;
+    }
+    if (e.touches.length > 0) return;
+
+    if (isBrushingRef.current) {
+      isBrushingRef.current = false;
+      setIsBrushing(false);
+      if (paintRafRef.current !== null) {
+        cancelAnimationFrame(paintRafRef.current);
+        paintRafRef.current = null;
+      }
+      onBrushStrokeEnd?.();
+      window.setTimeout(() => {
+        justPaintedRef.current = false;
+      }, 60);
+    }
+
+    setIsPanning(false);
+
+    if (!isBrushToolActive && touchStartClientRef.current && !touchPanMovedRef.current) {
+      const tapPos = touchStartClientRef.current;
+      touchStartClientRef.current = null;
+      suppressClickUntilRef.current = Date.now() + 450;
+      selectAtClientPoint(tapPos.x, tapPos.y);
+    } else {
+      touchStartClientRef.current = null;
+    }
+  };
+
+  const selectAtClientPoint = (clientX: number, clientY: number) => {
+    const wm = screenToWorld(clientX, clientY);
     const vis = visibleEntitiesRef.current;
     const { mesh, sim } =
       world.mesh && world.sim ? { mesh: world.mesh, sim: world.sim } : getCachedTerrainSim();
@@ -1239,12 +1597,13 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
     let closestBurg: Burg | null = null;
     const canSelectBurgs =
       activeLayers.burgs !== false &&
-      (selectionFocus === 'burg' || (selectionFocus === 'auto' && zoom >= 2.2));
+      (selectionFocus === 'burg' || selectionFocus === 'auto');
     if (canSelectBurgs) {
-      // Generous screen-space hit radius when zoomed in to settlement level so any village selects cleanly on 1 click
+      // Generous screen-space hit radius when zoomed in to settlement level (capitals stay selectable in auto mode)
       const clickScreenRadius = selectionFocus === 'burg' ? 26 : 22;
       let closestDist = Math.max(clickScreenRadius / Math.max(0.65, zoom), 9);
       for (const burg of world.burgs) {
+        if (selectionFocus === 'auto' && zoom < 2.2 && !burg.isCapital) continue;
         const by = burg.y;
         let effectiveDist = Math.hypot(burg.x - wm.x, by - wm.y);
 
@@ -1520,11 +1879,15 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
   return (
     <div
       ref={containerRef}
-      className={`relative w-full h-full bg-[#121c24] overflow-hidden select-none ${containerCursorClass}`}
+      className={`relative w-full h-full bg-[#121c24] overflow-hidden select-none touch-none ${containerCursorClass}`}
       onMouseDown={handleMouseDown}
       onMouseMove={handleMouseMove}
       onMouseUp={handleMouseUp}
       onMouseLeave={handleMouseLeave}
+      onTouchStart={handleTouchStart}
+      onTouchMove={handleTouchMove}
+      onTouchEnd={handleTouchEnd}
+      onTouchCancel={handleTouchEnd}
       onDoubleClick={(e) => {
         if (!isBrushToolActive) return;
         if (brushMode === 'draw_river') {
@@ -1634,12 +1997,32 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
             <span className="font-medium text-stone-100 whitespace-nowrap">
               {BRUSH_MODE_LABELS[brushMode]}
             </span>
-            <span className="text-stone-600">·</span>
-            <span className="font-mono text-[11px] text-stone-300 tabular-nums whitespace-nowrap">
-              {brushSize}px
-            </span>
+            {!isPlacementTool && (
+              <>
+                <span className="text-stone-600">·</span>
+                <span className="font-mono text-[11px] text-stone-300 tabular-nums whitespace-nowrap">
+                  {brushSize}px
+                </span>
+              </>
+            )}
+            {hoverTerrainReadout && (
+              <>
+                <span className="text-stone-600">·</span>
+                <span className="font-mono text-[11px] text-amber-200/90 tabular-nums whitespace-nowrap">
+                  {hoverTerrainReadout.isLand
+                    ? `${hoverTerrainReadout.biome} · +${hoverTerrainReadout.elevM}m`
+                    : `Sea · ${hoverTerrainReadout.elevM}m`}
+                </span>
+              </>
+            )}
             <span className="hidden lg:inline text-[10px] text-stone-400 whitespace-nowrap">
-              Drag to paint · Space/Right-drag pan · [ ] size
+              {brushMode === 'draw_river' ||
+              brushMode === 'draw_route' ||
+              (brushMode === 'draw_border' && borderDrawMode === 'polyline')
+                ? 'Click vertices · Backspace undo · Enter / Double-click finish · Esc cancel'
+                : isPlacementTool
+                ? 'Click map to place · Space/Right-drag pan · Esc exit'
+                : 'Drag to paint · Space/Right-drag pan · [ ] size'}
             </span>
             <div className="w-[1px] h-4 bg-stone-800 mx-0.5" />
             {onUndoBrush && (
@@ -1697,6 +2080,70 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
           style={{ width: BASE_WIDTH, height: BASE_HEIGHT }}
           className="absolute top-0 left-0"
         />
+
+        {/* Builder Mode Interactive Cartouche Name Plate Overlay (exact plate rect x:752, y:22, w:224, h:92) */}
+        {world.appMode === 'builder' && onRenameWorld && (
+          <div
+            className="pointer-events-auto absolute z-20"
+            style={{ left: BASE_WIDTH - 248, top: 22, width: 224, height: 92 }}
+            onMouseDown={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+            onWheel={(e) => e.stopPropagation()}
+          >
+            {isEditingPlate ? (
+              <div className="w-full h-full flex flex-col items-center justify-center px-3 pt-2 bg-[#f5ecda]/95 border-2 border-amber-700 shadow-lg">
+                <span className="text-[7px] font-bold tracking-wider uppercase text-amber-900/80 mb-1">
+                  ATLAS IMPERIALIS · EDIT PLATE
+                </span>
+                <input
+                  ref={plateInputRef}
+                  type="text"
+                  maxLength={32}
+                  value={plateDraft}
+                  onChange={(e) => setPlateDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    e.stopPropagation();
+                    if (e.key === 'Enter') {
+                      const trimmed = plateDraft.trim();
+                      if (trimmed) onRenameWorld(trimmed);
+                      setIsEditingPlate(false);
+                    } else if (e.key === 'Escape') {
+                      setIsEditingPlate(false);
+                    }
+                  }}
+                  onBlur={() => {
+                    const trimmed = plateDraft.trim();
+                    if (trimmed && trimmed !== resolvedWorldName) {
+                      onRenameWorld(trimmed);
+                    }
+                    setIsEditingPlate(false);
+                  }}
+                  placeholder="Enter Atlas Name..."
+                  className="w-full px-1.5 py-0.5 text-center font-cinzel font-bold text-[13px] uppercase text-stone-900 bg-white/90 border border-amber-700/60 rounded focus:outline-none focus:border-amber-600"
+                />
+                <span className="text-[8px] text-stone-700 mt-1">
+                  Enter to save · Esc to cancel
+                </span>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setPlateDraft(resolvedWorldName);
+                  setIsEditingPlate(true);
+                }}
+                title="Click cartographic plate to rename Atlas"
+                className="group w-full h-full bg-transparent hover:bg-amber-400/10 hover:ring-2 hover:ring-amber-500/75 transition-all cursor-pointer flex items-end justify-end p-1.5"
+              >
+                <span className="opacity-0 group-hover:opacity-100 transition-opacity inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-stone-950/90 border border-amber-500/50 text-[9px] font-medium text-amber-200 shadow">
+                  <Pencil className="w-2.5 h-2.5 text-amber-400" />
+                  <span>Edit Plate</span>
+                </span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Live Brush Cursor Reticle */}
@@ -2671,7 +3118,7 @@ export const MapCanvas = React.forwardRef<MapCanvasHandle, MapCanvasProps>(({
       </div>
     </div>
   );
-});
+}));
 
 MapCanvas.displayName = 'MapCanvas';
 

@@ -1,0 +1,563 @@
+Master Strategic Warfare Blueprint: The 16 Formations, Environmental Triad & The 2d10 Fate Dice Engine
+
+1. System Architecture: Determinism Meets Tabletop Fate
+
+The military engine in Atlas Imperialis fuses operational strategy with the
+tabletop 2d10 Fate Dice system (src/engine/diceEngine.ts).
+
+Rather than relying on flat random number generators or purely dry spreadsheets,
+combat resolution mirrors an authentic historical tabletop wargame: preparation,
+topography, and doctrine tilt the modifier pool, while the dual 10-sided dice
+resolve chaotic friction, courage, blunders, and sudden glory.
+
+┌────────────────────────────────────────────────────────────────────────────────────────┐
+│                                COMBAT RESOLUTION TRIAD                                 │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+                                            │
+        ┌───────────────────────┬───────────┴───────────┬───────────────────────┐
+        ▼                       ▼                       ▼                       ▼
+┌───────────────┐       ┌───────────────┐       ┌───────────────┐       ┌───────────────┐
+│ ENVIRONMENT   │       │ DOCTRINE &    │       │ PREPARATION & │       │ 2d10 FATE     │
+│ & FRONTAGES   │       │ FORMATION (16)│       │ SUPPLY (LOGS) │       │ DICE ENGINE   │
+│ • Elevation   │       │ • 16 Doctrines│       │ • Steel Arms  │       │ • Bell Curve  │
+│ • Weather/Wind│       │ • Rock-Paper- │       │ • Blackpowder │       │ • Tri-Phase   │
+│ • River/Defile│       │   Scissors    │       │ • Forage Days │       │ • Opposed Clashes
+│ • Cap: 1,200  │       │ • Tactic Ctr  │       │ • Bread/Ration│       │ • Duels & Crits
+└───────────────┘       └───────────────┘       └───────────────┘       └───────────────┘
+                                            │
+                                            ▼
+┌────────────────────────────────────────────────────────────────────────────────────────┐
+│                   3-PHASE TACTICAL ENGAGEMENT WITH 2d10 INTERRUPTS                     │
+│                                                                                        │
+│   PHASE 1: Skirmish & Barrage       ──► [2d10 Volley & Wind Check]                    │
+│   PHASE 2: Shock, Frontage & Duels  ──► [Opposed 2d10 Grand Tactical Clash]           │
+│                                     ──► [Opposed 2d10 Heroic Commander Duel]           │
+│   PHASE 3: Pursuit & Cohesion Break ──► [2d10 Army Morale Break & Drowning Check]      │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+
+2. The 2d10 Combat Dice Engine (src/engine/diceEngine.ts)
+
+2.1 The Triangular Bell Curve vs. d20 Chaos
+
+Unlike a flat 1\text{d}20 (where a critical failure has the exact same 5\%
+probability as rolling an average 10), a 2\text{d}10 distribution forms a
+triangular probability curve centered at 11 (2 to 20):
+
+  - Median 11: Occurs 10\% of the time. Average outcomes predominate, rewarding
+    solid logistical preparation.
+  - Tails (2, 3 or 19, 20): Occur only 1\% to 3\% of the time, making Critical
+    Triumphs and Critical Blunders dramatic and rare.
+
+2d10 PROBABILITY DISTRIBUTION (Mean = 11.0)
+ 10% ───────────────────────────────■ (11)
+  8% ───────────────────────────■───────■ (10, 12)
+  6% ───────────────────────■───────────────■ (9, 13)
+  4% ───────────────────■───────────────────────■ (8, 14)
+  2% ───────────────■───────────────────────────────■ (7, 15)
+  1% ───────■───■───────────────────────────────────────■───■ (2, 3 | 19, 20)
+      2   3   4   5   6   7   8   9  10  11  12  13  14  15  16  17  18  19  20
+
+2.2 Dice Resolution Tiers (DiceOutcomeTier)
+
+export type BattleDiceTier =
+  | 'critical_triumph' // Roll is natural 19-20, or Margin >= +8
+  | 'tactical_victory' // Margin >= +3 to +7
+  | 'narrow_stalemate' // Margin between -2 and +2
+  | 'tactical_defeat'  // Margin between -3 and -7
+  | 'critical_blunder';// Roll is natural 2-3, or Margin <= -8
+
+export interface OpposedBattleRollResult {
+  attackerRoll: { d1: number; d2: number; total: number; natural: number };
+  defenderRoll: { d1: number; d2: number; total: number; natural: number };
+  attackerModifiers: { label: string; value: number }[];
+  defenderModifiers: { label: string; value: number }[];
+  attackerFinal: number;
+  defenderFinal: number;
+  netMargin: number; // attackerFinal - defenderFinal
+  tier: BattleDiceTier;
+  flavorSummary: string;
+}
+
+3. Catalog of the 16 Battle Formation Doctrines
+
+The static 6 tactics are expanded into 16 battle formations across 5 tactical
+categories.
+
+TACTICAL FORMATIONS (16)
+│
+├── INFANTRY BULWARKS
+│   ├── shieldwall                   (Interlocking Shields: Cohesive, High Defense)
+│   ├── schiltron_hedgehog           (Pike Hedgehog: Anti-Cavalry Ring, Immobile)
+│   ├── tercio_pike_and_shot         (Combined Arms: Pike Square with Powder Corridors)
+│   └── testudo_tortoise             (Locked Roof: Anti-Missile Siege Approach)
+│
+├── SHOCK & PENETRATION
+│   ├── vanguard_shock               (Aggressive Frontal Charge: High Impact, Fragile)
+│   ├── boars_snout_wedge            (Svinfylking: Armor Wedge Breaking Enemy Center)
+│   └── echelon_refused_flank        (Oblique Order: Overload One Flank, Refuse Other)
+│
+├── CAVALRY DOCTRINES
+│   ├── cavalry_envelopment          (Double Pincer: Open Flank Elimination)
+│   ├── couched_lance_charge         (Chivalric Wedge: Devastating First-Strike Morale)
+│   ├── cantabrian_circle            (Horse Archer Swarm: Continuous Ranged Rotation)
+│   └── feigned_retreat              (Bait & Ambush: Fake Flight Drawing Envelopments)
+│
+├── RANGED & MISSILE KILL-ZONES
+│   ├── interlocking_crossfire       (Chevron Kill-Zone: Concentrated V-Formation Volley)
+│   └── caracole_and_skirmish        (Mobile Fire: Staggered Harassment)
+│
+└── ADAPTIVE & AMBUSH DOCTRINES
+    ├── ambush_skirmish              (Concealed Pincer: High Surprise from Foliage/Fog)
+    ├── wagenburg_tabor              (Mobile Fort: Chained War Wagons with Guns)
+    └── fabian_attrition             (Fighting Delay: Attrition Defense Preserving Troops)
+
+Full Tactical Formations & Dice Modifier Catalog
+
+export interface FormationDoctrine {
+  key: BattleTacticKey;
+  name: string;
+  category: 'bulwark' | 'shock' | 'cavalry' | 'ranged' | 'adaptive';
+  description: string;
+  unitPrerequisites: {
+    minInfantryRatio?: number;
+    minCavalryRatio?: number;
+    minRangedRatio?: number;
+    requiredCommodities?: Partial<Record<CommodityType, number>>;
+  };
+  favoredTerrain: BattleTerrainType[];
+  forbiddenTerrain: BattleTerrainType[];
+  favoredWeather: string[];
+  forbiddenWeather: string[];
+  // Dice Modifiers
+  skirmishDiceBonus: number;   // Added to Phase 1 2d10 roll
+  shockDiceBonus: number;      // Added to Phase 2 2d10 clash
+  pursuitDiceBonus: number;    // Added to Phase 3 2d10 rout/pursuit
+  counterAdvantage: BattleTacticKey[]; // Formations this gives +4 Dice Bonus against
+  counterVulnerability: BattleTacticKey[]; // Formations that get +4 Dice Bonus against this
+  orderedRetreatRetention: number; // Fraction of army saved if routed (e.g. 0.70)
+}
+
+1. shieldwall
+
+  - Category: Bulwark | Prerequisites: Infantry \ge 40\%, Timber & Tools &
+    Ironware available.
+  - Favored: Mountain Pass, Hills, River Crossing, Rain, Snow. | Forbidden:
+    Desert, Wetlands.
+  - Dice Modifiers: Skirmish +2, Shock +3, Pursuit -4.
+  - Counters (+4 Dice): vanguard_shock, standard_line.
+  - Countered By (+4 Dice to enemy): boars_snout_wedge, interlocking_crossfire,
+    wagenburg_tabor.
+  - Retreat Rule: Ordered Retreat (retains 75\% of routed survivors; ignores
+    cavalry pursuit).
+
+2. schiltron_hedgehog
+
+  - Category: Bulwark | Prerequisites: Infantry/Pike \ge 50\%, Steel Arms &
+    Armor stock.
+  - Favored: Narrow Defiles, Broken Hills. | Forbidden: Dense Forest, Marsh/Bog.
+  - Dice Modifiers: Skirmish -3, Shock +6 (vs Cavalry), Pursuit -8 (Immobile).
+  - Counters (+4 Dice): couched_lance_charge, cavalry_envelopment. Reflects 40\%
+    shock damage.
+  - Countered By: interlocking_crossfire, tercio_pike_and_shot,
+    caracole_and_skirmish.
+
+3. tercio_pike_and_shot
+
+  - Category: Bulwark / Combined Arms | Prerequisites: Infantry \ge 35\%, Ranged
+    \ge 25\%, Blackpowder/Crossbow Bolts.
+  - Favored: Open Plains, Rolling Ground, Clear/Dry. | Forbidden: Torrential
+    Rain, Swamps.
+  - Dice Modifiers: Skirmish +3, Shock +3, Pursuit +0.
+  - Counters (+4 Dice): shieldwall, couched_lance_charge.
+  - Countered By: wagenburg_tabor, echelon_refused_flank.
+
+4. testudo_tortoise
+
+  - Category: Bulwark / Anti-Missile | Prerequisites: Heavy Infantry \ge 50\%,
+    Discipline \ge \text{Iron}.
+  - Favored: Castle Breach approaches, Arrow Storms. | Forbidden: Mud, Open
+    cavalry plains.
+  - Dice Modifiers: Skirmish +8 (Missile defense), Shock -2, Pursuit -6.
+  - Counters (+4 Dice): interlocking_crossfire, Fort Castle Archery.
+  - Countered By: boars_snout_wedge, cavalry_envelopment.
+
+5. vanguard_shock
+
+  - Category: Shock & Penetration | Prerequisites: Commander Brave or Aggressive
+    Attacker.
+  - Favored: Open Plains, Clear Weather. | Forbidden: Mountain Pass, Wetlands,
+    River Fords.
+  - Dice Modifiers: Skirmish -4, Shock +5, Pursuit +3.
+  - Counters (+4 Dice): standard_line, caracole_and_skirmish.
+  - Countered By: shieldwall, schiltron_hedgehog, feigned_retreat.
+
+6. boars_snout_wedge
+
+  - Category: Shock & Penetration | Prerequisites: Heavy Infantry/Cavalry
+    \ge 40\%, Steel Arms & Armor.
+  - Favored: Plains, Hills. | Forbidden: Mountain Defiles, Deep Mud/Clay.
+  - Dice Modifiers: Skirmish -1, Shock +6 (Center breach), Pursuit +2.
+  - Counters (+4 Dice): shieldwall, standard_line, testudo_tortoise.
+  - Countered By: cavalry_envelopment, ambush_skirmish.
+
+7. echelon_refused_flank
+
+  - Category: Shock & Penetration / Grand Tactic | Prerequisites: Commander
+    Martial \ge 15 or Scholar/Tactician.
+  - Favored: Rolling Plains, Parity or Disadvantage. | Forbidden: Mountain
+    Passes.
+  - Dice Modifiers: Skirmish +2, Shock +4, Pursuit +2. Overloaded wing strikes
+    with +5 dice bonus; refused wing takes -3 casualty penalty.
+  - Counters (+4 Dice): standard_line, tercio_pike_and_shot.
+  - Countered By: feigned_retreat, cavalry_envelopment.
+
+8. cavalry_envelopment
+
+  - Category: Cavalry Doctrine | Prerequisites: Cavalry \ge 30\%, Frontage
+    \ge 2,500 men, Warhorses.
+  - Favored: Open Plains, Steppe, Dry ground. | Forbidden: Mountain Pass,
+    Forest, Marsh.
+  - Dice Modifiers: Skirmish +1, Shock +5, Pursuit +7.
+  - Counters (+4 Dice): boars_snout_wedge, standard_line, ambush_skirmish.
+  - Countered By: schiltron_hedgehog, wagenburg_tabor, shieldwall.
+
+9. couched_lance_charge
+
+  - Category: Cavalry Doctrine | Prerequisites: Heavy Cavalry \ge 25\%,
+    Warhorses + Steel Arms.
+  - Favored: Open Downslope, Clear/Dry. | Forbidden: Mud, Rain, Snow, Stakes,
+    Marsh, Defiles.
+  - Dice Modifiers: Skirmish +0, Shock +8 (Round 1 only; drops to -3 in
+    Round 2), Pursuit +5.
+  - Counters (+4 Dice): standard_line, interlocking_crossfire.
+  - Countered By: schiltron_hedgehog, tercio_pike_and_shot, wagenburg_tabor. Mud
+    converts charge to critical blunder!
+
+10. cantabrian_circle
+
+  - Category: Cavalry Doctrine / Ranged Mobility | Prerequisites: Light/Horse
+    Archers \ge 25\%, Crossbow Bolts.
+  - Favored: Open Plains, Desert, Steppe. | Forbidden: Dense Forest, Mountain
+    Pass, Blizzard.
+  - Dice Modifiers: Skirmish +5, Shock -4 (Evades melee), Pursuit +4.
+  - Counters (+4 Dice): schiltron_hedgehog, shieldwall, standard_line.
+  - Countered By: interlocking_crossfire, cavalry_envelopment.
+
+11. feigned_retreat
+
+  - Category: Cavalry / Intrigue Doctrine | Prerequisites: Commander Deceitful,
+    Trickster, or Intrigue \ge 14; Discipline \ge \text{Veteran}.
+  - Favored: Rolling Hills, Reverse Slopes. | Forbidden: Chokepoints where
+    flight is impossible.
+  - Dice Modifiers: Round 1: -3 Shock (simulates rout). Round 2: Opposed
+    2\text{d}10 check; if enemy pursues, trap triggers +7 Shock Dice Bonus.
+  - Counters (+4 Dice): vanguard_shock, boars_snout_wedge, couched_lance_charge.
+  - Countered By: fabian_attrition, schiltron_hedgehog.
+
+12. interlocking_crossfire
+
+  - Category: Ranged Kill-Zone | Prerequisites: Ranged \ge 40\%, Crossbow Bolts,
+    Stakes (Timber).
+  - Favored: Chokepoints, Flanked by Woods. | Forbidden: Dense Fog, Blizzard
+    Whiteout.
+  - Dice Modifiers: Skirmish +7, Shock -4, Pursuit +1.
+  - Counters (+4 Dice): cantabrian_circle, vanguard_shock,
+    caracole_and_skirmish.
+  - Countered By: testudo_tortoise, ambush_skirmish.
+
+13. caracole_and_skirmish
+
+  - Category: Ranged Kill-Zone | Prerequisites: Mounted Crossbows / Pistols
+    \ge 20\%.
+  - Favored: Open fields, dry ground. | Forbidden: Swamps, Blizzards, Mud.
+  - Dice Modifiers: Skirmish +4, Shock -3, Pursuit +2.
+  - Counters (+4 Dice): shieldwall, schiltron_hedgehog.
+  - Countered By: interlocking_crossfire, cavalry_envelopment.
+
+14. ambush_skirmish
+
+  - Category: Adaptive / Ambush | Prerequisites: Commander Forest Stalker,
+    Deceitful, or Forest/Hills/Swamp.
+  - Favored: Dense Forest, Fog, Mountain Pass, Rain. | Forbidden: Open Dry
+    Plains.
+  - Dice Modifiers: Skirmish +6 (Free round), Shock +3, Pursuit +3.
+  - Counters (+4 Dice): cavalry_envelopment, boars_snout_wedge, standard_line.
+  - Countered By: shieldwall (ordered), fabian_attrition.
+
+15. wagenburg_tabor
+
+  - Category: Fortified Field Works | Prerequisites: Timber +
+    Blackpowder/Crossbow Bolts; unlocked by Siege Engineer or Guild cultures.
+  - Favored: Open Plains, Defensive battles. | Forbidden: Mountains, Forests,
+    Rivers.
+  - Dice Modifiers: Skirmish +4, Shock +5 (Completely cancels enemy cavalry
+    charge), Pursuit -10 (Immobile).
+  - Counters (+4 Dice): couched_lance_charge, cavalry_envelopment,
+    vanguard_shock.
+  - Countered By: Bombard Artillery (Siege units break wagons),
+    tercio_pike_and_shot.
+
+16. fabian_attrition
+
+  - Category: Adaptive / Attrition | Prerequisites: Commander Patient, Cautious,
+    Logistician, or Martial \ge 13.
+  - Favored: Any defensive terrain, Harsh weather, Castle ZOC. | Forbidden:
+    Defending active assault.
+  - Dice Modifiers: Skirmish +2, Shock -3 (Caps both sides' casualties by 60\%),
+    Pursuit +3.
+  - Counters (+4 Dice): vanguard_shock, couched_lance_charge.
+  - Countered By: feigned_retreat, full encirclement.
+
+4. Topography & Meteorology: Physical Limits on the Battlefield
+
+export interface BattlefieldEnvironment {
+  terrain: BattleTerrainType;
+  weather: BattleWeatherConditions;
+  frontageCap: number; // Maximum men that can fight abreast
+  terrainModifierPool: { attacker: number; defender: number };
+  hazardRules: {
+    mudActive: boolean;
+    freezingActive: boolean;
+    riverDrowningActive: boolean;
+    powderDisabled: boolean;
+    skirmishBlind: boolean;
+  };
+}
+
+Frontage Caps & Topographical Limits
+
+  - Mountain Pass / Defile: Frontage cap = \mathbf{1,200} men. Total army size
+    does not matter; only the first 1,200 engage per round. Disables
+    cavalry_envelopment.
+  - Dense Forest / Marsh: Frontage cap = \mathbf{2,200} men. Heavy armor suffers
+    double fatigue.
+  - Rugged Hills: Frontage cap = \mathbf{4,500} men. Defender gains +3 on the
+    dice pool and +25\% missile range.
+  - Open Plains / Steppe: Frontage cap = \mathbf{14,000} men. Full cavalry
+    charge shock enabled.
+  - River Crossing: Attacking across a major river incurs -4 on the dice pool
+    unless the commander has Forder. Routing across a river triggers Drowning
+    Hazard.
+
+Weather & Meteorology Interrupts
+
+  - Torrential Rain & Storm: Bowstrings slacken (-3 Skirmish dice); Blackpowder
+    misfires (70\% damage reduction). Ground becomes Spring Mud by Round 2.
+  - Spring Mud: Cavalry charge bonus becomes 0\times. Rolling a natural 2, 3
+    results in a Cavalry Bogged Catastrophe (loss of 40\% mounts).
+  - Dense Fog / Mist: Visibility drops to point-blank. Phase 1 Skirmish is
+    skipped entirely. Ambushes gain +4 on the dice pool.
+  - Blizzard / Subzero: Freezing wind. Ranged attacks are blinded. Routing
+    armies suffer the Frozen Dead Hazard (45\% of routed troops freeze during
+    retreat).
+  - Wind Vector:
+      - Tailwind: +2 on Skirmish dice; missile range extended.
+      - Headwind: -3 on Skirmish dice; arrows fall short.
+
+5. The 3-Phase Battle Engine with 2d10 Fate Dice
+
+Each battle round executes the following three phases:
+
+ROUND WORKFLOW (2d10 POWERED)
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ 1. INGEST ENVIRONMENT & DETERMINE MODIFIERS                                 │
+│    Attacker Pool = Martial + Doctrine Bonus + Counter Bonus + Terrain       │
+│    Defender Pool = Martial + Doctrine Bonus + Counter Bonus + Elevation     │
+├─────────────────────────────────────────────────────────────────────────────┤
+│ 2. PHASE 1: SKIRMISH VOLLEY ROLL                                           │
+│    • Attacker Rolls 2d10 + Ranged Mod vs. Defender 2d10 + Cover Mod         │
+│    • Fog / Blizzard skips this phase completely                             │
+│    • Torrential Rain reduces Blackpowder damage by 70%                      │
+│    • Margin of victory applies initial morale loss and casualties           │
+├─────────────────────────────────────────────────────────────────────────────┤
+│ 3. PHASE 2: OPPOSED 2d10 CLASH & COMMANDER DUEL                             │
+│    • Frontage restriction applied (Mountain Pass limits to 1,200 men)       │
+│    • Opposed Roll: Attacker (2d10 + Pool) vs. Defender (2d10 + Pool)        │
+│    • Margin determines battle line movement and casualties:                 │
+│      - Critical Triumph (+8 or Nat 19-20): Enemy line shattered; double loss│
+│      - Tactical Victory (+3 to +7): Frontline pushed; enemy takes 1.4x loss │
+│      - Narrow Stalemate (-2 to +2): Bloody attritional grind; parity loss   │
+│      - Tactical Defeat (-3 to -7): Frontline buckled; take 1.4x loss        │
+│      - Critical Blunder (-8 or Nat 2-3): Panic / Formation break            │
+│    • HEROIC COMMANDER DUEL (If Clash is close or both commanders present):  │
+│      - Opposed Roll: 2d10 + Attacker Prowess vs. 2d10 + Defender Prowess    │
+│      - Mud/Snow imposes -2 Prowess unless commander has 'Foot Fighter'      │
+│      - Winner swings army morale by +15; loser is captured, wounded, or dies│
+├─────────────────────────────────────────────────────────────────────────────┤
+│ 4. PHASE 3: PURSUIT & TERRAIN COHESION BREAK                                │
+│    • If an army's Morale <= 0, it must check for Rout Cohesion:             │
+│      - 2d10 + Army Discipline vs. DC 12                                     │
+│      - Success / Ordered Retreat: Retains 70% of survivors in retreat       │
+│      - Failure / Shattered Rout: Cavalry inflicts pursuit casualties        │
+│    • Terrain Hazards:                                                       │
+│      - River: Drowning hazard inflicts 60% extra losses                     │
+│      - Blizzard: 45% of routing troops freeze to death                      │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+6. Implementation Architecture in Code
+
+6.1 src/engine/battleStrategy.ts — The Resolution Engine
+
+export function resolveBattleRoundWithDice(
+  attackerArmy: Army,
+  defenderArmy: Army,
+  terrain: BattleTerrainType,
+  weather: BattleWeatherConditions,
+  world: WorldState,
+  prng: PRNG
+): BattleRoundReport {
+  // 1. Gather Commanders
+  const attCommander = world.characters.find(c => c.id === attackerArmy.commanderId);
+  const defCommander = world.characters.find(c => c.id === defenderArmy.commanderId);
+
+  // 2. Derive Frontage Cap
+  const frontage = calculateFrontageCap(terrain);
+  const attMen = Math.min(attackerArmy.totalMen, frontage);
+  const defMen = Math.min(defenderArmy.totalMen, frontage);
+
+  // 3. Resolve Equipment & Commodities
+  const attEquip = verifyEquipmentStock(attackerArmy, attackerArmy.currentTactic, world);
+  const defEquip = verifyEquipmentStock(defenderArmy, defenderArmy.currentTactic, world);
+
+  // 4. Calculate Modifier Pools
+  const attTactic = FORMATION_DOCTRINES[attackerArmy.currentTactic];
+  const defTactic = FORMATION_DOCTRINES[defenderArmy.currentTactic];
+
+  let attMod = (attCommander ? attCommander.attributes.martial : 10) + attTactic.shockDiceBonus;
+  let defMod = (defCommander ? defCommander.attributes.martial : 10) + defTactic.shockDiceBonus;
+
+  // Counter Bonuses (+4 on the dice)
+  if (attTactic.counterAdvantage.includes(defenderArmy.currentTactic)) attMod += 4;
+  if (defTactic.counterAdvantage.includes(attackerArmy.currentTactic)) defMod += 4;
+
+  // Environmental Penalties & Bonuses
+  if (attTactic.favoredTerrain.includes(terrain)) attMod += 3;
+  if (attTactic.forbiddenTerrain.includes(terrain)) attMod -= 5;
+  if (defTactic.favoredTerrain.includes(terrain)) defMod += 3;
+  if (defTactic.forbiddenTerrain.includes(terrain)) defMod -= 5;
+
+  if (terrain === 'rugged_hills') defMod += 3; // Elevation
+  if (terrain === 'river_crossing' && (!attCommander || !collectAllCharacterTraits(attCommander).includes('Forder'))) {
+    attMod -= 4; // Water fording penalty
+  }
+
+  // Equipment Penalties
+  if (!attEquip.isSupplied) attMod -= 4;
+  if (!defEquip.isSupplied) defMod -= 4;
+
+  // 5. PHASE 1: SKIRMISH ROLL (2d10)
+  let phase1Report = resolvePhase1SkirmishDice(attackerArmy, defenderArmy, terrain, weather, prng);
+
+  // 6. PHASE 2: OPPOSED GRAND TACTICAL CLASH (2d10 vs 2d10)
+  const d1_att = roll2d10(prng);
+  const d1_def = roll2d10(prng);
+  const finalAtt = d1_att.total + attMod;
+  const finalDef = d1_def.total + defMod;
+  const netMargin = finalAtt - finalDef;
+
+  let tier: BattleDiceTier = 'narrow_stalemate';
+  if (d1_att.natural >= 19 || netMargin >= 8) tier = 'critical_triumph';
+  else if (netMargin >= 3) tier = 'tactical_victory';
+  else if (netMargin <= -8 || d1_att.natural <= 3) tier = 'critical_blunder';
+  else if (netMargin <= -3) tier = 'tactical_defeat';
+
+  // Apply Casualties based on tier & frontage
+  const casualtyResult = calculateShockCasualties(attMen, defMen, tier, netMargin);
+
+  // 7. COMMANDER DUEL (If Prowess Clash triggered)
+  let duelReport: CommanderDuelReport | undefined;
+  if (attCommander && defCommander && !attCommander.incapableOf?.includes('violence') && !defCommander.incapableOf?.includes('violence')) {
+    duelReport = resolveCommanderDuel2d10(attCommander, defCommander, weather, prng);
+  }
+
+  // 8. PHASE 3: MORALE, PURSUIT & ROUT HAZARD
+  let phase3Report = resolvePhase3PursuitAndRetreat(
+    attackerArmy,
+    defenderArmy,
+    casualtyResult,
+    tier,
+    terrain,
+    weather,
+    prng
+  );
+
+  return {
+    roundNumber: (attackerArmy.battleRoundCount || 0) + 1,
+    tier,
+    netMargin,
+    attackerRoll: d1_att,
+    defenderRoll: d1_def,
+    attMod,
+    defMod,
+    phase1: phase1Report,
+    casualtyResult,
+    duel: duelReport,
+    phase3: phase3Report,
+  };
+}
+
+7. War Room UI: Tabletop Dice Telemetry
+
+7.1 The Tactical Dice Roll Card in WarRoomModal.tsx
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ LIVE BATTLE ENGAGEMENT: THE FORD OF ST. JUDE                                 │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ 📍 River Crossing (Defile)  ⛅ Torrential Rain & Mud  💨 Headwind (-3 Volley) │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ DOCTRINES:                                                                   │
+│ Attacker: [🐴 Couched Lance Charge]  vs.  Defender: [🛡️ Shieldwall]          │
+│ ⚠️ TACTICAL COUNTER: Shieldwall gains +4 Dice Bonus vs. Mounted Charge       │
+│ ⚠️ TERRAIN PENALTY: Mud & River Crossing negates Lance Shock (-5 Attacker)   │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ OPPOSED 2d10 CLASH RESOLUTION:                                               │
+│                                                                              │
+│   ATTACKER (Duke Alaric)                  DEFENDER (Count Vane)              │
+│   [ 🎲 4 ] + [ 🎲 3 ] = 7                 [ 🎲 8 ] + [ 🎲 6 ] = 14           │
+│   Modifiers: +6 (Martial 16)              Modifiers: +4 (Martial 14)         │
+│              -5 (River/Mud Hazard)                   +4 (Shieldwall Counter) │
+│              -4 (Unsupplied Lances)                  +3 (River Bank Defense) │
+│   ──────────────────────────              ──────────────────────────         │
+│   TOTAL SCORE: 4                          TOTAL SCORE: 25                    │
+│                                                                              │
+│ 💥 NET MARGIN: -21 (CRITICAL BLUNDER FOR ATTACKER)                           │
+│ "Horses slipped in the mud and impaled themselves on locked shields.         │
+│  The vanguard collapsed in catastrophic disorder!"                           │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ COMMANDER DUEL (2d10 + PROWESS):                                             │
+│ Duke Alaric (Roll: 16 + Prowess 14 = 30) vs. Count Vane (Roll: 10 + 9 = 19) │
+│ ⚔️ Duke Alaric cuts down Count Vane's champion, saving the army from total rout!│
+├──────────────────────────────────────────────────────────────────────────────┤
+│ RETREAT HAZARD: Routing across the flooded ford triggers Drowning!           │
+│ 820 men drown in muddy water during the chaotic retreat.                     │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+8. Implementation Roadmap (4 Focused Steps)
+
+1.  Step 1: Data Contracts & Dice Engine Extension (src/types/warfare.ts,
+    src/engine/diceEngine.ts)
+      - Expand BattleTacticKey union to the full 16 doctrines.
+      - Add FORMATION_DOCTRINES catalog with prerequisites, favored/forbidden
+        terrain and weather, and specific dice bonus mappings.
+      - Add rollOpposedBattleDice2d10(attMod, defMod, prng) to diceEngine.ts.
+2.  Step 2: 3-Phase Battle Resolution with 2d10 Rolls
+    (src/engine/battleStrategy.ts)
+      - Rewrite resolveBattleRound into three sub-functions:
+          - resolvePhase1SkirmishDice: Wind vectors and precipitation affect
+            the 2d10 missile roll.
+          - resolvePhase2ShockClash: Opposed 2d10 clash, tactic counter bonuses,
+            frontage caps, and commander prowess duels.
+          - resolvePhase3PursuitAndRetreat: Morale checks, river drowning, and
+            blizzard exposure calculations.
+3.  Step 3: AI Tactical Brain & Logistical Checks
+    (src/engine/aiAutonomyEngine.ts, src/engine/warfareEngine.ts)
+      - Update selectAITactic to evaluate dice probability odds, commander
+        traits, terrain hazards, and equipment availability.
+      - Wire traceArmySupplyLine to penalize the dice modifier pool when an army
+        is out of supply.
+4.  Step 4: War Room UI & Map Canvas Telemetry (src/components/WarRoomModal.tsx,
+    src/components/MapCanvas.tsx)
+      - Render the 2d10 dice roll visualization, modifier breakdown, and combat
+        telemetry inside WarRoomModal.tsx.
+      - Add on-map formation glyphs and environmental particle animations during
+        active battles.

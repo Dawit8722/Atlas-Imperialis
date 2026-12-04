@@ -12,12 +12,14 @@ export class CarryingCapacityEngine {
    * based on tier, geography, hydrology, civic development, and infrastructure.
    */
   static calculateBurgCapacity(burg: Burg, w: WorldState): number {
-    const cell = w.cells?.find((c) => c.index === burg.cellIndex) || w.cells?.[0];
+    const ci = burg.cellIndex ?? -1;
+    const directCell = ci >= 0 ? w.cells?.[ci] : undefined;
+    const cell = (directCell && directCell.index === ci ? directCell : w.cells?.find((c) => c.index === ci)) || w.cells?.[0];
 
     let baseCap =
-      burg.type === 'Capital Citadel' ? 145000 :
-      burg.type === 'Royal Metropolis' ? 82000 :
-      burg.type === 'Trade Port' ? 54000 :
+      burg.type === 'Royal Metropolis' ? 165000 :
+      burg.type === 'Capital Citadel' ? 115000 :
+      burg.type === 'Trade Port' ? 62000 :
       burg.type === 'Market Town' ? 28000 :
       burg.type === 'Fishing Port' ? 11500 :
       burg.type === 'Border Fortress' ? 9200 :
@@ -60,6 +62,9 @@ export class CarryingCapacityEngine {
     baseCap *= Math.max(0.75, Math.min(1.15, 0.72 + weatherHarvestMod * 0.28));
     if (w.activeWeather?.frozenSeaLanes && cell?.isCoast) {
       baseCap *= 0.92;
+    }
+    if (burg.isCapital) {
+      baseCap *= 1.12;
     }
 
     return Math.max(1400, Math.round(baseCap));
@@ -142,18 +147,111 @@ export class CarryingCapacityEngine {
     };
   }
 
+  static getUrbanPopulationFloor(burg: Burg): number {
+    if (burg.isCapital || burg.type === 'Capital Citadel') return 3500;
+    if (burg.type === 'Royal Metropolis' || burg.type === 'Trade Port' || burg.type === 'Market Town') {
+      return 1200;
+    }
+    return 120;
+  }
+
+  static syncSettlementTierAndType(b: Burg, w: WorldState): void {
+    const pop = Math.max(0, b.population || 0);
+    const cell = b.cellIndex !== undefined ? w.cells?.[b.cellIndex] : undefined;
+    const isCoastal = Boolean(
+      b.type === 'Trade Port' ||
+        b.type === 'Fishing Port' ||
+        b.tier === 'port' ||
+        b.settlementSite === 'Estuary Harbor' ||
+        cell?.isCoast
+    );
+
+    if (b.isCapital) {
+      if (pop >= 20000) {
+        b.type = 'Royal Metropolis';
+        b.tier = 'metropolis';
+      } else if (
+        pop < 15000 ||
+        b.type === 'Farming Village' ||
+        b.type === 'Mountain Hamlet' ||
+        b.type === 'Market Town' ||
+        b.type === 'Fishing Port'
+      ) {
+        b.type = 'Capital Citadel';
+        b.tier = 'citadel';
+      }
+      return;
+    }
+
+    // Preserve explicit fortress or sanctuary designations unless they swell into a full metropolis
+    if (b.type === 'Border Fortress') {
+      b.tier = 'citadel';
+      if (pop >= 25000) {
+        b.type = 'Royal Metropolis';
+        b.tier = 'metropolis';
+      }
+      return;
+    }
+    if (b.type === 'Ancient Sanctuary') {
+      b.tier = pop >= 20000 ? 'metropolis' : 'town';
+      if (pop >= 25000) {
+        b.type = 'Royal Metropolis';
+      }
+      return;
+    }
+
+    if (isCoastal && (b.type === 'Fishing Port' || b.type === 'Trade Port' || b.tier === 'port')) {
+      if (pop >= 28000) {
+        b.type = 'Royal Metropolis';
+        b.tier = 'metropolis';
+      } else if (pop >= 6500) {
+        b.type = 'Trade Port';
+        b.tier = 'port';
+      } else {
+        b.type = 'Fishing Port';
+        b.tier = 'port';
+      }
+      return;
+    }
+
+    if (pop >= 20000) {
+      b.type = 'Royal Metropolis';
+      b.tier = 'metropolis';
+    } else if (pop >= 6000) {
+      b.type = isCoastal ? 'Trade Port' : 'Market Town';
+      b.tier = isCoastal ? 'port' : 'town';
+    } else if (pop >= 1500) {
+      if (b.type === 'Royal Metropolis' || b.type === 'Capital Citadel') {
+        b.type = isCoastal ? 'Trade Port' : 'Market Town';
+        b.tier = isCoastal ? 'port' : 'town';
+      } else if (b.type !== 'Market Town' && b.type !== 'Trade Port') {
+        b.type = isCoastal ? 'Fishing Port' : 'Farming Village';
+        b.tier = isCoastal ? 'port' : 'village';
+      }
+    } else {
+      b.type = b.type === 'Mountain Hamlet' ? 'Mountain Hamlet' : isCoastal ? 'Fishing Port' : 'Farming Village';
+      b.tier = b.type === 'Mountain Hamlet' ? 'hamlet' : isCoastal ? 'port' : 'village';
+    }
+  }
+
   /**
    * Evaluates carrying capacity, overcrowding ratios, food security, and natural
    * demographic composition across all settlements.
    */
   static updateAllBurgs(w: WorldState, applyDemographicTick: boolean = true): void {
     if (!w.burgs) return;
+    const countyById = new Map((w.counties || []).map((c) => [c.id, c]));
+    const charById = new Map((w.characters || []).map((c) => [c.id, c]));
 
     for (const b of w.burgs) {
       const cap = CarryingCapacityEngine.calculateBurgCapacity(b, w);
       b.carryingCapacity = cap;
 
-      const currentPop = Math.max(120, b.population || 1500);
+      const popFloor = CarryingCapacityEngine.getUrbanPopulationFloor(b);
+      const currentPop = Math.max(popFloor, b.population || 1500);
+      if (applyDemographicTick && (b.population || 0) < popFloor) {
+        b.population = popFloor;
+      }
       b.overcrowdingRatio = Math.round((currentPop / Math.max(1, cap)) * 100) / 100;
 
       const bMarket = w.economy?.burgMarkets?.[b.id];
@@ -170,8 +268,63 @@ export class CarryingCapacityEngine {
         b.foodSurplus = Math.round((totalStock - monthlyDemand * 2) * 10) / 10;
       }
 
-      const annualGrowthPct = CarryingCapacityEngine.processFamineAndOvercrowding(b, w, applyDemographicTick);
+      const annualGrowthPct = CarryingCapacityEngine.processFamineAndOvercrowding(
+        b,
+        w,
+        applyDemographicTick,
+        countyById,
+        charById
+      );
+      CarryingCapacityEngine.syncSettlementTierAndType(b, w);
       b.demographics = CarryingCapacityEngine.computeBurgDemographics(b, annualGrowthPct);
+    }
+
+    // Automatic Capital Relocation if an official capital collapses (< 2,000 souls) while a loyal metropolis (> 20,000) thrives
+    if (applyDemographicTick && w.realms && w.realms.length > 0) {
+      for (const realm of w.realms) {
+        const cap =
+          w.burgs.find((b) => b.id === realm.capitalBurgId && b.stateId === realm.id) ||
+          w.burgs.find((b) => b.stateId === realm.id && b.isCapital);
+        if (!cap || (cap.population || 0) >= 2000) continue;
+
+        const thrivingCities = w.burgs
+          .filter(
+            (b) =>
+              b.stateId === realm.id &&
+              b.id !== cap.id &&
+              (b.population || 0) >= 20000 &&
+              !(w.activeSieges || []).some((s) => s.holdingId === b.id)
+          )
+          .sort((a, b) => (b.population || 0) - (a.population || 0));
+
+        const newCap = thrivingCities[0];
+        if (!newCap) continue;
+
+        cap.isCapital = false;
+        newCap.isCapital = true;
+        realm.capitalBurgId = newCap.id;
+        newCap.population = Math.max(3500, newCap.population || 20000);
+        CarryingCapacityEngine.syncSettlementTierAndType(cap, w);
+        CarryingCapacityEngine.syncSettlementTierAndType(newCap, w);
+        if (realm.rulerId) {
+          const monarch = charById.get(realm.rulerId);
+          if (monarch) {
+            monarch.countyId = newCap.countyId || monarch.countyId;
+            monarch.provinceId = newCap.countyId || monarch.provinceId;
+            monarch.homeBurgId = newCap.id;
+          }
+        }
+        if (!w.history) w.history = [];
+        w.history.unshift({
+          id: generateUniqueId('hist_cap_reloc'),
+          year: w.currentYear,
+          title: `Seat of ${realm.name} Relocated to ${newCap.name}`,
+          category: 'Coronation',
+          description: `With the old capital ${cap.name} hollowed to ${Math.round(cap.population || 0).toLocaleString()} souls, the Crown moved its royal chancery and seat of rule to the thriving city of ${newCap.name} (${Math.round(newCap.population || 0).toLocaleString()} citizens).`,
+          realmId: realm.id,
+          primaryActorId: realm.rulerId,
+        });
+      }
     }
   }
 
@@ -183,21 +336,34 @@ export class CarryingCapacityEngine {
   static processFamineAndOvercrowding(
     b: Burg,
     w: WorldState,
-    applyDemographicTick: boolean = true
+    applyDemographicTick: boolean = true,
+    countyById?: Map<string, any>,
+    charById?: Map<string, any>
   ): number {
-    // A. Chronic Famine & Bread Riots
-    if (b.foodSecurity === 'FAMINE' || b.isStarving) {
-      b.starvingMonths = (b.starvingMonths || 0) + 1;
+    if (applyDemographicTick && (b.riotCooldownMonths || 0) > 0) {
+      b.riotCooldownMonths = Math.max(0, (b.riotCooldownMonths || 0) - 1);
+    }
 
-      if (applyDemographicTick && b.starvingMonths === 3 && Math.random() < 0.45) {
-        const owner = w.characters?.find((c) => c.id === b.ownerId);
+    // A. Chronic Famine & Bread Riots (requires confirmed grain scarcity/inflation, resets on riot, decays rapidly when fed)
+    const bGrain = w.economy?.burgMarkets?.[b.id]?.markets?.['Grain'];
+    const grainStressed = !bGrain || bGrain.currentPrice >= 3.2 || bGrain.stockpile <= 5;
+    if (b.foodSecurity === 'FAMINE' && b.isStarving && grainStressed) {
+      b.starvingMonths = (b.starvingMonths || 0) + 1;
+      const solLow = (b.standardOfLiving ?? 0.65) < 0.72;
+      const cooldownClear = (b.riotCooldownMonths || 0) <= 0;
+
+      if (applyDemographicTick && cooldownClear && solLow && b.starvingMonths >= 3 && Math.random() < 0.28) {
+        const owner = b.ownerId ? (charById ? charById.get(b.ownerId) : w.characters?.find((c) => c.id === b.ownerId)) : undefined;
         if (owner) {
-          owner.stress = Math.min(300, (owner.stress || 0) + 25);
-          owner.prestige = Math.max(0, (owner.prestige || 100) - 30);
-          owner.dread = Math.min(100, (owner.dread || 0) + 10);
+          owner.stress = Math.min(300, (owner.stress || 0) + 20);
+          owner.prestige = Math.max(0, (owner.prestige || 100) - 25);
+          owner.dread = Math.min(100, (owner.dread || 0) + 8);
         }
 
         b.developmentLevel = Math.max(5, (b.developmentLevel || 30) - 2);
+        b.riotCooldownMonths = 12;
+        const priorMonths = b.starvingMonths;
+        b.starvingMonths = 0;
 
         if (!w.history) w.history = [];
         w.history.unshift({
@@ -205,17 +371,18 @@ export class CarryingCapacityEngine {
           year: w.currentYear,
           title: `Bread Riots in ${b.name}`,
           category: 'Great Cataclysm',
-          description: `Desperate commoners in ${b.name} broke open municipal granaries after ${b.starvingMonths} months of starvation! Banners were torn down and trade was paralyzed.`,
+          description: `Desperate commoners in ${b.name} broke open municipal granaries after ${priorMonths} months of starvation${bGrain ? ` (Grain: ${bGrain.currentPrice.toFixed(1)}g)` : ''}. Banners were torn down and trade was paralyzed.`,
           primaryActorId: owner?.id,
           realmId: b.stateId,
         });
       }
     } else if (b.starvingMonths && b.starvingMonths > 0) {
-      b.starvingMonths = Math.max(0, b.starvingMonths - 1);
+      b.starvingMonths = Math.max(0, b.starvingMonths - 3);
     }
 
     // B. Continuous Verhulst Logistic Demographic Model
-    const currentPop = Math.max(120, b.population || 1500);
+    const popFloor = CarryingCapacityEngine.getUrbanPopulationFloor(b);
+    const currentPop = Math.max(popFloor, b.population || 1500);
     const cap = Math.max(500, b.carryingCapacity || currentPop * 1.25);
     const loadRatio = currentPop / cap; // P / K
     const dev = b.developmentLevel || 30;
@@ -230,22 +397,28 @@ export class CarryingCapacityEngine {
     let monthlyDeltaRate = 0;
 
     if (b.foodSecurity === 'FAMINE' || b.isStarving) {
-      // Acute starvation mortality
+      // Acute starvation mortality (serious ~4%–10% annualized loss, not ~30% extinction)
       const severity = Math.min(3, Math.max(1, b.starvingMonths || 1));
-      monthlyDeltaRate = -(0.009 + severity * 0.005);
+      monthlyDeltaRate = -(0.0025 + severity * 0.0018);
     } else if (b.foodSecurity === 'RATIONED') {
-      // Food scarcity halts births and triggers modest urban emigration
-      monthlyDeltaRate = -0.0018 - Math.max(0, loadRatio - 0.85) * 0.0025;
+      // Food scarcity slows births and triggers modest urban emigration
+      monthlyDeltaRate = -0.0009 - Math.max(0, loadRatio - 0.92) * 0.0015;
     } else if (b.foodSecurity === 'STRAINED') {
       // Strained grain supply dampens logistic growth
-      monthlyDeltaRate = devVitality * seasonalFactor * 0.35 * Math.max(-0.5, 0.94 - loadRatio);
+      monthlyDeltaRate = devVitality * seasonalFactor * 0.45 * Math.max(-0.4, 0.96 - loadRatio);
     } else {
       // SECURE: Smooth S-curve logistic growth r * (1 - P / K)
       // Above carrying capacity (P > K), Malthusian crowding gradually pushes emigration
       monthlyDeltaRate = devVitality * seasonalFactor * (1.0 - loadRatio);
       if (loadRatio > 1.0) {
-        monthlyDeltaRate = Math.max(-0.0045, monthlyDeltaRate * 2.2);
+        monthlyDeltaRate = Math.max(-0.0025, monthlyDeltaRate * 1.6);
       }
+    }
+
+    // Mega-city sanitation & overcrowding ceiling (> 165,000 souls)
+    if (currentPop > 165000) {
+      const megaDrag = Math.min(0.0035, ((currentPop - 165000) / 165000) * 0.002);
+      monthlyDeltaRate -= megaDrag;
     }
 
     // C. Epidemic / Plague Attrition (mitigated 35%-50% by Apothecary Remedies)
@@ -269,33 +442,34 @@ export class CarryingCapacityEngine {
       monthlyDeltaRate -= plagueLoss;
     }
 
-    // D. Active Siege / Wartime Attrition
+    // D. Active Siege / Wartime Attrition (gentle here since warfareEngine already deducts direct siege/famine losses)
     const underSiege = (w.activeSieges || []).some(
       (s) => s.holdingId === b.id || s.holdingName.includes(b.name)
     );
     if (underSiege) {
-      monthlyDeltaRate = Math.min(monthlyDeltaRate, 0) - 0.0055;
+      monthlyDeltaRate = Math.min(monthlyDeltaRate, 0) - 0.0018;
     }
 
     const annualGrowthRatePct = ((Math.pow(1 + monthlyDeltaRate, 12) - 1) * 100);
 
     if (applyDemographicTick) {
-      const nextPop = Math.max(120, Math.round(currentPop * (1.0 + monthlyDeltaRate)));
+      const nextPop = Math.max(popFloor, Math.round(currentPop * (1.0 + monthlyDeltaRate)));
       const popChangeRatio = nextPop / currentPop;
       b.population = nextPop;
       b.levyPool = Math.max(15, Math.round(nextPop * 0.042));
 
-      // Propagate organic rural growth/decline to surrounding county cells
+      // Propagate organic rural growth/decline without 1-decimal rounding stalls or urban-famine death spirals
       if (w.cells && b.countyId && Math.abs(popChangeRatio - 1) > 0.0001) {
-        const county = w.counties?.find((c) => c.id === b.countyId);
+        const county = countyById ? countyById.get(b.countyId) : w.counties?.find((c) => c.id === b.countyId);
         if (county && county.capitalBurgId === b.id) {
-          const ruralScale = 1 + (popChangeRatio - 1) * 0.65;
+          const scaleFactor = popChangeRatio < 1 ? 0.2 : 0.65;
+          const ruralScale = 1 + (popChangeRatio - 1) * scaleFactor;
           for (const idx of county.cellIndices || []) {
             const cell = w.cells[idx];
             if (cell && cell.populationDensity && cell.populationDensity > 0) {
               cell.populationDensity = Math.max(
                 1,
-                Math.min(240, Math.round(cell.populationDensity * ruralScale * 10) / 10)
+                Math.min(240, Math.round(cell.populationDensity * ruralScale * 1000) / 1000)
               );
             }
           }

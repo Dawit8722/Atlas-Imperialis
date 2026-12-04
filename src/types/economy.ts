@@ -187,6 +187,7 @@ export interface BankLoan {
   bankName: string;
   bankId?: string;
   borrowerId: string;
+  realmId?: string;
   principal: number;
   remainingBalance: number;
   annualInterestRate: number;

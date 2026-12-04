@@ -602,6 +602,8 @@ export const CHARACTER_TRAITS: CharacterTrait[] = [
   { id: 'bubonic_plague', name: 'Bubonic Plague', description: 'Black swollen buboes across neck and groin; hours from judgment.', category: 'health', diplomacyMod: -5, martialMod: -6, stewardshipMod: -5, intrigueMod: -4, learningMod: -2, prowessMod: -10 },
   { id: 'lovers_pox', name: 'Lover’s Pox', description: 'Unsightly blemishes testifying to bedchamber indiscretions.', category: 'health', diplomacyMod: -2, martialMod: 0, stewardshipMod: 0, intrigueMod: 0, learningMod: 0 },
   { id: 'pregnant', name: 'Pregnant', description: 'Expecting a child; carries the unborn child for 9 months until delivery.', category: 'health', diplomacyMod: 0, martialMod: -1, stewardshipMod: 0, intrigueMod: 0, learningMod: 0, prowessMod: -2 },
+  { id: 'shattered_knee', name: 'Shattered Knee', description: 'Crushed patella causing a limp (-4 Prowess, -15% march speed).', category: 'health', diplomacyMod: 0, martialMod: -1, stewardshipMod: 0, intrigueMod: 0, learningMod: 0, prowessMod: -4 },
+  { id: 'maimed_arm', name: 'Maimed Arm', description: 'Crippled sword-arm (-5 Prowess); appoints a personal champion for combat duels.', category: 'health', diplomacyMod: -1, martialMod: -2, stewardshipMod: 0, intrigueMod: 0, learningMod: 0, prowessMod: -5 },
 
   // ==========================================
   // 5. STRESS & COPING MECHANISMS (13 Traits)
@@ -637,6 +639,11 @@ export const CHARACTER_TRAITS: CharacterTrait[] = [
   { id: 'winter_soldier', name: 'Winter Soldier', description: 'Troops thrive in sub-zero blizzards without succumbing to hypothermia.', category: 'commander', diplomacyMod: 0, martialMod: 3, stewardshipMod: 1, intrigueMod: 0, learningMod: 0 },
   { id: 'reckless', name: 'Reckless', description: 'Charges headfirst into pike squares without waiting for reserves.', category: 'commander', diplomacyMod: -1, martialMod: 3, stewardshipMod: -1, intrigueMod: -1, learningMod: -1, prowessMod: 4 },
   { id: 'organizer', name: 'Organizer', description: 'Marches armies fifty percent faster with rigid baggage discipline.', category: 'commander', diplomacyMod: 0, martialMod: 3, stewardshipMod: 2, intrigueMod: 0, learningMod: 1 },
+  { id: 'forder', name: 'Forder', description: 'Negates river-crossing combat penalties and eliminates drowning hazards on retreat.', category: 'commander', diplomacyMod: 0, martialMod: 2, stewardshipMod: 1, intrigueMod: 0, learningMod: 0 },
+  { id: 'mountaineer', name: 'Mountaineer', description: 'Fights in narrow Mountain Passes (+2 Defense) and bypasses alpine travel delays.', category: 'commander', diplomacyMod: 0, martialMod: 3, stewardshipMod: 1, intrigueMod: 0, learningMod: 0 },
+  { id: 'desert_nomad', name: 'Desert Nomad', description: 'Traverses open steppes and arid dunes +25% faster while rationing baggage water.', category: 'commander', diplomacyMod: 0, martialMod: 2, stewardshipMod: 1, intrigueMod: 1, learningMod: 0 },
+  { id: 'logistician', name: 'Logistician', description: 'Cuts grain demand by 40% and extends out-of-supply campaign endurance to 5 months.', category: 'commander', diplomacyMod: 0, martialMod: 2, stewardshipMod: 3, intrigueMod: 0, learningMod: 1 },
+  { id: 'trickster', name: 'Trickster', description: 'Unlocks Feigned Retreat traps and deceptive battlefield maneuvers.', category: 'commander', diplomacyMod: 0, martialMod: 2, stewardshipMod: 0, intrigueMod: 3, learningMod: 0 },
 
   // ==========================================
   // 7. LIFESTYLE, PERK & FAME TRAITS (24 Traits)
@@ -1381,7 +1388,7 @@ export function getSovereignTerritoryProfile(
     case 'King':
       return { floodDrag: 0.92, areaCapRatio: null, minCounties: 5, maxCounties: 18 };
     case 'Duke':
-      return { floodDrag: 2.65, areaCapRatio: 0.34, minCounties: 2, maxCounties: 4 };
+      return { floodDrag: 2.65, areaCapRatio: 0.30, minCounties: 2, maxCounties: 3 };
     case 'Count':
     default:
       return { floodDrag: 4.3, areaCapRatio: 0.16, minCounties: 1, maxCounties: 2 };
@@ -1787,14 +1794,24 @@ export function getCharacterRankTitle(
     realmId?: string;
     countyId?: string;
   },
-  world?: Pick<WorldState, 'realms' | 'counties'>
+  world?: Pick<WorldState, 'realms' | 'counties' | 'burgs'>
 ): string {
+  if (
+    char.role === 'Exiled Claimant' ||
+    char.title?.startsWith('Claimant') ||
+    char.title?.startsWith('Deposed ')
+  ) {
+    return 'Claimant';
+  }
   const realm = world?.realms?.find((r) => r.id === char.realmId);
   const isSovereign =
     char.role === 'Monarch' ||
     Boolean(realm && char.id && realm.rulerId === char.id);
 
   if (isSovereign && realm) {
+    if (world?.burgs && world.burgs.length > 0 && !world.burgs.some((b) => b.stateId === realm.id)) {
+      return 'Claimant';
+    }
     return getRealmSovereignRank(realm, char.gender).rankTitle;
   }
 
@@ -2643,7 +2660,8 @@ export function synthesizeProceduralReligions(
 
     const sacredText = `${prng.pick(arch.sacredTextPrefixes)} ${prng.pick(arch.sacredTextNouns)}`;
     const tenets = prngShuffle([...arch.tenetsPool], prng).slice(0, 3);
-    const doctrine = `${arch.family.split(' ')[0]}, ${tenets.join(', ')}`;
+    const familyRoot = arch.family.split(/[,\s]+/)[0] || 'Sacred';
+    const doctrine = `${familyRoot}, ${tenets.join(', ')}`;
     const clergyTitle = prng.pick(arch.clergyTitles);
     const pilgrimageRite = prng.pick(arch.pilgrimageRites);
     const sacredMyth = prng
@@ -2764,16 +2782,24 @@ export const SCHEME_TYPES = [
 export const CHARACTER_SECRETS = [
   'Secretly poisoned their elder brother during the winter famine to inherit the ducal coronet.',
   'Conceals a bastard child born of an illicit affair with a rival sovereign’s spouse.',
-  'Practices forbidden midnight witchcraft and demonic scrying condemned by the high church.',
+  'Practices forbidden midnight witchcraft and demonic scrying forbidden by sacred canon.',
   'Forged the ancient charter granting their house exemption from royal war taxes.',
-  'Embezzled five thousand gold marks from the cathedral construction treasury.',
+  'Embezzled five thousand gold marks from the high temple construction treasury.',
   'Carries the hereditary bloodline curse of madness, concealed behind powdered cosmetics.',
-  'Secretly converted to the proscribed heretical faith of the Astral Veil.',
-  'Bribed the Grand Inquisitor to burn an innocent rival for false sorcery.',
+  'Secretly swore initiation into a proscribed mystery cult in defiance of state orthodoxy.',
+  'Bribed a high prelate to condemn an innocent rival for false sorcery.',
+  'Maintains secret correspondence with foreign spies regarding border garrison strengths.',
+  'Rigged a royal tournament joust with blunted rival lances and bribed marshals.',
+  'Buried a missing tax caravan’s silver chest beneath the family granary.',
+  'Quietly shelters a disinherited claimant sought under crown warrant.',
+  'Sells watered-down war-rations and rusted arrowheads to provincial levies at full price.',
+  'Paid cutthroats to silence a bailiff who uncovered forged toll exemptions.',
+  'Owns massive undisclosed debts to a foreign merchant syndicate.',
+  'Falsified ancestral battlefield exploits to secure a hereditary pension.',
 ];
 
 export const HOOK_REASONS = [
-  'Witnessed the poisoning of Duke Baldwin’s chalice at the harvest tourney.',
+  'Overheard a whispered confession of poisoned wine at the autumn tourney.',
   'Possesses signed love letters proving an illicit affair with the Crown Consort.',
   'Retains the original authentic land deed proving the current count holds forged titles.',
   'Shielded them from an imperial writ of treason after the failed march revolt.',

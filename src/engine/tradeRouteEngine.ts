@@ -41,7 +41,7 @@ export function evaluateSettlementSite(
   seaLevel: number
 ): SettlementSite | null {
   const elev = sim.elevation[r];
-  if (elev < seaLevel) return null;
+  if (elev < seaLevel || sim.isLake?.[r]) return null;
 
   const neighbors = mesh.r_neighbors[r];
   let waterNeighborCount = 0;
@@ -72,6 +72,8 @@ export function evaluateSettlementSite(
     reliefType: sim.reliefType[r],
   };
 
+  const sitePrng = new PRNG(`site_${r}_${Math.round(elev * 1000)}_${Math.round(flux * 100)}`);
+
   // 1. Estuary Harbor: River meets sea
   if (isRiver && isCoast) {
     const score = 100 + flux * 4 + waterNeighborCount * 8;
@@ -80,7 +82,7 @@ export function evaluateSettlementSite(
       score,
       siteType: 'Estuary Harbor',
       suggestedType: 'Trade Port',
-      tradeGoodSuggestion: evaluateGeographicSiteCommodity('Estuary Harbor', geoCtx),
+      tradeGoodSuggestion: evaluateGeographicSiteCommodity('Estuary Harbor', geoCtx, sitePrng),
     };
   }
 
@@ -92,7 +94,7 @@ export function evaluateSettlementSite(
       score,
       siteType: 'River Confluence',
       suggestedType: 'Royal Metropolis',
-      tradeGoodSuggestion: evaluateGeographicSiteCommodity('River Confluence', geoCtx),
+      tradeGoodSuggestion: evaluateGeographicSiteCommodity('River Confluence', geoCtx, sitePrng),
     };
   }
 
@@ -104,7 +106,7 @@ export function evaluateSettlementSite(
       score,
       siteType: 'Estuary Harbor',
       suggestedType: 'Trade Port',
-      tradeGoodSuggestion: evaluateGeographicSiteCommodity('Estuary Harbor', geoCtx),
+      tradeGoodSuggestion: evaluateGeographicSiteCommodity('Estuary Harbor', geoCtx, sitePrng),
     };
   }
 
@@ -116,7 +118,7 @@ export function evaluateSettlementSite(
       score,
       siteType: 'Mountain Pass',
       suggestedType: 'Border Fortress',
-      tradeGoodSuggestion: evaluateGeographicSiteCommodity('Mountain Pass', geoCtx),
+      tradeGoodSuggestion: evaluateGeographicSiteCommodity('Mountain Pass', geoCtx, sitePrng),
     };
   }
 
@@ -128,7 +130,7 @@ export function evaluateSettlementSite(
       score,
       siteType: 'Fertile Basin',
       suggestedType: 'Market Town',
-      tradeGoodSuggestion: evaluateGeographicSiteCommodity('Fertile Basin', geoCtx),
+      tradeGoodSuggestion: evaluateGeographicSiteCommodity('Fertile Basin', geoCtx, sitePrng),
     };
   }
 
@@ -137,7 +139,7 @@ export function evaluateSettlementSite(
     score: 40 + (1 - elev) * 20,
     siteType: 'Crossroads',
     suggestedType: 'Market Town',
-    tradeGoodSuggestion: evaluateGeographicSiteCommodity('Crossroads', geoCtx),
+    tradeGoodSuggestion: evaluateGeographicSiteCommodity('Crossroads', geoCtx, sitePrng),
   };
 }
 
@@ -219,7 +221,8 @@ function getMovementCost(
   isCoast: boolean[],
   seaLevel: number,
   mode: 'overland' | 'maritime' | boolean = 'overland',
-  existingEdges?: Set<string>
+  existingEdges?: Set<string>,
+  isLake?: boolean[]
 ): number {
   const effectiveMode = typeof mode === 'boolean' ? (mode ? 'maritime' : 'overland') : mode;
   const { r_x, r_y } = mesh;
@@ -232,14 +235,14 @@ function getMovementCost(
   const isWaterU = elevU < seaLevel;
   const isWaterV = elevV < seaLevel;
 
-  // OVERLAND MODE: Water is completely impassable; geography strongly shapes road paths
+  // OVERLAND MODE: Water and upland lakes are completely impassable; geography strongly shapes road paths
   if (effectiveMode === 'overland') {
-    if (isWaterU || isWaterV) return Infinity;
+    if (isWaterU || isWaterV || isLake?.[u] || isLake?.[v]) return Infinity;
     if (isCoast[u] && isCoast[v]) {
       const mx = (r_x[u] + r_x[v]) * 0.5;
       const my = (r_y[u] + r_y[v]) * 0.5;
       const midR = findClosestRegion(mx, my, mesh, elevation, seaLevel, false);
-      if (elevation[midR] < seaLevel) return Infinity;
+      if (elevation[midR] < seaLevel || isLake?.[midR]) return Infinity;
     }
 
     const dElev = Math.abs(elevV - elevU);
@@ -308,7 +311,8 @@ function findLowestCostPath(
   isCoast: boolean[],
   seaLevel: number,
   mode: 'overland' | 'maritime' | boolean = 'overland',
-  existingEdges?: Set<string>
+  existingEdges?: Set<string>,
+  isLake?: boolean[]
 ): number[] | null {
   const { numRegions, r_x, r_y, r_neighbors } = mesh;
 
@@ -357,7 +361,8 @@ function findLowestCostPath(
         isCoast,
         seaLevel,
         mode,
-        existingEdges
+        existingEdges,
+        isLake
       );
 
       if (!isFinite(edgeCost)) continue;
@@ -472,14 +477,15 @@ function isSegmentOnLand(
   p1: Point2D,
   mesh: VoronoiDualMesh,
   elevation: Float32Array,
-  seaLevel: number
+  seaLevel: number,
+  isLake?: boolean[]
 ): boolean {
   const samples = [0.2, 0.35, 0.5, 0.65, 0.8];
   for (const t of samples) {
     const sx = p0.x + (p1.x - p0.x) * t;
     const sy = p0.y + (p1.y - p0.y) * t;
     const r = findClosestRegion(sx, sy, mesh, elevation, seaLevel, false);
-    if (elevation[r] < seaLevel) return false;
+    if (elevation[r] < seaLevel || isLake?.[r]) return false;
   }
   return true;
 }
@@ -493,13 +499,14 @@ function smoothLandPath(
   mesh: VoronoiDualMesh,
   elevation: Float32Array,
   seaLevel: number,
-  iterations = 2
+  iterations = 2,
+  isLake?: boolean[]
 ): Point2D[] {
   if (points.length <= 2) return points;
 
   const isPointOnLand = (pt: Point2D): boolean => {
     const r = findClosestRegion(pt.x, pt.y, mesh, elevation, seaLevel, false);
-    return elevation[r] >= seaLevel;
+    return elevation[r] >= seaLevel && !isLake?.[r];
   };
 
   let current = points;
@@ -522,9 +529,9 @@ function smoothLandPath(
       if (
         isPointOnLand(q) &&
         isPointOnLand(r) &&
-        isSegmentOnLand(prevAdded, q, mesh, elevation, seaLevel) &&
-        isSegmentOnLand(q, r, mesh, elevation, seaLevel) &&
-        isSegmentOnLand(r, p1, mesh, elevation, seaLevel)
+        isSegmentOnLand(prevAdded, q, mesh, elevation, seaLevel, isLake) &&
+        isSegmentOnLand(q, r, mesh, elevation, seaLevel, isLake) &&
+        isSegmentOnLand(r, p1, mesh, elevation, seaLevel, isLake)
       ) {
         next.push(q, r);
       } else {
@@ -739,7 +746,7 @@ export function generateTradeNetwork(
 
     if (ufFind(bA.id) !== ufFind(bB.id)) {
       const path = findLowestCostPath(
-        rA, rB, mesh, r_elevation, r_moisture, r_river, r_coast, seaLevel, 'overland', existingOverlandEdges
+        rA, rB, mesh, r_elevation, r_moisture, r_river, r_coast, seaLevel, 'overland', existingOverlandEdges, sim.isLake
       );
       if (path && path.length > 1) {
         for (let k = 0; k < path.length - 1; k++) {
@@ -766,7 +773,7 @@ export function generateTradeNetwork(
     const rA = burgRegionMap.get(bA.id)!;
     const rB = burgRegionMap.get(bB.id)!;
     const path = findLowestCostPath(
-      rA, rB, mesh, r_elevation, r_moisture, r_river, r_coast, seaLevel, 'overland', existingOverlandEdges
+      rA, rB, mesh, r_elevation, r_moisture, r_river, r_coast, seaLevel, 'overland', existingOverlandEdges, sim.isLake
     );
     if (path && path.length > 1) {
       for (let k = 0; k < path.length - 1; k++) {
@@ -795,7 +802,7 @@ export function generateTradeNetwork(
     for (const b of subordinateBurgs) {
       const bR = burgRegionMap.get(b.id)!;
       let path = findLowestCostPath(
-        capR, bR, mesh, r_elevation, r_moisture, r_river, r_coast, seaLevel, 'overland', existingOverlandEdges
+        capR, bR, mesh, r_elevation, r_moisture, r_river, r_coast, seaLevel, 'overland', existingOverlandEdges, sim.isLake
       );
       let routeFrom: Burg = capBurg;
       let routeTo: Burg = b;
@@ -812,7 +819,7 @@ export function generateTradeNetwork(
         for (const { port: pPort } of sortedPorts.slice(0, 4)) {
           const pR = burgRegionMap.get(pPort.id)!;
           const islandPath = findLowestCostPath(
-            bR, pR, mesh, r_elevation, r_moisture, r_river, r_coast, seaLevel, 'overland', existingOverlandEdges
+            bR, pR, mesh, r_elevation, r_moisture, r_river, r_coast, seaLevel, 'overland', existingOverlandEdges, sim.isLake
           );
           if (islandPath && islandPath.length > 1) {
             // Avoid duplicate island link if already connected in either direction
@@ -889,11 +896,24 @@ export function generateTradeNetwork(
 
   const candidateRegions: number[] = [];
   for (let r = 0; r < mesh.numRegions; r++) {
-    if (r_elevation[r] >= seaLevel && cellTrafficVolume[r] > 0) {
+    if (r_elevation[r] >= seaLevel && !sim.isLake?.[r] && cellTrafficVolume[r] > 0) {
       candidateRegions.push(r);
     }
   }
   candidateRegions.sort((a, b) => cellTrafficVolume[b] - cellTrafficVolume[a]);
+
+  const countyBurgCounts = new Map<string, number>();
+  for (const b of burgs) {
+    if (b.countyId) {
+      countyBurgCounts.set(b.countyId, (countyBurgCounts.get(b.countyId) || 0) + 1);
+    }
+  }
+  const pickCountyEligibleAnchor = (x: number, y: number): Burg | null => {
+    const sorted = burgs
+      .filter((b) => !b.countyId || (countyBurgCounts.get(b.countyId) || 0) < 3)
+      .sort((a, b) => Math.hypot(a.x - x, a.y - y) - Math.hypot(b.x - x, b.y - y));
+    return sorted[0] || null;
+  };
 
   for (const r of candidateRegions) {
     if (!includeOverland || skipSpawnBurgs) break;
@@ -914,12 +934,10 @@ export function generateTradeNetwork(
       reliefType: sim.reliefType[r],
     };
 
-    let closestBurg = burgs[0];
-    let minD = Infinity;
-    for (const b of burgs) {
-      const d = Math.hypot(b.x - x, b.y - y);
-      if (d < minD) { minD = d; closestBurg = b; }
-    }
+    const closestBurg = pickCountyEligibleAnchor(x, y);
+    if (!closestBurg) continue;
+
+    let spawnedBurg: Burg | null = null;
 
     // A. Major Crossroads Junction -> Market Town (kept clearly apart from major cities)
     if (traffic >= 2 && elev < 0.60 && isFarEnough(x, y, 54, 68)) {
@@ -927,7 +945,7 @@ export function generateTradeNetwork(
       const siteType: Burg['settlementSite'] = isRiver ? 'River Confluence' : 'Crossroads';
       const exportsList = deriveRealisticBurgExports('Market Town', siteType, cellGeoCtx, prng);
       const importsList = deriveRealisticBurgImports(exportsList, cellGeoCtx, 'Market Town');
-      const newBurg: Burg = {
+      spawnedBurg = {
         id: `burg_${nextBurgId++}`,
         name,
         x,
@@ -954,9 +972,6 @@ export function generateTradeNetwork(
         levyPool: 300,
         leviesRaised: false,
       };
-      burgs.push(newBurg);
-      existingCoords.push({ x, y });
-      burgRegionMap.set(newBurg.id, r);
     }
     // B. Coastal Terminus with Traffic -> Trade Port or Fishing Port
     else if (isCoast && traffic >= 1 && isFarEnough(x, y, 48, 66)) {
@@ -965,7 +980,7 @@ export function generateTradeNetwork(
       const portType: Burg['type'] = isMajorPort ? 'Trade Port' : 'Fishing Port';
       const exportsList = deriveRealisticBurgExports(portType, 'Estuary Harbor', cellGeoCtx, prng);
       const importsList = deriveRealisticBurgImports(exportsList, cellGeoCtx, portType);
-      const newBurg: Burg = {
+      spawnedBurg = {
         id: `burg_${nextBurgId++}`,
         name,
         x,
@@ -992,16 +1007,13 @@ export function generateTradeNetwork(
         levyPool: 380,
         leviesRaised: false,
       };
-      burgs.push(newBurg);
-      existingCoords.push({ x, y });
-      burgRegionMap.set(newBurg.id, r);
     }
     // C. High Mountain Pass Bottleneck -> Mountain Hamlet
     else if (elev >= 0.52 && traffic >= 1 && isFarEnough(x, y, 38, 48)) {
       const name = hamletNames.shift() || `Pass of ${closestBurg.name}`;
       const exportsList = deriveRealisticBurgExports('Mountain Hamlet', 'Mountain Pass', cellGeoCtx, prng);
       const importsList = deriveRealisticBurgImports(exportsList, cellGeoCtx, 'Mountain Hamlet');
-      const newBurg: Burg = {
+      spawnedBurg = {
         id: `burg_${nextBurgId++}`,
         name,
         x,
@@ -1028,16 +1040,13 @@ export function generateTradeNetwork(
         levyPool: 120,
         leviesRaised: false,
       };
-      burgs.push(newBurg);
-      existingCoords.push({ x, y });
-      burgRegionMap.set(newBurg.id, r);
     }
     // D. Agricultural Corridor Village
     else if (traffic >= 1 && elev < 0.50 && isFarEnough(x, y, 38, 48)) {
       const name = villageNames.shift() || `Village of ${closestBurg.name}`;
       const exportsList = deriveRealisticBurgExports('Farming Village', 'Fertile Basin', cellGeoCtx, prng);
       const importsList = deriveRealisticBurgImports(exportsList, cellGeoCtx, 'Farming Village');
-      const newBurg: Burg = {
+      spawnedBurg = {
         id: `burg_${nextBurgId++}`,
         name,
         x,
@@ -1064,9 +1073,15 @@ export function generateTradeNetwork(
         levyPool: 180,
         leviesRaised: false,
       };
-      burgs.push(newBurg);
+    }
+
+    if (spawnedBurg) {
+      burgs.push(spawnedBurg);
       existingCoords.push({ x, y });
-      burgRegionMap.set(newBurg.id, r);
+      burgRegionMap.set(spawnedBurg.id, r);
+      if (spawnedBurg.countyId) {
+        countyBurgCounts.set(spawnedBurg.countyId, (countyBurgCounts.get(spawnedBurg.countyId) || 0) + 1);
+      }
     }
   }
 
@@ -1237,7 +1252,7 @@ export function generateTradeNetwork(
       if (alreadyConnected) continue;
 
       const path = findLowestCostPath(
-        rA, rB, mesh, r_elevation, r_moisture, r_river, r_coast, seaLevel, 'overland', existingOverlandEdges
+        rA, rB, mesh, r_elevation, r_moisture, r_river, r_coast, seaLevel, 'overland', existingOverlandEdges, sim.isLake
       );
 
       if (path && path.length > 1) {
@@ -1310,17 +1325,17 @@ export function generateTradeNetwork(
       const startPt = { x: rr.fromBurg.x, y: rr.fromBurg.y };
       const endPt = { x: rr.toBurg.x, y: rr.toBurg.y };
       rawPoints = [...regionPts];
-      if (regionPts.length > 0 && isSegmentOnLand(startPt, regionPts[0], mesh, r_elevation, seaLevel)) {
+      if (regionPts.length > 0 && isSegmentOnLand(startPt, regionPts[0], mesh, r_elevation, seaLevel, sim.isLake)) {
         rawPoints.unshift(startPt);
       }
-      if (regionPts.length > 0 && isSegmentOnLand(regionPts[regionPts.length - 1], endPt, mesh, r_elevation, seaLevel)) {
+      if (regionPts.length > 0 && isSegmentOnLand(regionPts[regionPts.length - 1], endPt, mesh, r_elevation, seaLevel, sim.isLake)) {
         rawPoints.push(endPt);
       }
     }
 
     const smoothed = rr.isMaritime
       ? smoothWaterPath(rawPoints, mesh, r_elevation, seaLevel)
-      : smoothLandPath(rawPoints, mesh, r_elevation, seaLevel, 2);
+      : smoothLandPath(rawPoints, mesh, r_elevation, seaLevel, 2, sim.isLake);
 
     let totalDist = 0;
     for (let k = 0; k < smoothed.length - 1; k++) {
@@ -1652,7 +1667,9 @@ export function buildCustomTradeRoute(
         sim.isRiver,
         sim.isCoast,
         seaLevel,
-        isMaritime ? 'maritime' : 'overland'
+        isMaritime ? 'maritime' : 'overland',
+        undefined,
+        sim.isLake
       );
 
       let legPts: Point2D[];
@@ -1675,7 +1692,7 @@ export function buildCustomTradeRoute(
 
     combinedPoints = isMaritime
       ? smoothWaterPath(combinedPoints, mesh, sim.elevation, seaLevel)
-      : smoothLandPath(combinedPoints, mesh, sim.elevation, seaLevel, 1);
+      : smoothLandPath(combinedPoints, mesh, sim.elevation, seaLevel, 1, sim.isLake);
   } else {
     combinedPoints = controlPts;
   }

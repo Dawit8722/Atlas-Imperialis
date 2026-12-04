@@ -3256,11 +3256,28 @@ export function advanceSettlementDevelopmentYear(world: WorldState, yearsDelta: 
           burg.type = report.targetType;
           if (rule) burg.tier = rule.toTier;
           burg.promotionStreakYears = 0;
-          // Migrate core slot to Level 1 of new settlement type while preserving momentum
+          // Carry over existing infrastructure by category into the promoted tier's blueprint
+          const oldBp = getSettlementBlueprint(oldType);
+          const oldSlots = burg.buildingSlots || {};
           const nextBp = getSettlementBlueprint(burg.type);
-          if (nextBp.slots[0]) {
-            burg.buildingSlots = { [nextBp.slots[0].id]: { level: 1 } };
+          const migratedSlots: Record<string, BurgBuildingSlotState> = {};
+
+          for (const nextSlot of nextBp.slots) {
+            const matchingOld = oldBp.slots
+              .filter((os) => os.category === nextSlot.category && (oldSlots[os.id]?.level || 0) > 0)
+              .sort((a, b) => (oldSlots[b.id]?.level || 0) - (oldSlots[a.id]?.level || 0))[0];
+            if (matchingOld) {
+              const carriedLevel = Math.max(
+                1,
+                Math.min(nextSlot.levels.length, Math.ceil((oldSlots[matchingOld.id]?.level || 1) * 0.6))
+              );
+              migratedSlots[nextSlot.id] = { level: carriedLevel, dilapidated: false, monthsUnmaintained: 0 };
+            }
           }
+          if (nextBp.slots[0] && !migratedSlots[nextBp.slots[0].id]) {
+            migratedSlots[nextBp.slots[0].id] = { level: 1 };
+          }
+          burg.buildingSlots = migratedSlots;
           world.history?.unshift({
             id: `hist_promote_${burg.id}_${world.currentYear}`,
             year: world.currentYear || 1000,

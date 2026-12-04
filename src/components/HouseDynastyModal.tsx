@@ -17,6 +17,7 @@ import {
   Palette,
   Plus,
   Check,
+  Dices,
 } from 'lucide-react';
 import type { Character, CourtRole, WorldState } from '../types/world';
 import {
@@ -28,8 +29,9 @@ import {
   type HouseProfile,
 } from '../engine/houseEngine';
 import { HeraldryShield } from './HeraldryShield';
-import { updateHouse, createCustomCharacter } from '../engine/worldEditor';
+import { updateHouse, createCustomCharacter, randomizeEntityHeraldry } from '../engine/worldEditor';
 import { formatCharacterRoleLabel } from '../engine/fantasyTables';
+import { formatCharacterDisplayName, generateAncestorEpitaph } from '../engine/personalityEngine';
 
 interface HouseDynastyModalProps {
   isOpen: boolean;
@@ -82,11 +84,20 @@ export const HouseDynastyModal: React.FC<HouseDynastyModalProps> = ({
   const [selectedTreeCharId, setSelectedTreeCharId] = useState<string>('');
   const [decreeNotice, setDecreeNotice] = useState<string | null>(null);
 
+  const isBuilderMode = world.appMode === 'builder';
+
   // Builder Mode editing states
   const [isEditingHouse, setIsEditingHouse] = useState(false);
   const [houseNameDraft, setHouseNameDraft] = useState('');
   const [houseMottoDraft, setHouseMottoDraft] = useState('');
   const [isAddingNoble, setIsAddingNoble] = useState(false);
+
+  useEffect(() => {
+    if (!isBuilderMode) {
+      setIsEditingHouse(false);
+      setIsAddingNoble(false);
+    }
+  }, [isBuilderMode]);
   const [newNobleDraft, setNewNobleDraft] = useState({
     name: '',
     gender: 'male' as 'male' | 'female',
@@ -318,9 +329,9 @@ export const HouseDynastyModal: React.FC<HouseDynastyModalProps> = ({
       </div>
 
       {/* Main Split Body */}
-      <div className="flex-1 flex min-h-0 overflow-hidden">
+      <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden">
         {/* Left Sidebar: House Directory */}
-        <aside className="w-76 shrink-0 border-r border-slate-800 bg-slate-900/50 flex flex-col min-h-0">
+        <aside className="w-full md:w-72 lg:w-80 max-h-[34vh] md:max-h-none shrink-0 border-b md:border-b-0 md:border-r border-slate-800 bg-slate-900/50 flex flex-col min-h-0">
           <div className="p-3 border-b border-slate-800 space-y-2">
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -437,19 +448,21 @@ export const HouseDynastyModal: React.FC<HouseDynastyModalProps> = ({
                           >
                             {profile.powerTier}
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setHouseNameDraft(profile.houseName);
-                              setHouseMottoDraft(profile.motto || '');
-                              setIsEditingHouse((v) => !v);
-                            }}
-                            className="px-2 py-0.5 rounded bg-slate-800 hover:bg-amber-600/25 border border-amber-500/40 text-amber-300 text-[10px] font-medium flex items-center gap-1 cursor-pointer"
-                          >
-                            <Pencil className="w-3 h-3" />
-                            Edit House
-                          </button>
-                          {onOpenHeraldryStudio && (
+                          {isBuilderMode && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setHouseNameDraft(profile.houseName);
+                                setHouseMottoDraft(profile.motto || '');
+                                setIsEditingHouse((v) => !v);
+                              }}
+                              className="px-2 py-0.5 rounded bg-slate-800 hover:bg-amber-600/25 border border-amber-500/40 text-amber-300 text-[10px] font-medium flex items-center gap-1 cursor-pointer"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              Edit House
+                            </button>
+                          )}
+                          {isBuilderMode && onOpenHeraldryStudio && (
                             <button
                               type="button"
                               onClick={() =>
@@ -465,11 +478,25 @@ export const HouseDynastyModal: React.FC<HouseDynastyModalProps> = ({
                               Edit Arms
                             </button>
                           )}
+                          {isBuilderMode && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onUpdateWorld(randomizeEntityHeraldry(world, 'house', profile.houseName));
+                                onNotify?.(`Randomized coat of arms for House ${profile.houseName}.`);
+                              }}
+                              className="px-2 py-0.5 rounded bg-slate-800 hover:bg-amber-600/25 border border-slate-700 text-amber-200 text-[10px] font-medium flex items-center gap-1 cursor-pointer"
+                              title="Randomize House Heraldry"
+                            >
+                              <Dices className="w-3 h-3" />
+                              Randomize Arms
+                            </button>
+                          )}
                         </div>
                         <p className="text-xs italic text-slate-400 mt-0.5">
                           &ldquo;{profile.motto}&rdquo;
                         </p>
-                        {isEditingHouse && (
+                        {isBuilderMode && isEditingHouse && (
                           <div className="mt-2.5 p-2.5 rounded-lg bg-slate-950/90 border border-amber-500/35 flex flex-wrap items-end gap-2">
                             <div>
                               <label className="block text-[10px] text-slate-400 uppercase mb-0.5">House Name</label>
@@ -1108,7 +1135,9 @@ export const HouseDynastyModal: React.FC<HouseDynastyModalProps> = ({
                                     </div>
                                     <div className="min-w-0">
                                       <div className={`text-[11px] font-bold truncate ${isDeceased ? 'text-stone-300' : 'text-slate-100'}`}>
-                                        {isDeceased ? `† ${person.name}` : person.name}
+                                        {isDeceased
+                                          ? `† ${formatCharacterDisplayName(person)}`
+                                          : formatCharacterDisplayName(person)}
                                       </div>
                                       {isPedigreeOtherHouse ? (
                                         <button
@@ -1248,7 +1277,9 @@ export const HouseDynastyModal: React.FC<HouseDynastyModalProps> = ({
                               </div>
                               <div className="min-w-0">
                                 <div className="text-sm font-bold text-amber-100 truncate">
-                                  {isInspectedDeceased ? `† ${inspected.name}` : inspected.name}
+                                  {isInspectedDeceased
+                                    ? `† ${formatCharacterDisplayName(inspected)}`
+                                    : formatCharacterDisplayName(inspected)}
                                 </div>
                                 {differsFromSelectedHouse ? (
                                   <button
@@ -1273,6 +1304,15 @@ export const HouseDynastyModal: React.FC<HouseDynastyModalProps> = ({
                                     ? `${inspected.birthYear ?? '?'}–${inspected.deathYear ?? '?'} AC · ${inspected.causeOfDeath || 'Deceased'}`
                                     : `Age ${inspected.age}`} · {(inspected.prestige || 0).toLocaleString()} Prestige
                                 </div>
+                                {isInspectedDeceased && (() => {
+                                  const [epLine1, epLine2] = generateAncestorEpitaph(inspected, world);
+                                  return (
+                                    <div className="mt-2 pt-2 border-t border-slate-800/80 text-[11px] font-serif italic text-amber-200/85 space-y-0.5">
+                                      <div>“{epLine1}”</div>
+                                      <div className="text-slate-300 not-italic text-[10px]">{epLine2}</div>
+                                    </div>
+                                  );
+                                })()}
                               </div>
                             </div>
                             <div className="flex items-center gap-2 shrink-0">

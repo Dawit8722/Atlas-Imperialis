@@ -43,70 +43,97 @@ const TERRITORY_STYLES: Record<
   },
 };
 
-function addBurgCells(burg: Burg, cells: WorldCell[], out: Set<number>): void {
-  if (burg.cellIndices && burg.cellIndices.length > 0) {
-    for (const idx of burg.cellIndices) out.add(idx);
-  }
-  if (burg.cellIndex !== undefined) {
-    out.add(burg.cellIndex);
-  }
-  for (let r = 0; r < cells.length; r++) {
-    if (cells[r]?.burgId === burg.id) {
-      out.add(r);
-    }
-  }
+const DUCHY_NAME_RE = /\bduchy\b/i;
+
+function isDuchyCounty(c: County): boolean {
+  return c.tier === 'Duchy' || DUCHY_NAME_RE.test(c.name || '');
 }
 
-function addCountyCells(
+/**
+ * Single-pass collection of all cell indices belonging to any county in `matchingCountyIds`
+ * or any burg in `matchingBurgIds`.
+ */
+function addTerritoryCells(
   matchingCountyIds: Set<string>,
+  matchingBurgIds: Set<string>,
   counties: County[],
   burgs: Burg[],
   cells: WorldCell[],
   out: Set<number>
 ): void {
-  for (const c of counties) {
-    if (!matchingCountyIds.has(c.id)) continue;
-    for (const idx of c.cellIndices || []) {
-      out.add(idx);
+  const hasCounties = matchingCountyIds.size > 0;
+  const hasBurgs = matchingBurgIds.size > 0;
+  if (!hasCounties && !hasBurgs) return;
+
+  if (hasCounties) {
+    for (const c of counties) {
+      if (!matchingCountyIds.has(c.id)) continue;
+      for (const idx of c.cellIndices || []) {
+        out.add(idx);
+      }
     }
   }
-  for (let r = 0; r < cells.length; r++) {
-    const cid = cells[r]?.countyId;
-    if (cid && matchingCountyIds.has(cid)) {
-      out.add(r);
-    }
-  }
+
   for (const b of burgs) {
-    if (b.countyId && matchingCountyIds.has(b.countyId)) {
-      if (b.cellIndex !== undefined) out.add(b.cellIndex);
-      for (const idx of b.cellIndices || []) out.add(idx);
+    const matchByCounty = hasCounties && b.countyId && matchingCountyIds.has(b.countyId);
+    const matchByBurg = hasBurgs && matchingBurgIds.has(b.id);
+    if (!matchByCounty && !matchByBurg) continue;
+
+    if (b.cellIndex !== undefined) out.add(b.cellIndex);
+    for (const idx of b.cellIndices || []) out.add(idx);
+  }
+
+  for (let r = 0; r < cells.length; r++) {
+    const cell = cells[r];
+    if (!cell) continue;
+    if (
+      (hasCounties && cell.countyId && matchingCountyIds.has(cell.countyId)) ||
+      (hasBurgs && cell.burgId && matchingBurgIds.has(cell.burgId))
+    ) {
+      out.add(r);
     }
   }
 }
 
-function collectSubordinateLordIds(rootChar: Character, characters: Character[]): Set<string> {
-  const result = new Set<string>([rootChar.id]);
-  const queue: string[] = [rootChar.id];
-  const byId = new Map<string, Character>(characters.map((c) => [c.id, c]));
-
-  while (queue.length > 0) {
-    const curId = queue.shift()!;
-    const cur = byId.get(curId);
-    if (cur?.vassalIds) {
-      for (const vId of cur.vassalIds) {
-        if (!result.has(vId)) {
-          result.add(vId);
-          queue.push(vId);
-        }
-      }
+function collectSubordinateLordIds(
+  rootChar: Character,
+  characters: Character[]
+): Set<string> {
+  const childrenByLiege = new Map<string, string[]>();
+  const addEdge = (liegeId: string, vassalId: string) => {
+    let list = childrenByLiege.get(liegeId);
+    if (!list) {
+      list = [];
+      childrenByLiege.set(liegeId, list);
     }
-    for (const ch of characters) {
-      if (ch.liegeId === curId && !result.has(ch.id)) {
-        result.add(ch.id);
-        queue.push(ch.id);
+    list.push(vassalId);
+  };
+
+  for (const ch of characters) {
+    if (ch.liegeId) addEdge(ch.liegeId, ch.id);
+    if (ch.vassalIds) {
+      for (const vId of ch.vassalIds) {
+        addEdge(ch.id, vId);
       }
     }
   }
+
+  const result = new Set<string>([rootChar.id]);
+  const queue: string[] = [rootChar.id];
+  let head = 0;
+
+  while (head < queue.length) {
+    const curId = queue[head++];
+    const subs = childrenByLiege.get(curId);
+    if (!subs) continue;
+    for (const vId of subs) {
+      if (!result.has(vId)) {
+        result.add(vId);
+        queue.push(vId);
+      }
+    }
+  }
+
   return result;
 }
 
@@ -116,16 +143,22 @@ function resolveCountyOrDuchyMask(
   burgs: Burg[],
   characters: Character[],
   cells: WorldCell[],
-  expandDuchy: boolean = true
+  expandDuchy = true,
+  forceDuchy = false
 ): SelectedTerritoryMask | null {
-  const isDuchy = expandDuchy && (selCounty.tier === 'Duchy' || selCounty.name.includes('Duchy'));
+  const isDuchy =
+    expandDuchy && (forceDuchy || isDuchyCounty(selCounty));
   const matchingCountyIds = new Set<string>([selCounty.id]);
+  let duchySeatLabel = selCounty.name;
 
   if (isDuchy) {
     if (selCounty.duchyId) {
       for (const c of counties) {
         if (c.duchyId === selCounty.duchyId) {
           matchingCountyIds.add(c.id);
+          if (isDuchyCounty(c)) {
+            duchySeatLabel = c.name;
+          }
         }
       }
     } else if (selCounty.rulerId) {
@@ -142,28 +175,15 @@ function resolveCountyOrDuchyMask(
   }
 
   const cellSet = new Set<number>();
-  addCountyCells(matchingCountyIds, counties, burgs, cells, cellSet);
+  addTerritoryCells(matchingCountyIds, new Set(), counties, burgs, cells, cellSet);
   if (cellSet.size === 0) return null;
 
   const kind: SelectedTerritoryMask['kind'] = isDuchy ? 'duchy' : 'county';
   return {
     kind,
-    label: selCounty.name,
+    label: isDuchy ? duchySeatLabel : selCounty.name,
     cellSet,
     ...TERRITORY_STYLES[kind],
-  };
-}
-
-function resolveBaronyMask(selBurg: Burg, cells: WorldCell[]): SelectedTerritoryMask | null {
-  const cellSet = new Set<number>();
-  addBurgCells(selBurg, cells, cellSet);
-  if (cellSet.size === 0) return null;
-
-  return {
-    kind: 'barony',
-    label: selBurg.name,
-    cellSet,
-    ...TERRITORY_STYLES.barony,
   };
 }
 
@@ -187,11 +207,10 @@ function resolveCharacterMask(
   const isCount = selChar.titleTier === 'Count' || selChar.role === 'Vassal Count';
 
   const lordIds = collectSubordinateLordIds(selChar, characters);
-  const directCounties = counties.filter((c) => c.rulerId === selChar.id);
   const duchyIds = new Set<string>();
 
-  for (const c of directCounties) {
-    if (c.duchyId && (c.tier === 'Duchy' || c.name.includes('Duchy') || isDuke)) {
+  for (const c of counties) {
+    if (c.rulerId === selChar.id && c.duchyId && (isDuchyCounty(c) || isDuke)) {
       duchyIds.add(c.duchyId);
     }
   }
@@ -213,16 +232,22 @@ function resolveCharacterMask(
     matchedCountyIds.add(selChar.countyId);
   }
 
-  const cellSet = new Set<number>();
-  if (matchedCountyIds.size > 0) {
-    addCountyCells(matchedCountyIds, counties, burgs, cells, cellSet);
-  }
-
+  const ownedBurgIds = new Set<string>();
   for (const b of burgs) {
     if (b.ownerId && lordIds.has(b.ownerId)) {
-      addBurgCells(b, cells, cellSet);
+      ownedBurgIds.add(b.id);
     }
   }
+
+  const cellSet = new Set<number>();
+  addTerritoryCells(
+    matchedCountyIds,
+    ownedBurgIds,
+    counties,
+    burgs,
+    cells,
+    cellSet
+  );
 
   if (cellSet.size === 0) return null;
 
@@ -263,10 +288,20 @@ export function resolveSelectedTerritoryMask(
     const selBurg = burgs.find((b) => b.id === selectedBurgId);
     // Settlements are emphasized via the amber-gold circle ring rather than a 1-cell polygon;
     // keep the parent County outline active around the settlement.
-    if (selBurg?.countyId) {
-      const parentCounty = counties.find((c) => c.id === selBurg.countyId);
+    const parentCountyId =
+      selBurg?.countyId ||
+      (selBurg?.cellIndex !== undefined ? cells[selBurg.cellIndex]?.countyId : undefined);
+    if (parentCountyId) {
+      const parentCounty = counties.find((c) => c.id === parentCountyId);
       if (parentCounty) {
-        return resolveCountyOrDuchyMask(parentCounty, counties, burgs, characters, cells, false);
+        return resolveCountyOrDuchyMask(
+          parentCounty,
+          counties,
+          burgs,
+          characters,
+          cells,
+          false
+        );
       }
     }
     return null;
@@ -275,7 +310,15 @@ export function resolveSelectedTerritoryMask(
   if (selectionFocus === 'duchy') {
     const selCounty = counties.find((c) => c.id === selectedCountyId);
     if (selCounty) {
-      return resolveCountyOrDuchyMask(selCounty, counties, burgs, characters, cells, true);
+      return resolveCountyOrDuchyMask(
+        selCounty,
+        counties,
+        burgs,
+        characters,
+        cells,
+        true,
+        true
+      );
     }
   }
 
@@ -283,7 +326,14 @@ export function resolveSelectedTerritoryMask(
     const selCounty = counties.find((c) => c.id === selectedCountyId);
     if (selCounty) {
       // Strictly select ONLY this single county (never re-expand a duchy seat into the whole duchy)
-      return resolveCountyOrDuchyMask(selCounty, counties, burgs, characters, cells, false);
+      return resolveCountyOrDuchyMask(
+        selCounty,
+        counties,
+        burgs,
+        characters,
+        cells,
+        false
+      );
     }
   }
 
@@ -330,18 +380,27 @@ export function resolveHoveredTerritoryMask(params: {
       ? cells[hoveredBurg.cellIndex]
       : null;
 
-  if (!targetCell || targetCell.elevation < seaLevel) return null;
+  const resolvedRealmId =
+    targetCell && targetCell.elevation >= seaLevel
+      ? targetCell.realmId
+      : hoveredBurg?.stateId;
+  const resolvedCountyId =
+    targetCell && targetCell.elevation >= seaLevel
+      ? targetCell.countyId
+      : hoveredBurg?.countyId;
+
+  if (!resolvedRealmId && !resolvedCountyId) return null;
 
   // Tier 0 (Zoomed-Out State View < 1.25x): highlight the entire State / Realm so players can select states cleanly
-  if (zoom < 1.25 && targetCell.realmId) {
+  if (zoom < 1.25 && resolvedRealmId) {
     const realmSet = new Set<number>();
     for (let r = 0; r < cells.length; r++) {
-      if (cells[r]?.realmId === targetCell.realmId && cells[r].elevation >= seaLevel) {
+      if (cells[r]?.realmId === resolvedRealmId && cells[r].elevation >= seaLevel) {
         realmSet.add(r);
       }
     }
     if (realmSet.size > 0) {
-      const realm = realms.find((rm) => rm.id === targetCell.realmId);
+      const realm = realms.find((rm) => rm.id === resolvedRealmId);
       return {
         kind: 'realm',
         label: realm?.name || 'State',
@@ -351,35 +410,47 @@ export function resolveHoveredTerritoryMask(params: {
     }
   }
 
-  if (!targetCell.countyId) return null;
+  if (!resolvedCountyId) return null;
 
-  const cellCounty = counties.find((c) => c.id === targetCell.countyId);
+  const cellCounty = counties.find((c) => c.id === resolvedCountyId);
   if (!cellCounty) return null;
 
   // If hovering a County INSIDE an already-selected Duchy, drill down and highlight ONLY that County
+  const targetCellIdx = targetCell?.index ?? hoveredBurg?.cellIndex;
   const hoveringInsideSelectedDuchy = Boolean(
     activeSelectionMask &&
       activeSelectionMask.kind === 'duchy' &&
-      activeSelectionMask.cellSet.has(targetCell.index)
+      targetCellIdx !== undefined &&
+      activeSelectionMask.cellSet.has(targetCellIdx)
   );
 
   // Tier 1 (Meso 1.25x–1.9x): highlight Duchy unless drilling down inside a selected Duchy
   if (zoom < 1.9 && !hoveringInsideSelectedDuchy) {
-    let duchyCounty: County | undefined =
-      cellCounty.tier === 'Duchy' || cellCounty.name.includes('Duchy') ? cellCounty : undefined;
+    let duchyCounty: County | undefined = isDuchyCounty(cellCounty)
+      ? cellCounty
+      : undefined;
     if (!duchyCounty && cellCounty.duchyId) {
-      duchyCounty = counties.find(
-        (c) => (c.tier === 'Duchy' || c.name.includes('Duchy')) && c.duchyId === cellCounty.duchyId
-      );
+      duchyCounty =
+        counties.find(
+          (c) => isDuchyCounty(c) && c.duchyId === cellCounty.duchyId
+        ) || cellCounty;
     }
-    if (duchyCounty) {
-      return resolveCountyOrDuchyMask(duchyCounty, counties, burgs, characters, cells, true);
+    if (duchyCounty && (isDuchyCounty(duchyCounty) || Boolean(duchyCounty.duchyId))) {
+      return resolveCountyOrDuchyMask(
+        duchyCounty,
+        counties,
+        burgs,
+        characters,
+        cells,
+        true,
+        Boolean(duchyCounty.duchyId)
+      );
     }
   }
 
   // Tier 2/3 or drill-down inside a selected Duchy: highlight ONLY the exact County
   const cellSet = new Set<number>();
-  addCountyCells(new Set([cellCounty.id]), counties, burgs, cells, cellSet);
+  addTerritoryCells(new Set([cellCounty.id]), new Set(), counties, burgs, cells, cellSet);
   if (cellSet.size === 0) return null;
 
   return {
@@ -389,4 +460,3 @@ export function resolveHoveredTerritoryMask(params: {
     ...TERRITORY_STYLES.county,
   };
 }
-

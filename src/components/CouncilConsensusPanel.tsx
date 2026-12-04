@@ -20,6 +20,8 @@ import {
   dismissBill,
 } from '../engine/governanceEngine';
 import { cloneWorldState } from '../utils/cloneWorldState';
+import { getActiveOptionalPlugins } from '../engine/optionalModules/pluginHost';
+import { collectAllCharacterTraits } from '../engine/v17TraitDB';
 import {
   Scale,
   CheckCircle2,
@@ -665,6 +667,76 @@ export const CouncilConsensusPanel: React.FC<CouncilConsensusPanelProps> = ({
           ))}
         </div>
       )}
+
+      {/* 6. Active Optional Module Council Edicts */}
+      {(() => {
+        const activeRealm =
+          world.realms.find((r) => r.id === (world.playerRealmId || world.realms[0]?.id)) ||
+          world.realms[0];
+        if (!activeRealm) return null;
+        const pluginProposals = getActiveOptionalPlugins(world).flatMap(
+          (p) => p.getCouncilProposals?.(world, activeRealm) || []
+        );
+        if (pluginProposals.length === 0) return null;
+        const councilors = (world.characters || []).filter(
+          (c) =>
+            c.isAlive !== false &&
+            c.realmId === activeRealm.id &&
+            ['Chancellor', 'Marshal', 'Steward', 'Spymaster', 'High Priest', 'Court Chaplain'].includes(c.role)
+        );
+        return (
+          <div className="p-3.5 rounded-lg bg-stone-900/60 border border-white/[0.08] space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] uppercase font-semibold tracking-wider text-amber-400 flex items-center gap-1.5">
+                <Gavel className="w-3.5 h-3.5" />
+                <span>Special Council Edicts</span>
+              </span>
+              <span className="text-[10px] font-mono tabular-nums text-stone-400">
+                {councilors.length} Councilors Seated
+              </span>
+            </div>
+            <div className="divide-y divide-white/[0.07] border border-white/[0.07] rounded-md bg-stone-950/50">
+              {pluginProposals.map((prop) => {
+                let ayeVotes = 0;
+                for (const co of councilors) {
+                  const traits = collectAllCharacterTraits(co);
+                  const fav = prop.favoredTraits.filter((t) => traits.includes(t)).length;
+                  const opp = prop.opposedTraits.filter((t) => traits.includes(t)).length;
+                  if (fav >= opp) ayeVotes += 1;
+                }
+                const pct =
+                  councilors.length > 0 ? Math.round((ayeVotes / councilors.length) * 100) : 100;
+                return (
+                  <div key={prop.id} className="p-2.5 flex items-start justify-between gap-3">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-xs font-semibold text-stone-100">{prop.title}</div>
+                      <p className="text-[11px] text-stone-400 leading-snug">{prop.summary}</p>
+                      <div className="text-[10px] font-mono tabular-nums text-stone-400">
+                        Council Alignment: <span className={pct >= 50 ? 'text-emerald-300' : 'text-amber-300'}>{pct}% Aye</span> ({ayeVotes}/{Math.max(1, councilors.length)})
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const updated = cloneWorldState(world);
+                        const targetRealm =
+                          updated.realms.find((r) => r.id === activeRealm.id) || updated.realms[0];
+                        if (!targetRealm) return;
+                        const msg = prop.onEnact(updated, targetRealm);
+                        onUpdateWorld(updated);
+                        onNotify(msg);
+                      }}
+                      className="px-2.5 py-1.5 rounded-md bg-amber-700 hover:bg-amber-600 text-white text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Enact Edict
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

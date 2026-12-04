@@ -1701,16 +1701,1234 @@ register({
   aiWeights: { COURT_PROXIMITY: 0.6, FACTION_REBELLION: 1.3 },
 });
 
+// Coping, Event, Court Office, Trauma & Chronicler Traits
+register({
+  name: 'Drunkard',
+  category: 'BEHAVIORAL',
+  rarity: 'COMMON',
+  source: 'STRESS_BREAK',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.08, MARTIAL: -0.06, STEWARDSHIP: -0.14, INTRIGUE: -0.08, LEARNING: -0.06 },
+  hooks: { HEALTH: 1.15, MORTALITY_RISK: 1.15, STRESS_RESIST: 1.08 },
+  aiWeights: { COURT_PROXIMITY: 0.85, SOVEREIGN_GRAVITAS: 0.8 },
+  description: 'Drowns royal grief and state stress in flagons of spiced vintage.',
+});
+register({
+  name: 'Athletic',
+  category: 'PHYSICAL',
+  rarity: 'UNCOMMON',
+  source: 'STRESS_BREAK',
+  reqEvent: true,
+  stats: { MARTIAL: 0.12 },
+  hooks: { HEALTH: 0.85, MORTALITY_RISK: 0.85, STRESS_RESIST: 1.18 },
+  aiWeights: { SOVEREIGN_GRAVITAS: 1.2 },
+  description: 'Burns off nervous fury through grueling morning sparring matches.',
+});
+register({
+  name: 'Reclusive',
+  category: 'BEHAVIORAL',
+  rarity: 'UNCOMMON',
+  source: 'STRESS_BREAK',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.2, STEWARDSHIP: 0.08, INTRIGUE: 0.08, LEARNING: 0.14 },
+  hooks: { STRESS_RESIST: 1.1, ORBIT_DECAY: 1.2 },
+  aiWeights: { COURT_PROXIMITY: 0.45, ROMANCE_AND_DYNASTY: 0.6 },
+  description: 'Bars chamber oak doors; refuses to grant audience to high council.',
+});
+register({
+  name: 'Flagellant',
+  category: 'BEHAVIORAL',
+  rarity: 'UNCOMMON',
+  source: 'STRESS_BREAK',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.08, LEARNING: 0.14 },
+  hooks: { HEALTH: 1.15, MORTALITY_RISK: 1.15, STRESS_RESIST: 1.15 },
+  aiWeights: { SOVEREIGN_GRAVITAS: 0.9, ROMANCE_AND_DYNASTY: 0.7 },
+  description: 'Whipped shoulders seek divine absolution for sins in private chapel.',
+});
+register({
+  name: 'Journaller',
+  category: 'BEHAVIORAL',
+  rarity: 'COMMON',
+  source: 'STRESS_BREAK',
+  reqEvent: true,
+  stats: { STEWARDSHIP: 0.08, INTRIGUE: 0.08, LEARNING: 0.14 },
+  hooks: { STRESS_RESIST: 1.15 },
+  aiWeights: { COURT_PROXIMITY: 0.95 },
+});
+register({
+  name: 'Confider',
+  category: 'BEHAVIORAL',
+  rarity: 'COMMON',
+  source: 'STRESS_BREAK',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.14, INTRIGUE: -0.08 },
+  hooks: { STRESS_RESIST: 1.15 },
+  aiWeights: { COURT_PROXIMITY: 1.2 },
+});
+register({
+  name: 'Irritable',
+  category: 'BEHAVIORAL',
+  rarity: 'COMMON',
+  source: 'STRESS_BREAK',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.14, MARTIAL: 0.08, STEWARDSHIP: -0.08 },
+  hooks: { STRESS_RESIST: 0.9 },
+  aiWeights: { FACTION_REBELLION: 1.2 },
+});
+register({
+  name: 'Contrite',
+  category: 'BEHAVIORAL',
+  rarity: 'COMMON',
+  source: 'STRESS_BREAK',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.12, MARTIAL: -0.06, INTRIGUE: -0.14, LEARNING: 0.08 },
+  aiWeights: { FACTION_REBELLION: 0.7 },
+});
+register({
+  name: 'Profligate',
+  category: 'BEHAVIORAL',
+  rarity: 'COMMON',
+  source: 'STRESS_BREAK',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.08, STEWARDSHIP: -0.22 },
+  hooks: { ECONOMY: 0.85 },
+});
+register({
+  name: 'Comfort Eater',
+  category: 'BEHAVIORAL',
+  rarity: 'COMMON',
+  source: 'STRESS_BREAK',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.06, MARTIAL: -0.06 },
+  hooks: { HEALTH: 1.1, MORTALITY_RISK: 1.1, STRESS_RESIST: 1.08 },
+});
+register({
+  name: 'Inappetetic',
+  category: 'BEHAVIORAL',
+  rarity: 'COMMON',
+  source: 'STRESS_BREAK',
+  reqEvent: true,
+  stats: { MARTIAL: -0.1 },
+  hooks: { HEALTH: 1.15, MORTALITY_RISK: 1.15 },
+});
+register({
+  name: 'Hashishiyah',
+  category: 'BEHAVIORAL',
+  rarity: 'UNCOMMON',
+  source: 'STRESS_BREAK',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.08, MARTIAL: -0.08, STEWARDSHIP: -0.08, LEARNING: 0.08 },
+  hooks: { STRESS_RESIST: 1.15 },
+});
+register({
+  name: 'Rakish',
+  category: 'BEHAVIORAL',
+  rarity: 'UNCOMMON',
+  source: 'STRESS_BREAK',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.08, STEWARDSHIP: -0.08, INTRIGUE: 0.08, LEARNING: -0.06 },
+  hooks: { FERTILITY: 1.1 },
+  aiWeights: { ROMANCE_AND_DYNASTY: 1.3 },
+});
+register({
+  name: 'Hastiluder',
+  category: 'LIFE_EXPERIENCE',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.08, MARTIAL: 0.2 },
+  aiWeights: { SOVEREIGN_GRAVITAS: 1.3, COURT_PROXIMITY: 1.2 },
+  description: 'Champion of royal jousts, horse archery, and grand tourneys.',
+});
+register({
+  name: 'Scarred',
+  category: 'PHYSICAL',
+  rarity: 'COMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.06, MARTIAL: 0.1 },
+  aiWeights: { SOVEREIGN_GRAVITAS: 1.18 },
+  description: 'Duelling scars crisscross the jaw; badge of veteran courage.',
+});
+register({
+  name: 'One-Eyed',
+  category: 'PHYSICAL',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { MARTIAL: 0.06, INTRIGUE: 0.08 },
+  aiWeights: { SOVEREIGN_GRAVITAS: 1.15, FACTION_REBELLION: 1.1 },
+  description: 'Wears a leather patch over an eye lost in a castle breach.',
+});
+register({
+  name: 'One-Legged',
+  category: 'PHYSICAL',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { MARTIAL: -0.14 },
+  hooks: { HEALTH: 1.1, MORTALITY_RISK: 1.1 },
+});
+register({
+  name: 'Disfigured',
+  category: 'PHYSICAL',
+  rarity: 'RARE',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.22, INTRIGUE: 0.14 },
+  hooks: { ORBIT_DECAY: 1.2 },
+  aiWeights: { COURT_PROXIMITY: 0.7, SOVEREIGN_GRAVITAS: 1.1 },
+  description: 'Wears a beaten silver mask to hide hideous battlefield burns.',
+});
+register({
+  name: 'Whole of Body',
+  category: 'LIFE_EXPERIENCE',
+  rarity: 'RARE',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { MARTIAL: 0.1, STEWARDSHIP: 0.08, LEARNING: 0.15 },
+  hooks: { HEALTH: 0.65, MORTALITY_RISK: 0.65, FERTILITY: 1.15, STRESS_RESIST: 1.2 },
+  aiWeights: { SOVEREIGN_GRAVITAS: 1.25 },
+  description: 'Mastery of humoral balance, vigor, and longevity.',
+});
+register({
+  name: 'Eccentric',
+  category: 'MENTAL',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.08, INTRIGUE: 0.12, LEARNING: 0.18 },
+  hooks: { STRESS_RESIST: 1.1 },
+  aiWeights: { COURT_PROXIMITY: 0.85, FACTION_REBELLION: 1.15 },
+  description: 'Marches to peculiar rhythms and unorthodox courtly notions.',
+});
+register({
+  name: 'Poet',
+  category: 'LIFE_EXPERIENCE',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.22, LEARNING: 0.12 },
+  hooks: { POPULISM: 1.15, STRESS_RESIST: 1.12 },
+  aiWeights: { COURT_PROXIMITY: 1.3, ROMANCE_AND_DYNASTY: 1.35 },
+  description: 'Composes courtly ballads, elegies, and biting satires.',
+});
+register({
+  name: 'August',
+  category: 'LIFE_EXPERIENCE',
+  rarity: 'RARE',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.28, MARTIAL: 0.08, STEWARDSHIP: 0.08, LEARNING: 0.08 },
+  hooks: { POPULISM: 1.2 },
+  aiWeights: { SOVEREIGN_GRAVITAS: 1.45, COURT_PROXIMITY: 1.25 },
+  description: 'Radiates imperial dignity; foreign kings bow in reverent respect.',
+});
+register({
+  name: 'Court Champion',
+  category: 'LEGAL',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { MARTIAL: 0.22 },
+  aiWeights: { SOVEREIGN_GRAVITAS: 1.3, COURT_PROXIMITY: 1.25 },
+  description: 'The supreme personal duelist fighting for the crown in trial by combat.',
+});
+register({
+  name: 'High Inquisitor',
+  category: 'LEGAL',
+  rarity: 'RARE',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.14, MARTIAL: 0.08, INTRIGUE: 0.22, LEARNING: 0.14 },
+  hooks: { SECRET_GEN: 1.35 },
+  aiWeights: { SOVEREIGN_GRAVITAS: 1.3, FACTION_REBELLION: 0.7 },
+  description: 'Hunts heretics and extracts confessions to enforce church orthodoxy.',
+});
+register({
+  name: 'Royal Cupbearer',
+  category: 'LEGAL',
+  rarity: 'COMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.14, STEWARDSHIP: 0.08, INTRIGUE: 0.14 },
+  aiWeights: { COURT_PROXIMITY: 1.35 },
+  description: 'Holds the monarch’s goblet; trusted companion and target of poisoners.',
+});
+register({
+  name: 'Grand Antiquarian',
+  category: 'LEGAL',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.08, STEWARDSHIP: 0.08, LEARNING: 0.25 },
+  aiWeights: { COURT_PROXIMITY: 1.25 },
+  description: 'Maintains dynasty relics, ancestral armor, and historical tapestries.',
+});
+register({
+  name: 'Court Physician',
+  category: 'LEGAL',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { INTRIGUE: 0.06, LEARNING: 0.32 },
+  hooks: { HEALTH: 0.85, MORTALITY_RISK: 0.85 },
+  aiWeights: { COURT_PROXIMITY: 1.3 },
+  description: 'Surgical master licensed to bleed, purge, and tend royal households.',
+});
+register({
+  name: 'Court Jester',
+  category: 'LEGAL',
+  rarity: 'COMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.14, MARTIAL: -0.06, INTRIGUE: 0.14, LEARNING: 0.06 },
+  hooks: { STRESS_RESIST: 1.15 },
+  aiWeights: { COURT_PROXIMITY: 1.2 },
+  description: 'Licensed fool whose biting jests relieve royal melancholy.',
+});
+register({
+  name: 'Veteran Commander',
+  category: 'COMMANDER',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { MARTIAL: 0.26, STEWARDSHIP: 0.08 },
+  aiWeights: { SOVEREIGN_GRAVITAS: 1.3, FACTION_REBELLION: 1.1 },
+  description: 'Hardened by years of siege lines, forced marches, and pitched battles.',
+});
+register({
+  name: 'Herbalist',
+  category: 'LIFE_EXPERIENCE',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.06, STEWARDSHIP: 0.08, INTRIGUE: 0.12, LEARNING: 0.22 },
+  hooks: { HEALTH: 0.85, MORTALITY_RISK: 0.85 },
+});
+register({
+  name: 'Traveler',
+  category: 'LIFE_EXPERIENCE',
+  rarity: 'COMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.14, MARTIAL: 0.06, STEWARDSHIP: 0.08, LEARNING: 0.14 },
+  aiWeights: { COURT_PROXIMITY: 1.1 },
+});
+register({
+  name: 'Pilgrim',
+  category: 'LIFE_EXPERIENCE',
+  rarity: 'COMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.14, LEARNING: 0.14 },
+  hooks: { POPULISM: 1.1, STRESS_RESIST: 1.08 },
+});
+register({
+  name: 'Crusader',
+  category: 'LIFE_EXPERIENCE',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.08, MARTIAL: 0.22, LEARNING: 0.08 },
+  aiWeights: { SOVEREIGN_GRAVITAS: 1.3 },
+});
+register({
+  name: 'Seducer',
+  category: 'LIFE_EXPERIENCE',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.2, INTRIGUE: 0.24 },
+  hooks: { FERTILITY: 1.15 },
+  aiWeights: { ROMANCE_AND_DYNASTY: 1.5, COURT_PROXIMITY: 1.25 },
+});
+register({
+  name: 'Seductress',
+  category: 'LIFE_EXPERIENCE',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.24, INTRIGUE: 0.24 },
+  hooks: { FERTILITY: 1.15 },
+  aiWeights: { ROMANCE_AND_DYNASTY: 1.5, COURT_PROXIMITY: 1.25 },
+});
+register({
+  name: 'Torturer',
+  category: 'LIFE_EXPERIENCE',
+  rarity: 'RARE',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.22, INTRIGUE: 0.28 },
+  hooks: { SECRET_GEN: 1.35 },
+  aiWeights: { SOVEREIGN_GRAVITAS: 1.25, FACTION_REBELLION: 0.8 },
+});
+register({
+  name: 'Regent',
+  category: 'LEGAL',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.14, STEWARDSHIP: 0.2, INTRIGUE: 0.2 },
+  aiWeights: { COURT_PROXIMITY: 1.4, SOVEREIGN_GRAVITAS: 1.25 },
+});
+register({
+  name: 'Excommunicated',
+  category: 'LEGAL',
+  rarity: 'RARE',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.35, STEWARDSHIP: -0.15, INTRIGUE: 0.08, LEARNING: -0.15 },
+  hooks: { POPULISM: 0.65 },
+  aiWeights: { COURT_PROXIMITY: 0.4, FACTION_REBELLION: 1.35 },
+});
+register({
+  name: 'Witch',
+  category: 'LEGAL',
+  rarity: 'RARE',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.15, INTRIGUE: 0.26, LEARNING: 0.22 },
+  hooks: { SECRET_GEN: 1.3 },
+});
+register({
+  name: 'Mystic',
+  category: 'LIFE_EXPERIENCE',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { INTRIGUE: 0.14, LEARNING: 0.28 },
+});
+register({
+  name: 'Consumption',
+  category: 'PHYSICAL',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.06, MARTIAL: -0.16, STEWARDSHIP: -0.06 },
+  hooks: { HEALTH: 1.45, MORTALITY_RISK: 1.45 },
+});
+register({
+  name: 'Great Pox',
+  category: 'PHYSICAL',
+  rarity: 'RARE',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.22, MARTIAL: -0.16, STEWARDSHIP: -0.14, LEARNING: -0.08 },
+  hooks: { HEALTH: 1.5, MORTALITY_RISK: 1.5, FERTILITY: 0.5 },
+});
+register({
+  name: 'Leprous',
+  category: 'PHYSICAL',
+  rarity: 'RARE',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.35, MARTIAL: -0.15, STEWARDSHIP: -0.15 },
+  hooks: { HEALTH: 1.6, MORTALITY_RISK: 1.6, FERTILITY: 0.35 },
+});
+register({
+  name: 'Gout-Ridden',
+  category: 'PHYSICAL',
+  rarity: 'COMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.06, MARTIAL: -0.14 },
+  hooks: { HEALTH: 1.15, MORTALITY_RISK: 1.15 },
+});
+register({
+  name: 'Possessed',
+  category: 'MENTAL',
+  rarity: 'RARE',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.15, MARTIAL: 0.14, INTRIGUE: 0.2, LEARNING: 0.14 },
+  aiWeights: { FACTION_REBELLION: 1.35 },
+});
+
+// ============================================
+// 5. MISSING CHARACTER_TRAITS & DYNAMIC TRAIT COVERAGE
+// ============================================
+register({
+  name: 'Pure-Blooded',
+  category: 'CONGENITAL',
+  rarity: 'LEGENDARY',
+  source: 'GENETIC',
+  inheritable: true,
+  stats: { DIPLOMACY: 0.15, MARTIAL: 0.1, STEWARDSHIP: 0.1, INTRIGUE: 0.1, LEARNING: 0.1 },
+  hooks: { HEALTH: 0.85, MORTALITY_RISK: 0.85, FERTILITY: 1.15 },
+  aiWeights: { SOVEREIGN_GRAVITAS: 1.35, ROMANCE_AND_DYNASTY: 1.3 },
+  opposites: ['Inbred', 'Cursed_Blood', 'Bleeder'],
+  description: 'Unbroken royal bloodline resistant to hereditary infirmities.',
+});
+register({
+  name: 'Albino',
+  category: 'PHYSICAL',
+  rarity: 'RARE',
+  source: 'GENETIC',
+  inheritable: true,
+  stats: { DIPLOMACY: -0.08, INTRIGUE: 0.1, LEARNING: 0.1 },
+  aiWeights: { SOVEREIGN_GRAVITAS: 1.1 },
+  description: 'Snow-white hair and pale eyes; regarded with superstitious awe.',
+});
+register({
+  name: 'Scaly',
+  category: 'PHYSICAL',
+  rarity: 'RARE',
+  source: 'GENETIC',
+  inheritable: true,
+  stats: { DIPLOMACY: -0.16, MARTIAL: 0.08 },
+  aiWeights: { COURT_PROXIMITY: 0.8, SOVEREIGN_GRAVITAS: 1.15 },
+  description: 'Hardened, scale-like skin across arms and neck.',
+});
+register({
+  name: 'Spindly',
+  category: 'PHYSICAL',
+  rarity: 'UNCOMMON',
+  source: 'GENETIC',
+  inheritable: true,
+  stats: { MARTIAL: -0.1, INTRIGUE: 0.08 },
+  opposites: ['Giant', 'Dwarf', 'Herculean', 'Robust'],
+  description: 'Abnormally thin and elongated limbs.',
+});
+register({
+  name: 'Bleeder',
+  category: 'PHYSICAL',
+  rarity: 'RARE',
+  source: 'GENETIC',
+  inheritable: true,
+  stats: { MARTIAL: -0.2 },
+  hooks: { HEALTH: 1.35, MORTALITY_RISK: 1.35 },
+  opposites: ['Pure-Blooded', 'Blessed_Blood', 'Herculean'],
+  description: 'Wounds refuse to clot swiftly; even minor cuts prove perilous.',
+});
+register({
+  name: 'Blind',
+  category: 'PHYSICAL',
+  rarity: 'RARE',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.15, MARTIAL: -0.35, INTRIGUE: 0.15, LEARNING: 0.22 },
+  hooks: { ORBIT_DECAY: 1.2 },
+  replaces: ['One-Eyed'],
+  opposites: ['One-Eyed'],
+  description: 'Deprived of sight; guided through court halls by trusted attendants.',
+});
+register({
+  name: 'Severely Injured',
+  category: 'LIFE_EXPERIENCE',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.08, MARTIAL: -0.25, STEWARDSHIP: -0.08 },
+  hooks: { HEALTH: 1.35, MORTALITY_RISK: 1.35 },
+  description: 'Nursing deep sword gashes and broken ribs from recent combat.',
+});
+register({
+  name: 'Brutally Maimed',
+  category: 'LIFE_EXPERIENCE',
+  rarity: 'RARE',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.15, MARTIAL: -0.32, STEWARDSHIP: -0.1 },
+  hooks: { HEALTH: 1.4, MORTALITY_RISK: 1.4 },
+  replaces: ['Wounded', 'Severely Injured'],
+  description: 'A crushed hand or shattered collarbone that never healed properly.',
+});
+register({
+  name: 'Melancholic',
+  category: 'MENTAL',
+  rarity: 'UNCOMMON',
+  source: 'STRESS_BREAK',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.15, MARTIAL: -0.1, STEWARDSHIP: -0.1, LEARNING: 0.08 },
+  hooks: { FERTILITY: 0.85, STRESS_RESIST: 0.75 },
+  description: 'Haunted by profound sorrow and quiet despair.',
+});
+register({
+  name: 'Lover’s Pox',
+  category: 'PHYSICAL',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.16 },
+  hooks: { HEALTH: 1.1 },
+  opposites: ['Chaste', 'Celibate'],
+  description: 'Tell-tale blemishes testifying to courtly indiscretions.',
+});
+register({
+  name: 'Patriarch',
+  category: 'LIFE_EXPERIENCE',
+  rarity: 'RARE',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.22, MARTIAL: 0.08, STEWARDSHIP: 0.14, LEARNING: 0.08 },
+  aiWeights: { SOVEREIGN_GRAVITAS: 1.35, ROMANCE_AND_DYNASTY: 1.35 },
+  opposites: ['Matriarch'],
+  description: 'Unites sprawling dynastic branches under firm patriarchal authority.',
+});
+register({
+  name: 'Matriarch',
+  category: 'LIFE_EXPERIENCE',
+  rarity: 'RARE',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.22, MARTIAL: 0.08, STEWARDSHIP: 0.14, INTRIGUE: 0.08, LEARNING: 0.08 },
+  aiWeights: { SOVEREIGN_GRAVITAS: 1.35, ROMANCE_AND_DYNASTY: 1.35 },
+  opposites: ['Patriarch'],
+  description: 'Commands the reverence and obedience of generations of descendants.',
+});
+register({
+  name: 'Miracle Worker',
+  category: 'LIFE_EXPERIENCE',
+  rarity: 'LEGENDARY',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.24, LEARNING: 0.3 },
+  hooks: { HEALTH: 0.85, MORTALITY_RISK: 0.85, POPULISM: 1.25 },
+  aiWeights: { SOVEREIGN_GRAVITAS: 1.35, FACTION_REBELLION: 0.7 },
+  opposites: ['Cynical', 'Witch', 'Torturer', 'Sadistic', 'Heresiarch', 'Excommunicated'],
+  description: 'Reputed across shrines and hospitals to heal battlefield fevers by touch.',
+});
+register({
+  name: 'Aspiring Blademaster',
+  category: 'LIFE_EXPERIENCE',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { MARTIAL: 0.18 },
+  aiWeights: { SOVEREIGN_GRAVITAS: 1.15 },
+  opposites: ['Craven', 'Incapable', 'Blind', 'Blinded', 'Feeble'],
+  description: 'Challenges hedge knights and armsmen relentlessly to hone bladework.',
+});
+register({
+  name: 'Religious Icon',
+  category: 'LEGAL',
+  rarity: 'LEGENDARY',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.35, MARTIAL: 0.08, INTRIGUE: -0.14, LEARNING: 0.3 },
+  hooks: { POPULISM: 1.45 },
+  aiWeights: { SOVEREIGN_GRAVITAS: 1.5, FACTION_REBELLION: 0.45 },
+  opposites: ['Cynical', 'Excommunicated', 'Heresiarch', 'Witch', 'Kinslayer', 'Familial Kinslayer', 'Sadistic', 'Torturer'],
+  description: 'Anointed supreme temporal protector of the high faith.',
+});
+register({
+  name: 'Familial Kinslayer',
+  category: 'LEGAL',
+  rarity: 'RARE',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.2, INTRIGUE: 0.1 },
+  hooks: { POPULISM: 0.8 },
+  aiWeights: { FACTION_REBELLION: 1.2, COURT_PROXIMITY: 0.75 },
+  opposites: ['Paragon of Virtue', 'Religious Icon', 'Kinslayer'],
+  description: 'Stained for spilling the blood of a cousin or distant kinsman.',
+});
+register({
+  name: 'Heresiarch',
+  category: 'LEGAL',
+  rarity: 'RARE',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.22, MARTIAL: 0.16, INTRIGUE: 0.16, LEARNING: 0.3 },
+  hooks: { POPULISM: 0.85 },
+  aiWeights: { FACTION_REBELLION: 1.6, SOVEREIGN_GRAVITAS: 1.2 },
+  opposites: ['Zealous', 'Paragon of Virtue', 'Religious Icon', 'High Inquisitor', 'Crusader', 'Holy Warrior', 'Miracle Worker', 'Theologian', 'Pilgrim'],
+  description: 'Founder of a splinter creed defying established temples and synods.',
+});
+register({
+  name: 'Crown Heir',
+  category: 'LEGAL',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.16, MARTIAL: 0.08, STEWARDSHIP: 0.08, INTRIGUE: 0.08, LEARNING: 0.08 },
+  aiWeights: { COURT_PROXIMITY: 1.35, SOVEREIGN_GRAVITAS: 1.3 },
+  opposites: ['Bastard', 'Disinherited Bastard'],
+  description: 'The designated successor to the royal throne.',
+});
+register({
+  name: 'Legitimated Bastard',
+  category: 'LEGAL',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.06, MARTIAL: 0.08, INTRIGUE: 0.14 },
+  replaces: ['Bastard', 'Disinherited Bastard'],
+  opposites: ['Bastard', 'Disinherited Bastard'],
+  description: 'Elevated to trueborn succession by solemn sovereign decree.',
+});
+register({
+  name: 'Disinherited Bastard',
+  category: 'LEGAL',
+  rarity: 'UNCOMMON',
+  source: 'BIRTH_CONDITION',
+  reqEvent: true,
+  stats: { DIPLOMACY: -0.14, MARTIAL: 0.14, INTRIGUE: 0.22 },
+  aiWeights: { FACTION_REBELLION: 1.5, COURT_PROXIMITY: 0.65 },
+  opposites: ['Crown Heir', 'Favored Child', 'Born in the Purple', 'Legitimated Bastard', 'Legitimized_Bastard'],
+  description: 'Stripped of dynastic birthright; harbors quiet resentment toward the throne.',
+});
+register({
+  name: 'Born in the Purple',
+  category: 'LEGAL',
+  rarity: 'RARE',
+  source: 'BIRTH_CONDITION',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.22, STEWARDSHIP: 0.08, LEARNING: 0.08 },
+  hooks: { POPULISM: 1.15 },
+  aiWeights: { SOVEREIGN_GRAVITAS: 1.4, COURT_PROXIMITY: 1.25 },
+  opposites: ['Bastard', 'Disinherited Bastard'],
+  description: 'Born in the imperial porphyry chamber while their parents reigned.',
+});
+register({
+  name: 'Favored Child',
+  category: 'LEGAL',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.15, INTRIGUE: -0.06 },
+  aiWeights: { COURT_PROXIMITY: 1.35, FACTION_REBELLION: 0.7 },
+  opposites: ['Disinherited Bastard'],
+  description: 'The sovereign’s cherished darling, sparking quiet jealousy among siblings.',
+});
+register({
+  name: 'Peasant Leader',
+  category: 'LEGAL',
+  rarity: 'RARE',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { DIPLOMACY: 0.16, MARTIAL: 0.22, STEWARDSHIP: -0.08, INTRIGUE: 0.08 },
+  hooks: { POPULISM: 1.5 },
+  aiWeights: { FACTION_REBELLION: 1.45 },
+  description: 'Rallied rural smallfolk beneath scythes and rebel banners.',
+});
+register({
+  name: 'Ruthless',
+  category: 'BEHAVIORAL',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { MARTIAL: 0.16, INTRIGUE: 0.18, DIPLOMACY: -0.14 },
+  hooks: { POPULISM: 0.85 },
+  aiWeights: { SOVEREIGN_GRAVITAS: 1.25, FACTION_REBELLION: 1.25 },
+  opposites: ['Compassionate', 'Forgiving', 'Paragon of Virtue'],
+  description: 'Spares no mercy to routed foes or besieged garrisons.',
+});
+register({
+  name: 'Forder',
+  category: 'COMMANDER',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { MARTIAL: 0.16, STEWARDSHIP: 0.08 },
+  description: 'Negates river-crossing combat penalties and eliminates drowning risk during ordered retreats.',
+});
+register({
+  name: 'Mountaineer',
+  category: 'COMMANDER',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { MARTIAL: 0.22, STEWARDSHIP: 0.08 },
+  description: 'Fights cleanly in narrow Mountain Passes and bypasses alpine marching penalties.',
+});
+register({
+  name: 'Desert Nomad',
+  category: 'COMMANDER',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { MARTIAL: 0.2, STEWARDSHIP: 0.08 },
+  description: 'Masters arid expanses and open steppe maneuver with +25% march speed across open plains.',
+});
+register({
+  name: 'Logistician',
+  category: 'COMMANDER',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { MARTIAL: 0.18, STEWARDSHIP: 0.18 },
+  description: 'Reduces army grain consumption by 40% and extends out-of-supply campaign endurance to 5 months.',
+});
+register({
+  name: 'Trickster',
+  category: 'COMMANDER',
+  rarity: 'RARE',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { MARTIAL: 0.16, INTRIGUE: 0.22 },
+  description: 'Masters Feigned Retreats, flank traps, and deceptive tactical withdrawals.',
+});
+register({
+  name: 'Shattered Knee',
+  category: 'PHYSICAL',
+  rarity: 'UNCOMMON',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { MARTIAL: -0.15 },
+  hooks: { HEALTH: 1.1, MORTALITY_RISK: 1.1 },
+  description: 'A crushed patella that slows forced marches (-15%) and hinders duel footwork (-4 Prowess).',
+});
+register({
+  name: 'Maimed Arm',
+  category: 'PHYSICAL',
+  rarity: 'RARE',
+  source: 'LIFE_EVENT',
+  reqEvent: true,
+  stats: { MARTIAL: -0.25, DIPLOMACY: -0.1 },
+  hooks: { HEALTH: 1.2, MORTALITY_RISK: 1.2 },
+  replaces: ['Wounded', 'Severely Injured'],
+  description: 'A crippled sword-arm (-5 Prowess); directs battle standards while a champion fights duels.',
+});
+
+// ============================================================================
+// COMPREHENSIVE SYMMETRIC TRAIT INCOMPATIBILITY & MUTUAL EXCLUSION ENGINE
+// ============================================================================
+
+/**
+ * Exhaustive bidirectional incompatibility pairs spanning personality, moral/faith,
+ * lifestyle/stress-coping, congenital/stature, health/trauma, warfare, and dynastic status.
+ */
+export const TRAIT_OPPOSITE_PAIRS: readonly [string, string][] = [
+  // 1. Core Personality Opposites
+  ['Brave', 'Craven'],
+  ['Ambitious', 'Content'],
+  ['Deceitful', 'Honest'],
+  ['Wrathful', 'Calm'],
+  ['Wrathful', 'Patient'],
+  ['Wroth', 'Calm'],
+  ['Wroth', 'Patient'],
+  ['Patient', 'Impatient'],
+  ['Calm', 'Irritable'],
+  ['Patient', 'Irritable'],
+  ['Compassionate', 'Callous'],
+  ['Compassionate', 'Sadistic'],
+  ['Compassionate', 'Ruthless'],
+  ['Compassionate', 'Torturer'],
+  ['Forgiving', 'Vengeful'],
+  ['Forgiving', 'Sadistic'],
+  ['Forgiving', 'Torturer'],
+  ['Forgiving', 'Ruthless'],
+  ['Lustful', 'Chaste'],
+  ['Lustful', 'Celibate'],
+  ['Greedy', 'Generous'],
+  ['Avaricious', 'Generous'],
+  ['Arrogant', 'Humble'],
+  ['Cynical', 'Zealous'],
+  ['Paranoid', 'Trusting'],
+  ['Paranoid_Break', 'Trusting'],
+  ['Stubborn', 'Fickle'],
+  ['Diligent', 'Lazy'],
+  ['Gluttonous', 'Temperate'],
+  ['Gluttonous', 'Inappetetic'],
+  ['Gregarious', 'Shy'],
+  ['Gregarious', 'Reclusive'],
+  ['Just', 'Arbitrary'],
+
+  // 2. Moral, Faith & Infamy Contradictions
+  ['Paragon of Virtue', 'Sadistic'],
+  ['Paragon of Virtue', 'Callous'],
+  ['Paragon of Virtue', 'Ruthless'],
+  ['Paragon of Virtue', 'Deceitful'],
+  ['Paragon of Virtue', 'Arbitrary'],
+  ['Paragon of Virtue', 'Kinslayer'],
+  ['Paragon of Virtue', 'Familial Kinslayer'],
+  ['Paragon of Virtue', 'Excommunicated'],
+  ['Paragon of Virtue', 'Heresiarch'],
+  ['Paragon of Virtue', 'Witch'],
+  ['Paragon of Virtue', 'Torturer'],
+  ['Paragon of Virtue', 'Dreaded'],
+  ['Paragon of Virtue', 'Tyrannical'],
+  ['Paragon of Virtue', 'Lustful'],
+  ['Paragon of Virtue', 'Seducer'],
+  ['Paragon of Virtue', 'Seductress'],
+  ['Paragon of Virtue', 'Rakish'],
+  ['Paragon of Virtue', 'Reaver'],
+  ['Paragon of Virtue', 'Cynical'],
+  ['Religious Icon', 'Cynical'],
+  ['Religious Icon', 'Excommunicated'],
+  ['Religious Icon', 'Heresiarch'],
+  ['Religious Icon', 'Witch'],
+  ['Religious Icon', 'Kinslayer'],
+  ['Religious Icon', 'Familial Kinslayer'],
+  ['Religious Icon', 'Sadistic'],
+  ['Religious Icon', 'Torturer'],
+  ['Religious Icon', 'Tyrannical'],
+  ['Zealous', 'Excommunicated'],
+  ['Zealous', 'Heresiarch'],
+  ['Zealous', 'Witch'],
+  ['High Inquisitor', 'Witch'],
+  ['High Inquisitor', 'Heresiarch'],
+  ['High Inquisitor', 'Excommunicated'],
+  ['High Inquisitor', 'Cynical'],
+  ['Miracle Worker', 'Cynical'],
+  ['Miracle Worker', 'Witch'],
+  ['Miracle Worker', 'Sadistic'],
+  ['Miracle Worker', 'Torturer'],
+  ['Miracle Worker', 'Heresiarch'],
+  ['Miracle Worker', 'Excommunicated'],
+  ['Crusader', 'Cynical'],
+  ['Crusader', 'Excommunicated'],
+  ['Crusader', 'Heresiarch'],
+  ['Crusader', 'Craven'],
+  ['Holy Warrior', 'Cynical'],
+  ['Holy Warrior', 'Excommunicated'],
+  ['Holy Warrior', 'Heresiarch'],
+  ['Holy Warrior', 'Craven'],
+  ['Theologian', 'Witch'],
+  ['Theologian', 'Heresiarch'],
+  ['Pilgrim', 'Cynical'],
+  ['Pilgrim', 'Excommunicated'],
+  ['Pilgrim', 'Heresiarch'],
+  ['Flagellant', 'Cynical'],
+
+  // 3. Lifestyle & Stress-Coping Contradictions
+  ['Chaste', 'Seducer'],
+  ['Chaste', 'Seductress'],
+  ['Chaste', 'Rakish'],
+  ['Chaste', 'Lover’s Pox'],
+  ['Celibate', 'Seducer'],
+  ['Celibate', 'Seductress'],
+  ['Celibate', 'Rakish'],
+  ['Celibate', 'Fecund'],
+  ['Celibate', 'Fertile'],
+  ['Celibate', 'Fertile_Blood'],
+  ['Celibate', 'Pregnant'],
+  ['Celibate', 'Lover’s Pox'],
+  ['Drunkard', 'Temperate'],
+  ['Drunkard', 'Whole of Body'],
+  ['Comfort Eater', 'Temperate'],
+  ['Comfort Eater', 'Inappetetic'],
+  ['Profligate', 'Temperate'],
+  ['Profligate', 'Greedy'],
+  ['Profligate', 'Avaricious'],
+  ['Confider', 'Paranoid'],
+  ['Confider', 'Reclusive'],
+  ['Confider', 'Shy'],
+  ['Contrite', 'Arrogant'],
+  ['Contrite', 'Sadistic'],
+  ['Contrite', 'Callous'],
+  ['Contrite', 'Ruthless'],
+  ['Contrite', 'Vengeful'],
+  ['Contrite', 'Torturer'],
+  ['Athletic', 'Lazy'],
+  ['Athletic', 'Feeble'],
+  ['Athletic', 'Frail'],
+  ['Athletic', 'Delicate'],
+  ['Athletic', 'Incapable'],
+  ['Athletic', 'Infirm'],
+  ['Athletic', 'Gout-Ridden'],
+  ['Athletic', 'One-Legged'],
+  ['Athletic', 'Wheezing'],
+  ['Athletic', 'Consumption'],
+  ['Athletic', 'Bubonic Plague'],
+  ['Athletic', 'Leprous'],
+  ['Athletic', 'Brutally Maimed'],
+  ['Athletic', 'Maimed'],
+  ['Hastiluder', 'Craven'],
+  ['Hastiluder', 'Incapable'],
+  ['Hastiluder', 'Blind'],
+  ['Hastiluder', 'Blinded'],
+  ['Hastiluder', 'Feeble'],
+  ['Hastiluder', 'Frail'],
+  ['Hastiluder', 'One-Legged'],
+  ['Hastiluder', 'Bubonic Plague'],
+  ['Hastiluder', 'Leprous'],
+  ['Hastiluder', 'Brutally Maimed'],
+  ['Hastiluder', 'Infirm'],
+  ['Court Champion', 'Craven'],
+  ['Court Champion', 'Incapable'],
+  ['Court Champion', 'Blind'],
+  ['Court Champion', 'Blinded'],
+  ['Court Champion', 'Feeble'],
+  ['Court Champion', 'Frail'],
+  ['Court Champion', 'One-Legged'],
+  ['Court Champion', 'Infirm'],
+  ['Court Champion', 'Bubonic Plague'],
+  ['Aspiring Blademaster', 'Craven'],
+  ['Aspiring Blademaster', 'Incapable'],
+  ['Aspiring Blademaster', 'Blind'],
+  ['Aspiring Blademaster', 'Blinded'],
+  ['Aspiring Blademaster', 'Feeble'],
+  ['Poet', 'Imbecile'],
+  ['Poet', 'Stupid'],
+  ['Poet', 'Dull'],
+  ['Scholar', 'Imbecile'],
+  ['Scholar', 'Stupid'],
+  ['Scholar', 'Slow'],
+  ['Scholar', 'Dull'],
+  ['Theologian', 'Imbecile'],
+  ['Theologian', 'Stupid'],
+  ['Architect', 'Imbecile'],
+  ['Architect', 'Stupid'],
+  ['August', 'Court Jester'],
+  ['August', 'Disinherited Bastard'],
+  ['August', 'Excommunicated'],
+  ['Patriarch', 'Matriarch'],
+  ['Seducer', 'Seductress'],
+
+  // 4. Congenital & Stature Contradictions
+  ['Giant', 'Dwarf'],
+  ['Giant', 'Spindly'],
+  ['Dwarf', 'Spindly'],
+  ['Fertile', 'Barren'],
+  ['Fecund', 'Barren'],
+  ['Fertile_Blood', 'Barren'],
+  ['Pregnant', 'Barren'],
+  ['Pure-Blooded', 'Inbred'],
+  ['Pure-Blooded', 'Cursed_Blood'],
+  ['Pure-Blooded', 'Bleeder'],
+  ['Pure-Blooded', 'Imbecile'],
+  ['Pure-Blooded', 'Hideous'],
+  ['Pure-Blooded', 'Feeble'],
+  ['Blessed_Blood', 'Inbred'],
+  ['Blessed_Blood', 'Cursed_Blood'],
+  ['Blessed_Blood', 'Bleeder'],
+  ['Blessed_Blood', 'Imbecile'],
+  ['Blessed_Blood', 'Hideous'],
+  ['Blessed_Blood', 'Feeble'],
+  ['Herculean_Blood', 'Feeble'],
+  ['Herculean_Blood', 'Frail'],
+  ['Herculean_Blood', 'Delicate'],
+  ['Beautiful_Blood', 'Ugly'],
+  ['Beautiful_Blood', 'Hideous'],
+  ['Beautiful_Blood', 'Homely'],
+  ['Genius_Blood', 'Imbecile'],
+  ['Genius_Blood', 'Stupid'],
+  ['Genius_Blood', 'Slow'],
+  ['Genius_Blood', 'Dull'],
+
+  // 5. Health & Trauma Contradictions
+  ['Whole of Body', 'Ill'],
+  ['Whole of Body', 'Consumption'],
+  ['Whole of Body', 'Great Pox'],
+  ['Whole of Body', 'Leprous'],
+  ['Whole of Body', 'Bubonic Plague'],
+  ['Whole of Body', 'Incapable'],
+  ['Whole of Body', 'Infirm'],
+  ['Whole of Body', 'Gout-Ridden'],
+  ['Whole of Body', 'Wheezing'],
+  ['Whole of Body', 'Feeble'],
+  ['Whole of Body', 'Frail'],
+  ['Whole of Body', 'Severely Injured'],
+  ['Whole of Body', 'Wounded'],
+  ['Blind', 'One-Eyed'],
+  ['Blinded', 'One-Eyed'],
+  ['Incapable', 'Regent'],
+  ['Incapable', 'Court Physician'],
+  ['Incapable', 'High Inquisitor'],
+  ['Incapable', 'Royal Cupbearer'],
+  ['Incapable', 'Court Jester'],
+
+  // 6. Commander & Combat Opposites
+  ['Aggressive', 'Defensive'],
+  ['Aggressive', 'Unyielding Defender'],
+  ['Aggressive', 'Craven'],
+  ['Aggressive Attacker', 'Defensive'],
+  ['Aggressive Attacker', 'Unyielding Defender'],
+  ['Aggressive Attacker', 'Craven'],
+  ['Reckless', 'Patient'],
+  ['Reckless', 'Calm'],
+  ['Reckless', 'Defensive'],
+  ['Reckless', 'Unyielding Defender'],
+  ['Reckless', 'Craven'],
+  ['Craven', 'Veteran Commander'],
+  ['Craven', 'Reaver'],
+
+  // 7. Legal, Status & Top-Tier Education Contradictions
+  ['Bastard', 'Legitimized_Bastard'],
+  ['Bastard', 'Legitimated Bastard'],
+  ['Bastard', 'Born in the Purple'],
+  ['Bastard', 'Crown Heir'],
+  ['Disinherited Bastard', 'Legitimized_Bastard'],
+  ['Disinherited Bastard', 'Legitimated Bastard'],
+  ['Disinherited Bastard', 'Born in the Purple'],
+  ['Disinherited Bastard', 'Crown Heir'],
+  ['Disinherited Bastard', 'Favored Child'],
+  ['Kinslayer', 'Familial Kinslayer'],
+  ['Imprisoned', 'Regent'],
+  ['Exiled', 'Regent'],
+  ['Mastermind Philosopher', 'Imbecile'],
+  ['Mastermind Philosopher', 'Stupid'],
+  ['Astute Intellectual', 'Imbecile'],
+  ['Astute Intellectual', 'Stupid'],
+  ['Grey Eminence', 'Imbecile'],
+  ['Grey Eminence', 'Stupid'],
+  ['Elusive Shadow', 'Imbecile'],
+  ['Elusive Shadow', 'Stupid'],
+  ['Midas Touched', 'Imbecile'],
+  ['Midas Touched', 'Stupid'],
+  ['Brilliant Strategist', 'Imbecile'],
+  ['Brilliant Strategist', 'Stupid'],
+  ['Brilliant Strategist', 'Craven'],
+  ['Legendary Blademaster', 'Imbecile'],
+  ['Legendary Blademaster', 'Craven'],
+  ['Legendary Blademaster', 'Feeble'],
+  ['Legendary Blademaster', 'Incapable'],
+];
+
+/**
+ * Mutual exclusion groups: a character may hold AT MOST ONE trait from each group.
+ * Alias forms (e.g., Blind/Blinded) are exempted from conflicting with themselves via TRAIT_ALIAS_GROUPS.
+ */
+export const TRAIT_EXCLUSION_GROUPS: Record<string, readonly string[]> = {
+  intellect: ['Genius', 'Intelligent', 'Quick', 'Shrewd', 'Slow', 'Stupid', 'Imbecile', 'Dull'],
+  beauty: ['Beautiful', 'Handsome', 'Comely', 'Homely', 'Ugly', 'Hideous'],
+  physique: ['Herculean', 'Robust', 'Hale', 'Delicate', 'Frail', 'Feeble'],
+  injury: ['Wounded', 'Severely Injured', 'Maimed', 'Brutally Maimed', 'Maimed Arm'],
+  sight: ['One-Eyed', 'Blind', 'Blinded'],
+  kinslayer: ['Kinslayer', 'Familial Kinslayer'],
+  bastardy: ['Bastard', 'Legitimized_Bastard', 'Legitimated Bastard', 'Disinherited Bastard'],
+  education: [
+    'Amateurish Plotter', 'Flamboyant Trickster', 'Charismatic Negotiator', 'Grey Eminence',
+    'Misguided Warrior', 'Tough Soldier', 'Skilled Tactician', 'Brilliant Strategist',
+    'Indulgent Wastrel', 'Thrifty Clerk', 'Fortune Builder', 'Midas Touched',
+    'Intrepid Shadow', 'Suspicious Flunkey', 'Flamboyant Schemer', 'Elusive Shadow',
+    'Conscientious Scribe', 'Insightful Thinker', 'Astute Intellectual', 'Mastermind Philosopher',
+    'Bumbling Squire', 'Confident Knight', 'Formidable Duelist', 'Legendary Blademaster',
+    'Naive Appeaser', 'Underhanded Rogue',
+  ],
+};
+
+/**
+ * Alias groups: naming bridges across CHARACTER_TRAITS and V17_TRAIT_DB.
+ * Two traits in the same alias group represent the SAME condition/trait and are duplicates, not opposites.
+ */
+export const TRAIT_ALIAS_GROUPS: readonly (readonly string[])[] = [
+  ['Pure-Blooded', 'Pure-Blood', 'Blessed_Blood'],
+  ['Legitimated Bastard', 'Legitimized_Bastard'],
+  ['Disinherited Bastard', 'Bastard'],
+  ['Severely Injured', 'Wounded'],
+  ['Brutally Maimed', 'Maimed', 'Maimed Arm'],
+  ['Blind', 'Blinded'],
+  ['Melancholic', 'Depressed'],
+  ['Lover’s Pox', "Lover's Pox"],
+  ['Ford Crosser', 'Forder'],
+  ['Mountain Goatherd', 'Mountaineer'],
+  ['Desert Fox', 'Desert Nomad', 'Open Plains Master'],
+  ['Organizer', 'Logistician'],
+  ['One-Legged', 'Shattered Knee'],
+];
+
+function normalizeTraitKey(name: string): string {
+  return name.trim().toLowerCase().replace(/['’]/g, "'");
+}
+
+const ALIAS_CANONICAL_MAP = new Map<string, string>();
+for (const group of TRAIT_ALIAS_GROUPS) {
+  const canonical = normalizeTraitKey(group[0]);
+  for (const item of group) {
+    ALIAS_CANONICAL_MAP.set(normalizeTraitKey(item), canonical);
+  }
+}
+
+export function areTraitAliases(a: string, b: string): boolean {
+  const ka = normalizeTraitKey(a);
+  const kb = normalizeTraitKey(b);
+  if (ka === kb) return true;
+  const ca = ALIAS_CANONICAL_MAP.get(ka);
+  const cb = ALIAS_CANONICAL_MAP.get(kb);
+  return Boolean(ca && cb && ca === cb);
+}
+
+// Fast lookup map of symmetric trait conflicts (lowercased keys -> Set of canonical/display opposite names)
+const SYMMETRIC_CONFLICT_MAP = new Map<string, Set<string>>();
+const EXCLUSION_GROUP_BY_KEY = new Map<string, string[]>();
+
+function addSymmetricOpposite(a: string, b: string): void {
+  if (areTraitAliases(a, b)) return;
+  const ka = normalizeTraitKey(a);
+  const kb = normalizeTraitKey(b);
+  if (!SYMMETRIC_CONFLICT_MAP.has(ka)) SYMMETRIC_CONFLICT_MAP.set(ka, new Set());
+  if (!SYMMETRIC_CONFLICT_MAP.has(kb)) SYMMETRIC_CONFLICT_MAP.set(kb, new Set());
+  SYMMETRIC_CONFLICT_MAP.get(ka)!.add(b);
+  SYMMETRIC_CONFLICT_MAP.get(kb)!.add(a);
+}
+
+function initializeConflictGraph(): void {
+  // 1. Seed from all existing TRAIT_REGISTRY entries
+  for (const def of Object.values(TRAIT_REGISTRY)) {
+    for (const opp of def.opposites || []) {
+      addSymmetricOpposite(def.name, opp);
+    }
+  }
+  // 2. Seed from comprehensive TRAIT_OPPOSITE_PAIRS
+  for (const [a, b] of TRAIT_OPPOSITE_PAIRS) {
+    addSymmetricOpposite(a, b);
+  }
+  // 3. Seed exclusion groups
+  for (const [groupName, members] of Object.entries(TRAIT_EXCLUSION_GROUPS)) {
+    for (const m of members) {
+      const km = normalizeTraitKey(m);
+      if (!EXCLUSION_GROUP_BY_KEY.has(km)) EXCLUSION_GROUP_BY_KEY.set(km, []);
+      EXCLUSION_GROUP_BY_KEY.get(km)!.push(groupName);
+    }
+  }
+  // 4. Write symmetric opposites back into TRAIT_REGISTRY entries so callers reading def.opposites directly see them
+  for (const def of Object.values(TRAIT_REGISTRY)) {
+    const merged = new Set<string>(def.opposites || []);
+    const sym = SYMMETRIC_CONFLICT_MAP.get(normalizeTraitKey(def.name));
+    if (sym) {
+      for (const s of sym) merged.add(s);
+    }
+    def.opposites = Array.from(merged);
+  }
+}
+
+initializeConflictGraph();
+
 // Export plain Record to preserve direct indexing across existing UI components
 export const V17_TRAIT_DB: Record<string, V17TraitDef> = TRAIT_REGISTRY;
 
 export function getV17Trait(name: string): V17TraitDef | undefined {
+  if (!name) return undefined;
+  const trimmed = name.trim();
+  const lower = normalizeTraitKey(trimmed);
+
   const reg = globalModRegistry.getRegistry<V17TraitDef & { id: string }>('traits');
   if (reg.size() > 0) {
-    const modded = reg.get(name);
-    if (modded) return modded;
+    const directMod = reg.get(trimmed) || reg.get(lower);
+    if (directMod) return directMod;
+    const allModded = reg.getAll();
+    const byNameOrId = allModded.find(
+      (item) =>
+        normalizeTraitKey(item.id) === lower ||
+        (item.name && normalizeTraitKey(item.name) === lower)
+    );
+    if (byNameOrId) return byNameOrId;
   }
-  return TRAIT_REGISTRY[name];
+
+  if (TRAIT_REGISTRY[trimmed]) return TRAIT_REGISTRY[trimmed];
+  const registryMatch = Object.values(TRAIT_REGISTRY).find(
+    (def) => normalizeTraitKey(def.name) === lower
+  );
+  if (registryMatch) return registryMatch;
+
+  // Fallback via alias group (e.g. "Lover's Pox" -> "Lover’s Pox")
+  for (const group of TRAIT_ALIAS_GROUPS) {
+    if (group.some((g) => normalizeTraitKey(g) === lower)) {
+      for (const g of group) {
+        if (TRAIT_REGISTRY[g]) return TRAIT_REGISTRY[g];
+      }
+    }
+  }
+  return undefined;
+}
+
+export function collectAllCharacterTraits(char: Character | undefined): string[] {
+  if (!char) return [];
+  const combined = new Set<string>();
+  (char.v17Traits || []).forEach((t) => { if (t) combined.add(t); });
+  (char.personalityTraits || []).forEach((t) => { if (t) combined.add(t); });
+  (char.congenitalTraits || []).forEach((t) => { if (t) combined.add(t); });
+  (char.physicalHealthTraits || []).forEach((t) => { if (t) combined.add(t); });
+  (char.commanderTraits || []).forEach((t) => { if (t) combined.add(t); });
+  (char.lifestyleTraits || []).forEach((t) => { if (t) combined.add(t); });
+  if (char.educationTrait) combined.add(char.educationTrait);
+  if (char.statusTrait) combined.add(char.statusTrait);
+  return Array.from(combined);
 }
 
 export function getAllV17Traits(): V17TraitDef[] {
@@ -1776,8 +2994,8 @@ const AI_MAX_WEIGHT = 5.00;
 export function computeAIStrategyWeight(traits: string[], strategy: V17AIStrategy): number {
   let rawWeight = 1.0;
   for (const t of traits) {
-    const def = TRAIT_REGISTRY[t];
-    if (def?.aiWeights[strategy] !== undefined) {
+    const def = getV17Trait(t);
+    if (def?.aiWeights?.[strategy] !== undefined) {
       rawWeight *= def.aiWeights[strategy]!;
     }
   }
@@ -1803,9 +3021,161 @@ export function getAIStrategyDistribution(traits: string[]): Record<V17AIStrateg
   };
 }
 
-export function canAddTrait(currentTraits: string[], newTraitName: string): { 
-  valid: boolean; 
-  conflict?: string; 
+/**
+ * Checks whether `traitA` and `traitB` are incompatible (opposite, same mutual-exclusion group,
+ * or mismatched aliases), symmetrically checking both definitions and the global conflict graph.
+ */
+export function areTraitsIncompatible(traitA: string, traitB: string): boolean {
+  if (!traitA || !traitB) return false;
+  if (areTraitAliases(traitA, traitB)) return false;
+
+  const ka = normalizeTraitKey(traitA);
+  const kb = normalizeTraitKey(traitB);
+
+  // 1. Precomputed symmetric map
+  const mapA = SYMMETRIC_CONFLICT_MAP.get(ka);
+  if (mapA) {
+    for (const opp of mapA) {
+      if (areTraitAliases(opp, traitB) || normalizeTraitKey(opp) === kb) return true;
+    }
+  }
+  const mapB = SYMMETRIC_CONFLICT_MAP.get(kb);
+  if (mapB) {
+    for (const opp of mapB) {
+      if (areTraitAliases(opp, traitA) || normalizeTraitKey(opp) === ka) return true;
+    }
+  }
+
+  // 2. Dynamic / modded trait definitions (symmetric check on def.opposites)
+  const defA = getV17Trait(traitA);
+  const defB = getV17Trait(traitB);
+  if (defA?.opposites?.some((opp) => areTraitAliases(opp, traitB) || normalizeTraitKey(opp) === kb)) {
+    return true;
+  }
+  if (defB?.opposites?.some((opp) => areTraitAliases(opp, traitA) || normalizeTraitKey(opp) === ka)) {
+    return true;
+  }
+
+  // 3. Mutual-exclusion groups (e.g. Intellect tiers, Beauty tiers, Physique tiers, Education, Sight, Injury)
+  const groupsA = EXCLUSION_GROUP_BY_KEY.get(ka);
+  const groupsB = EXCLUSION_GROUP_BY_KEY.get(kb);
+  if (groupsA && groupsB) {
+    for (const ga of groupsA) {
+      if (groupsB.includes(ga)) return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Evaluates whether `candidateTrait` can coexist with `existingTraits` (and optional `gender`).
+ * Returns all conflicting traits and any traits that `candidateTrait.replaces` cleanly supersedes.
+ */
+export function evaluateTraitCompatibility(
+  existingTraits: readonly string[],
+  candidateTrait: string,
+  gender?: 'male' | 'female' | string
+): {
+  compatible: boolean;
+  alreadyOwned: boolean;
+  conflicts: string[];
+  replaces: string[];
+  reason?: string;
+} {
+  if (!candidateTrait) {
+    return { compatible: false, alreadyOwned: false, conflicts: [], replaces: [], reason: 'Empty trait name.' };
+  }
+
+  const candKey = normalizeTraitKey(candidateTrait);
+  if (gender) {
+    if (candKey === 'pregnant' && gender !== 'female') {
+      return { compatible: false, alreadyOwned: false, conflicts: [], replaces: [], reason: 'Only female characters can have the Pregnant trait.' };
+    }
+    if ((candKey === 'seductress' || candKey === 'matriarch') && gender !== 'female') {
+      return { compatible: false, alreadyOwned: false, conflicts: [], replaces: [], reason: `${candidateTrait} is a female-only trait.` };
+    }
+    if ((candKey === 'seducer' || candKey === 'patriarch') && gender !== 'male') {
+      return { compatible: false, alreadyOwned: false, conflicts: [], replaces: [], reason: `${candidateTrait} is a male-only trait.` };
+    }
+  }
+
+  const candDef = getV17Trait(candidateTrait);
+  const replacesSet = new Set((candDef?.replaces || []).map(normalizeTraitKey));
+  const candGroups = EXCLUSION_GROUP_BY_KEY.get(candKey) || [];
+  const isEducation = candGroups.includes('education');
+
+  let alreadyOwned = false;
+  const conflicts: string[] = [];
+  const replaces: string[] = [];
+
+  for (const existing of existingTraits) {
+    if (!existing) continue;
+    if (areTraitAliases(existing, candidateTrait)) {
+      alreadyOwned = true;
+      continue;
+    }
+    const existKey = normalizeTraitKey(existing);
+    if (replacesSet.has(existKey)) {
+      replaces.push(existing);
+      continue;
+    }
+    // Education upgrades / changes cleanly replace the previous education trait
+    if (isEducation && (EXCLUSION_GROUP_BY_KEY.get(existKey) || []).includes('education')) {
+      replaces.push(existing);
+      continue;
+    }
+    if (areTraitsIncompatible(existing, candidateTrait)) {
+      conflicts.push(existing);
+    }
+  }
+
+  if (alreadyOwned) {
+    return {
+      compatible: false,
+      alreadyOwned: true,
+      conflicts,
+      replaces,
+      reason: `Character already has trait "${candidateTrait}".`,
+    };
+  }
+  if (conflicts.length > 0) {
+    return {
+      compatible: false,
+      alreadyOwned: false,
+      conflicts,
+      replaces,
+      reason: `Incompatible with existing trait "${conflicts[0]}".`,
+    };
+  }
+
+  return { compatible: true, alreadyOwned: false, conflicts: [], replaces };
+}
+
+export function isTraitCompatibleWith(
+  existingTraits: readonly string[],
+  candidateTrait: string,
+  gender?: 'male' | 'female' | string
+): boolean {
+  const res = evaluateTraitCompatibility(existingTraits, candidateTrait, gender);
+  return res.compatible;
+}
+
+export function filterCompatibleTraits(
+  existingTraits: readonly string[],
+  candidates: readonly string[],
+  gender?: 'male' | 'female' | string
+): string[] {
+  return candidates.filter((c) => isTraitCompatibleWith(existingTraits, c, gender));
+}
+
+export function canAddTrait(
+  currentTraits: string[],
+  newTraitName: string,
+  gender?: 'male' | 'female' | string
+): {
+  valid: boolean;
+  conflict?: string;
   toRemove: string[];
 } {
   const newDef = getV17Trait(newTraitName);
@@ -1813,25 +3183,156 @@ export function canAddTrait(currentTraits: string[], newTraitName: string): {
     return { valid: false, conflict: `Trait "${newTraitName}" does not exist.`, toRemove: [] };
   }
 
-  const currentSet = new Set(currentTraits);
-  if (currentSet.has(newTraitName)) {
-    return { valid: false, conflict: `Character already has trait "${newTraitName}".`, toRemove: [] };
+  const evalRes = evaluateTraitCompatibility(currentTraits, newTraitName, gender);
+  if (!evalRes.compatible) {
+    return {
+      valid: false,
+      conflict: evalRes.reason || `Cannot add trait "${newTraitName}".`,
+      toRemove: [],
+    };
   }
 
-  for (const opp of newDef.opposites || []) {
-    if (currentSet.has(opp)) {
-      return { valid: false, conflict: `Incompatible with existing trait "${opp}".`, toRemove: [] };
+  return { valid: true, toRemove: evalRes.replaces };
+}
+
+/**
+ * Safely adds a trait to a character bucket while enforcing mutual compatibility across all
+ * trait categories (personality, congenital, health, commander, lifestyle, status, education, v17).
+ * If `replaceConflicts` is true, conflicting/superseded traits are removed before adding.
+ */
+export function grantCharacterTrait(
+  char: Character,
+  trait: string,
+  bucket: 'personalityTraits' | 'congenitalTraits' | 'physicalHealthTraits' | 'commanderTraits' | 'lifestyleTraits' | 'v17Traits',
+  options?: { replaceConflicts?: boolean; sync?: boolean }
+): { added: boolean; removed: string[]; reason?: string } {
+  const existingAll = collectAllCharacterTraits(char);
+  const evalRes = evaluateTraitCompatibility(existingAll, trait, char.gender);
+
+  if (evalRes.alreadyOwned) {
+    return { added: false, removed: [], reason: evalRes.reason };
+  }
+
+  if (!evalRes.compatible && !options?.replaceConflicts) {
+    return { added: false, removed: [], reason: evalRes.reason };
+  }
+
+  const toRemoveList = [...evalRes.replaces, ...(options?.replaceConflicts ? evalRes.conflicts : [])];
+  const removeKeys = new Set(toRemoveList.map(normalizeTraitKey));
+
+  const purge = (arr?: string[]) =>
+    (arr || []).filter((t) => !removeKeys.has(normalizeTraitKey(t)) && !toRemoveList.some((r) => areTraitAliases(r, t)));
+
+  if (toRemoveList.length > 0) {
+    char.personalityTraits = purge(char.personalityTraits);
+    char.congenitalTraits = purge(char.congenitalTraits);
+    char.physicalHealthTraits = purge(char.physicalHealthTraits);
+    char.commanderTraits = purge(char.commanderTraits);
+    char.lifestyleTraits = purge(char.lifestyleTraits);
+    char.v17Traits = purge(char.v17Traits);
+    if (char.statusTrait && (removeKeys.has(normalizeTraitKey(char.statusTrait)) || toRemoveList.some((r) => areTraitAliases(r, char.statusTrait!)))) {
+      char.statusTrait = undefined;
+    }
+    if (char.stressCopingMechanism && (removeKeys.has(normalizeTraitKey(char.stressCopingMechanism)) || toRemoveList.some((r) => areTraitAliases(r, char.stressCopingMechanism!)))) {
+      char.stressCopingMechanism = undefined;
     }
   }
 
-  const toRemove = (newDef.replaces || []).filter(id => currentSet.has(id));
-  return { valid: true, toRemove };
+  if (!char[bucket]) char[bucket] = [];
+  if (!char[bucket]!.some((t) => areTraitAliases(t, trait))) {
+    char[bucket]!.push(trait);
+  }
+  if (!char.v17Traits) char.v17Traits = [];
+  if (!char.v17Traits.some((t) => areTraitAliases(t, trait))) {
+    char.v17Traits.push(trait);
+  }
+
+  if (options?.sync !== false) {
+    syncCharacterTraits(char);
+  }
+
+  return { added: true, removed: toRemoveList };
+}
+
+/**
+ * Resolves any conflicting traits currently held on a character across all buckets.
+ * Preserves priority order: congenital -> personality -> status -> education -> health -> lifestyle -> commander -> v17.
+ */
+export function sanitizeCharacterTraits(char: Character): void {
+  const accepted: string[] = [];
+
+  const filterBucket = (arr: string[] | undefined): string[] => {
+    if (!arr || arr.length === 0) return [];
+    const kept: string[] = [];
+    for (const t of arr) {
+      if (!t) continue;
+      // Avoid duplicates inside same bucket
+      if (kept.some((k) => areTraitAliases(k, t))) continue;
+      // Avoid incompatible conflicts with higher-priority accepted traits
+      if (accepted.some((acc) => areTraitsIncompatible(acc, t))) continue;
+      // Enforce gender constraints
+      const key = normalizeTraitKey(t);
+      if (key === 'pregnant' && char.gender !== 'female') continue;
+      if ((key === 'seductress' || key === 'matriarch') && char.gender && char.gender !== 'female') continue;
+      if ((key === 'seducer' || key === 'patriarch') && char.gender && char.gender !== 'male') continue;
+      kept.push(t);
+      if (!accepted.some((acc) => areTraitAliases(acc, t))) {
+        accepted.push(t);
+      }
+    }
+    return kept;
+  };
+
+  char.congenitalTraits = filterBucket(char.congenitalTraits);
+  char.personalityTraits = filterBucket(char.personalityTraits);
+
+  if (char.statusTrait && accepted.some((acc) => areTraitsIncompatible(acc, char.statusTrait!))) {
+    char.statusTrait = undefined;
+  } else if (char.statusTrait) {
+    accepted.push(char.statusTrait);
+  }
+
+  if (char.educationTrait && accepted.some((acc) => areTraitsIncompatible(acc, char.educationTrait!))) {
+    // Keep educationTrait unless fundamentally impossible? No: e.g. Imbecile shouldn't have Mastermind Philosopher,
+    // wait - better to keep character's assigned educationTrait as authoritative if valid, so don't erase education unexpectedly;
+    // instead ensure later buckets respect it.
+    accepted.push(char.educationTrait);
+  } else if (char.educationTrait) {
+    accepted.push(char.educationTrait);
+  }
+
+  char.physicalHealthTraits = filterBucket(char.physicalHealthTraits);
+  char.lifestyleTraits = filterBucket(char.lifestyleTraits);
+  char.commanderTraits = filterBucket(char.commanderTraits);
+
+  if (char.stressCopingMechanism) {
+    const copingConflict =
+      (char.stressCopingMechanism === 'Isolation' && accepted.some((a) => areTraitsIncompatible(a, 'Reclusive'))) ||
+      (char.stressCopingMechanism === 'Violent Outbursts' && accepted.some((a) => areTraitsIncompatible(a, 'Wrathful') || normalizeTraitKey(a) === 'compassionate' || normalizeTraitKey(a) === 'forgiving')) ||
+      accepted.some((a) => areTraitsIncompatible(a, char.stressCopingMechanism!));
+    if (copingConflict) {
+      char.stressCopingMechanism = undefined;
+    }
+  }
+
+  char.v17Traits = filterBucket(char.v17Traits);
 }
 
 export function syncCharacterTraits(char: Character): void {
+  // 1. Sync pregnancy trait state cleanly before sanitizing
+  if (char.monthsPregnant !== undefined && char.monthsPregnant >= 0 && char.gender === 'female') {
+    if (!char.physicalHealthTraits) char.physicalHealthTraits = [];
+    if (!char.physicalHealthTraits.includes('Pregnant')) {
+      char.physicalHealthTraits.push('Pregnant');
+    }
+  }
+
+  // 2. Enforce strict non-conflict invariants across all trait arrays
+  sanitizeCharacterTraits(char);
+
   const combined = new Set<string>();
 
-  // 1. Ingest all separate trait sources
+  // 3. Ingest all sanitized trait sources
   (char.personalityTraits || []).forEach((t) => combined.add(t));
   (char.congenitalTraits || []).forEach((t) => combined.add(t));
   (char.physicalHealthTraits || []).forEach((t) => combined.add(t));
@@ -1841,16 +3342,7 @@ export function syncCharacterTraits(char: Character): void {
   if (char.statusTrait) combined.add(char.statusTrait);
   (char.v17Traits || []).forEach((t) => combined.add(t));
 
-  // 2. Sync pregnancy trait state cleanly
-  if (char.monthsPregnant !== undefined && char.monthsPregnant >= 0) {
-    combined.add('Pregnant');
-    if (!char.physicalHealthTraits) char.physicalHealthTraits = [];
-    if (!char.physicalHealthTraits.includes('Pregnant')) {
-      char.physicalHealthTraits.push('Pregnant');
-    }
-  }
-
-  // 3. Name-bridge differences between standard and grand strategy naming conventions
+  // 4. Name-bridge differences between standard and grand strategy naming conventions
   if (combined.has('Pure-Blooded') || combined.has('Pure-Blood')) combined.add('Blessed_Blood');
   if (combined.has('Legitimated Bastard')) combined.add('Legitimized_Bastard');
   if (combined.has('Disinherited Bastard')) combined.add('Bastard');
@@ -1859,6 +3351,6 @@ export function syncCharacterTraits(char: Character): void {
   if (combined.has('Blind')) combined.add('Blinded');
   if (combined.has('Melancholic')) combined.add('Depressed');
 
-  // 4. Assign the unified list back to v17Traits
+  // 5. Assign the unified list back to v17Traits
   char.v17Traits = Array.from(combined);
 }

@@ -10,6 +10,12 @@ import {
 } from '../types/world';
 import { computeHouseProfile } from './houseEngine';
 import { getRealmChanceryEfficiency } from './economyEngine';
+import {
+  computeCharacterInfluence,
+  getArchetypeBehavioralProfile,
+  getPrestigeRank,
+  getStatusTraitMechanics,
+} from './characterStandingEngine';
 
 export interface ReformMetadata {
   pillar:
@@ -343,13 +349,15 @@ function getCouncilVoters(world: WorldState, realmId?: string): Character[] {
   const living = (world.characters || []).filter((c) => c.isAlive && !c.isImprisoned && !c.isBanished);
   const realmChars = realmId ? living.filter((c) => c.realmId === realmId) : living;
   const pool = realmChars.length > 0 ? realmChars : living;
+  const realm = realmId ? world.realms?.find((r) => r.id === realmId) : undefined;
+  const excludeMonarchId = realm?.rulerId || world.monarchId;
 
   const councilRoles = new Set(['Chancellor', 'Marshal', 'Steward', 'Spymaster', 'Court Chaplain']);
-  const councilors = pool.filter((c) => councilRoles.has(c.role) && c.id !== world.monarchId);
+  const councilors = pool.filter((c) => councilRoles.has(c.role) && c.id !== excludeMonarchId);
 
   // Also include prominent regional vassals / guild leaders so legislative consensus requires coalition breadth
   const regionalMagnates = pool
-    .filter((c) => !councilRoles.has(c.role) && c.id !== world.monarchId && (c.role === 'Vassal Duke' || c.role === 'Vassal Count' || c.role === 'Lord Mayor'))
+    .filter((c) => !councilRoles.has(c.role) && c.id !== excludeMonarchId && (c.role === 'Vassal Duke' || c.role === 'Vassal Count' || c.role === 'Lord Mayor'))
     .sort((a, b) => (b.prestige || 0) - (a.prestige || 0))
     .slice(0, Math.max(2, 6 - councilors.length));
 
@@ -364,7 +372,7 @@ function getCouncilVoters(world: WorldState, realmId?: string): Character[] {
 
   // Fallback if small court
   if (combined.length === 0) {
-    return pool.filter((c) => c.id !== world.monarchId).slice(0, 5);
+    return pool.filter((c) => c.id !== excludeMonarchId).slice(0, 5);
   }
   return combined.slice(0, 7);
 }
@@ -500,6 +508,41 @@ export function evaluateBillVotes(world: WorldState, bill: CouncilBill): void {
       }
     }
 
+    // Archetype, Status Trait, and Prestige Alignment across all 11 AI Archetypes
+    const vArch = getArchetypeBehavioralProfile(v.aiArchetype);
+    const vStatus = getStatusTraitMechanics(v.statusTrait);
+    const monarchPrestige = getPrestigeRank(monarch?.prestige);
+    score += Math.round(monarchPrestige.diplomaticBonus * 0.45);
+
+    if (vArch.reformBias === 'education_merit' && (bill.targetKey === 'civicEducation' || bill.targetKey === 'civilService' || bill.targetKey === 'eGovernance')) {
+      score += 22;
+      reason = `${vArch.archetype} champions meritocratic & scholarly reform`;
+    } else if (vArch.reformBias === 'centralization' && bill.targetKey === 'authority' && (bill.proposedValue === 'High' || bill.proposedValue === 'Absolute')) {
+      score += 20;
+      reason = `${vArch.archetype} backs unified military command authority`;
+    } else if (
+      vArch.reformBias === 'oligarchy' &&
+      ((bill.targetKey === 'justice' && bill.proposedValue === 'Noble Immunity') ||
+        ((bill.targetKey === 'campaignFinance' || bill.targetKey === 'revolvingDoor') && !isAntiCorr))
+    ) {
+      score += 18;
+      reason = `${vArch.archetype} protects noble estate patronage & concessions`;
+    } else if (vArch.reformBias === 'appease' && (bill.targetKey === 'decentralization' || isAntiCorr)) {
+      score += 12;
+      reason = `${vArch.archetype} yields to broad faction consensus`;
+    } else if (vArch.reformBias === 'participatory' && (isDemReform || isAntiCorr)) {
+      score += 18;
+      reason = `${vArch.archetype} supports civic inclusion and fair charters`;
+    }
+
+    if (vStatus.traitName === 'Peasant Leader' && (isDemReform || bill.targetKey === 'participatoryBudgeting' || bill.targetKey === 'minorityProtection')) {
+      score += 24;
+      reason = 'Peasant Leader champions commons representation';
+    } else if (vStatus.traitName === 'Crown Heir' && bill.targetKey === 'authority' && bill.proposedValue === 'High') {
+      score += 14;
+      reason = 'Crown Heir safeguards future sovereign prerogative';
+    }
+
     if (v.role === 'Steward' || v.role === 'Lord Mayor') {
       if (bill.targetKey === 'eGovernance' || bill.targetKey === 'civilService' || bill.targetKey === 'participatoryBudgeting') {
         score += 18;
@@ -517,7 +560,6 @@ export function evaluateBillVotes(world: WorldState, bill: CouncilBill): void {
       if (score >= 0) reason = 'Convinced by successful local municipal pilot';
     }
     if (health.crisisCatalystMonths > 0 || bill.crisisCatalystApplied) {
-      bill.crisisCatalystApplied = true;
       score += 16;
       if (score >= 0 && isDemReform) reason = 'Pressured by public crisis catalyst window';
     }
@@ -537,16 +579,12 @@ export function evaluateBillVotes(world: WorldState, bill: CouncilBill): void {
       reason = 'Sworn to support via coalition diplomacy or favor';
     }
 
-    const vGravitas = calcGravitas(v);
-    // Under Proportional Representation, regional lords carry balanced weight; under traditional councils high-Gravitas magnates carry 2x-3x seats
+    const vInfluence = computeCharacterInfluence(v, world);
+    // Under Proportional Representation, regional lords carry balanced weight; under traditional councils high-Influence magnates carry 2x-4x seats
     const weight =
       ps.votingSystem === 'Proportional Representation'
         ? 1
-        : vGravitas >= 550
-        ? 3
-        : vGravitas >= 360 || v.role === 'Vassal Duke' || v.role === 'Chancellor'
-        ? 2
-        : 1;
+        : vInfluence.councilVoteWeight;
 
     votes.push({
       voterId: v.id,
@@ -922,6 +960,9 @@ export function stepGovernanceSystem(world: WorldState): void {
 
   // 4. Refresh pending bill tallies & health metrics
   for (const bill of world.pendingBills || []) {
+    if (catalystMonths > 0) {
+      bill.crisisCatalystApplied = true;
+    }
     evaluateBillVotes(world, bill);
   }
 

@@ -226,8 +226,26 @@ async function startServer() {
     const stratumUnrest = clampList(body.stratumUnrest, 8, 140);
     const activeWars = clampList(body.activeWars, 6, 180);
 
+    const advisorName = clampStr(body.advisorName, 80, 'Lord Privy Envoy');
+    const advisorRole = clampStr(body.advisorRole, 48, 'Privy Envoy');
+    const advisorTraits = clampList(body.advisorTraits, 10, 40);
+    const advisorArchetype = clampStr(body.advisorArchetype, 64, 'Pragmatic Statesman');
+    const advisorOpinion =
+      typeof body.advisorOpinion === 'number' && Number.isFinite(body.advisorOpinion)
+        ? Math.round(body.advisorOpinion)
+        : null;
+    const advisorGrudges = clampList(body.advisorGrudges, 5, 140);
+    const advisorPassions = clampList(body.advisorPassions, 3, 40);
+
     const prompt = [
-      `You are the Grand Royal Council Envoy of ${realmName} in Year ${year} AC addressing ${monarchName}.`,
+      `You are ${advisorName}, serving as ${advisorRole} of ${realmName} in Year ${year} AC, addressing ${monarchName}.`,
+      `Your Character Traits: ${advisorTraits.join(', ') || 'Pragmatic'}. AI Temperament: ${advisorArchetype}.`,
+      advisorPassions.length > 0 ? `Your Natural Skill Passions: ${advisorPassions.join(', ')}.` : '',
+      advisorOpinion !== null
+        ? `Your Personal Opinion of ${monarchName}: ${advisorOpinion >= 0 ? `+${advisorOpinion}` : advisorOpinion} (scale -100..+100).`
+        : '',
+      advisorGrudges.length > 0 ? `Active Grudges You Nurse: ${advisorGrudges.join(' | ')}.` : '',
+      `Voice Instruction: Speak unmistakably in character matching your office, traits, opinion, and grudges (e.g., Greedy Steward pushes tolls/taxes; Sadistic or bitter Spymaster drops veiled threats; Zealous Chaplain cites scripture; Brave Marshal urges decisive force).`,
       `Crown Treasury: ${Math.round(treasuryGold)}g.`,
       `Pending Council Bills: ${pendingBills.length > 0 ? pendingBills.join(' | ') : 'None'}.`,
       `Burg Market Bottlenecks & Shortages: ${marketShortages.length > 0 ? marketShortages.join(' | ') : 'Markets stable'}.`,
@@ -235,7 +253,9 @@ async function startServer() {
       `Active Wars & Fronts: ${activeWars.length > 0 ? activeWars.join(' | ') : 'Realm at peace'}.`,
       `Sovereign's Question: "${question}"`,
       `Respond concisely in character with sharp strategic counsel grounded strictly in the provided figures.`,
-    ].join('\n');
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     try {
       const result = await callGeminiWithRetry(async (ai) => {

@@ -93,6 +93,12 @@ export const UnitRecruitmentPanel: React.FC<UnitRecruitmentPanelProps> = ({
         </span>
       </div>
 
+      {(ruler.inspirationDiscountPct || 0) > 0 && (
+        <div className="px-2.5 py-1.5 rounded-lg text-[11px] bg-emerald-950/50 border border-emerald-700/50 text-emerald-200">
+          Master Armorer Inspiration active: -{ruler.inspirationDiscountPct}% gold cost on your next troop muster.
+        </div>
+      )}
+
       {notice && (
         <div
           className={`px-2.5 py-1.5 rounded-lg text-[11px] border ${
@@ -109,7 +115,9 @@ export const UnitRecruitmentPanel: React.FC<UnitRecruitmentPanelProps> = ({
         {NON_LEVY_CATEGORIES.map((cat) => {
           const def = REGIMENT_DEFINITIONS[cat];
           const cost = getUnitRecruitmentCost(cat, batchSize);
-          const canAfford = treasury >= cost.goldCost;
+          const discountPct = Math.max(0, Math.min(50, ruler.inspirationDiscountPct || 0));
+          const finalCost = Math.max(1, Math.round(cost.goldCost * (1 - discountPct / 100)));
+          const canAfford = treasury >= finalCost;
 
           return (
             <div
@@ -140,7 +148,7 @@ export const UnitRecruitmentPanel: React.FC<UnitRecruitmentPanelProps> = ({
                 }`}
               >
                 <Coins className="w-3 h-3 shrink-0" />
-                +{batchSize} ({cost.goldCost}g)
+                +{batchSize} ({finalCost}g{discountPct > 0 ? ` · -${discountPct}%` : ''})
               </button>
             </div>
           );

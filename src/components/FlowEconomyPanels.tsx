@@ -11,6 +11,7 @@ import {
   AlertTriangle,
   Users,
   ShieldAlert,
+  X,
 } from 'lucide-react';
 import { WorldState, Burg, Realm, Character } from '../types/world';
 import { SocialStratum } from '../types/economy';
@@ -31,6 +32,7 @@ interface FlowEconomyPanelsProps {
   selectedCharacter?: Character;
   onSelectBurg?: (burg: Burg) => void;
   onUpdateWorld?: (newWorld: WorldState) => void;
+  onClose?: () => void;
 }
 
 export function FlowEconomyPanels({
@@ -40,6 +42,7 @@ export function FlowEconomyPanels({
   selectedCharacter,
   onSelectBurg,
   onUpdateWorld,
+  onClose,
 }: FlowEconomyPanelsProps) {
   const [activeSubTab, setActiveSubTab] = useState<'treasury' | 'market' | 'strata'>('treasury');
   const [realmOverrideId, setRealmOverrideId] = useState<string | null>(null);
@@ -90,7 +93,17 @@ export function FlowEconomyPanels({
 
   if (world.realms.length === 0 || (!activeRealm && !activeChar)) {
     return (
-      <div className="flex h-full flex-col items-center justify-center bg-stone-900/95 p-6 text-center text-stone-400 space-y-2">
+      <div className="relative flex h-full flex-col items-center justify-center bg-stone-900/95 p-6 text-center text-stone-400 space-y-2">
+        {onClose && (
+          <button
+            type="button"
+            onClick={onClose}
+            className="absolute top-3 right-3 p-1.5 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 cursor-pointer"
+            title="Return to Atlas Inspector"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
         <Scale className="w-8 h-8 text-amber-500/60" />
         <div className="text-sm font-cinzel font-bold text-amber-200">No Markets Founded</div>
         <p className="text-xs text-stone-400 max-w-xs">
@@ -105,27 +118,40 @@ export function FlowEconomyPanels({
       {/* ================= HEADER & SUB-TABS ================= */}
       <div className="border-b border-white/[0.08] bg-stone-950/80 p-4 pb-0">
         <div className="mb-3 flex items-center justify-between gap-2">
-          <h2 className="flex items-center gap-2 font-serif text-base font-bold text-amber-200">
-            <Scale className="h-4 w-4 text-amber-400" /> Bourse & Living Economy
+          <h2 className="flex items-center gap-2 font-serif text-base font-bold text-amber-200 min-w-0 truncate">
+            <Scale className="h-4 w-4 text-amber-400 shrink-0" />
+            <span className="truncate">Bourse & Living Economy</span>
           </h2>
-          {world.realms.length > 1 && activeRealm && (
-            <select
-              aria-label="Inspect Realm Economy"
-              value={activeRealm.id}
-              onChange={(e) => {
-                setRealmOverrideId(e.target.value);
-                const rBurg = world.burgs?.find((b) => b.stateId === e.target.value && b.isCapital) || world.burgs?.find((b) => b.stateId === e.target.value);
-                if (rBurg && onSelectBurg) onSelectBurg(rBurg);
-              }}
-              className="rounded-md border border-white/[0.08] bg-stone-900 px-2 py-1 text-xs text-amber-200 max-w-[150px] truncate cursor-pointer focus:outline-none focus:border-amber-500"
-            >
-              {world.realms.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.name}
-                </option>
-              ))}
-            </select>
-          )}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {world.realms.length > 1 && activeRealm && (
+              <select
+                aria-label="Inspect Realm Economy"
+                value={activeRealm.id}
+                onChange={(e) => {
+                  setRealmOverrideId(e.target.value);
+                  const rBurg = world.burgs?.find((b) => b.stateId === e.target.value && b.isCapital) || world.burgs?.find((b) => b.stateId === e.target.value);
+                  if (rBurg && onSelectBurg) onSelectBurg(rBurg);
+                }}
+                className="rounded-md border border-white/[0.08] bg-stone-900 px-2 py-1 text-xs text-amber-200 max-w-[140px] truncate cursor-pointer focus:outline-none focus:border-amber-500"
+              >
+                {world.realms.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name}
+                  </option>
+                ))}
+              </select>
+            )}
+            {onClose && (
+              <button
+                type="button"
+                onClick={onClose}
+                className="p-1.5 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 cursor-pointer shrink-0"
+                title="Return to Atlas Inspector"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
         </div>
         <div className="flex gap-5 overflow-x-auto no-scrollbar">
           <button

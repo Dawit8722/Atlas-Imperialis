@@ -28,6 +28,7 @@ import {
   PenTool,
   Navigation,
   Anchor,
+  Dices,
 } from 'lucide-react';
 import {
   WorldState,
@@ -95,6 +96,13 @@ export interface BuilderPaletteProps {
   onCancelDraftRoute: () => void;
   onDeleteTradeRoute: (routeId: string) => void;
   onRegenerateRoutes: (scope: 'all' | 'overland' | 'maritime') => void;
+  onResimulateEnvironment?: (patch: {
+    seaLevel?: number;
+    raininess?: number;
+    windAngleDeg?: number;
+  }) => void;
+  onBeginEnvironmentAdjust?: () => void;
+  onRandomizeAllHeraldry?: () => void;
 }
 
 const BURG_TYPES: Burg['type'][] = [
@@ -183,8 +191,13 @@ export const BuilderPalette: React.FC<BuilderPaletteProps> = ({
   onCancelDraftRoute,
   onDeleteTradeRoute,
   onRegenerateRoutes,
+  onResimulateEnvironment,
+  onBeginEnvironmentAdjust,
+  onRandomizeAllHeraldry,
 }) => {
-  const [isCollapsed, setIsCollapsed] = useState(false);
+  const [isCollapsed, setIsCollapsed] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false
+  );
   const [editingPinId, setEditingPinId] = useState<string | null>(null);
   const [editingPinLabel, setEditingPinLabel] = useState('');
 
@@ -335,22 +348,28 @@ export const BuilderPalette: React.FC<BuilderPaletteProps> = ({
   };
 
   return (
-    <aside className="z-10 w-64 shrink-0 border-r border-stone-800 bg-stone-950/95 flex flex-col h-full overflow-hidden text-stone-200">
-      {/* Header */}
-      <div className="px-3.5 py-2.5 border-b border-stone-800 flex items-center justify-between bg-stone-900/70">
-        <div>
-          <div className="font-cinzel text-xs font-bold text-amber-200">World Builder</div>
-          <div className="text-[10px] text-stone-400">Cartography &amp; Placement</div>
+    <>
+      {/* Mobile backdrop when drawer is open */}
+      <div
+        className="fixed inset-0 z-30 bg-black/60 md:hidden"
+        onClick={() => setIsCollapsed(true)}
+      />
+      <aside className="absolute inset-y-0 left-0 z-40 w-[85vw] max-w-[272px] md:static md:z-10 md:w-64 shrink-0 border-r border-stone-800 bg-stone-950/95 flex flex-col h-full overflow-hidden text-stone-200 shadow-2xl md:shadow-none">
+        {/* Header */}
+        <div className="px-3.5 py-2.5 border-b border-stone-800 flex items-center justify-between bg-stone-900/70">
+          <div>
+            <div className="font-cinzel text-xs font-bold text-amber-200">World Builder</div>
+            <div className="text-[10px] text-stone-400">Cartography &amp; Placement</div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setIsCollapsed(true)}
+            title="Collapse Builder Palette"
+            className="p-1.5 rounded-md text-stone-400 hover:text-white hover:bg-stone-800 cursor-pointer"
+          >
+            <ChevronLeft className="w-4 h-4" />
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={() => setIsCollapsed(true)}
-          title="Collapse Builder Palette"
-          className="p-1 rounded-md text-stone-400 hover:text-white hover:bg-stone-800 cursor-pointer"
-        >
-          <ChevronLeft className="w-4 h-4" />
-        </button>
-      </div>
 
       {/* Scrollable Body */}
       <div className="flex-1 overflow-y-auto p-3 space-y-4">
@@ -379,6 +398,19 @@ export const BuilderPalette: React.FC<BuilderPaletteProps> = ({
             <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" />
             <span>Auto-Populate Terrain</span>
           </button>
+
+          {onRandomizeAllHeraldry && (
+            <button
+              type="button"
+              onClick={onRandomizeAllHeraldry}
+              disabled={world.realms.length === 0}
+              title="Generate fresh coats of arms for all realms, dynasties, counties & cities"
+              className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-stone-900 hover:bg-stone-800 disabled:opacity-40 disabled:cursor-not-allowed border border-stone-700 text-xs font-semibold text-amber-200 cursor-pointer whitespace-nowrap"
+            >
+              <Dices className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span>Randomize All Heraldry</span>
+            </button>
+          )}
 
           <div className="grid grid-cols-3 gap-1 pt-0.5">
             <button
@@ -853,6 +885,67 @@ export const BuilderPalette: React.FC<BuilderPaletteProps> = ({
           </div>
         )}
 
+        {/* Environment & Climate Simulation */}
+        {onResimulateEnvironment && (
+          <div className="p-2.5 rounded-xl bg-stone-900/70 border border-stone-800 space-y-2.5">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-sky-300">
+              Climate &amp; Sea Level
+            </div>
+            <div className="space-y-1">
+              <div className="flex justify-between text-[10px]">
+                <span className="text-stone-400">Sea Level</span>
+                <span className="font-mono text-sky-300 tabular-nums">{seaLevel.toFixed(2)}</span>
+              </div>
+              <input
+                type="range"
+                min={0.15}
+                max={0.48}
+                step={0.01}
+                value={seaLevel}
+                onPointerDown={() => onBeginEnvironmentAdjust?.()}
+                onChange={(e) => onResimulateEnvironment({ seaLevel: Number(e.target.value) })}
+                className="w-full accent-sky-500"
+              />
+            </div>
+            <div className="space-y-1">
+              <div className="flex justify-between text-[10px]">
+                <span className="text-stone-400">Rainfall</span>
+                <span className="font-mono text-emerald-300 tabular-nums">
+                  {Math.round((world.settings.terrainSim?.raininess ?? 0.65) * 100)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.2}
+                max={1.2}
+                step={0.05}
+                value={world.settings.terrainSim?.raininess ?? 0.65}
+                onPointerDown={() => onBeginEnvironmentAdjust?.()}
+                onChange={(e) => onResimulateEnvironment({ raininess: Number(e.target.value) })}
+                className="w-full accent-emerald-500"
+              />
+            </div>
+            <div className="space-y-1">
+              <div className="flex justify-between text-[10px]">
+                <span className="text-stone-400">Prevailing Wind</span>
+                <span className="font-mono text-amber-200 tabular-nums">
+                  {Math.round(world.settings.terrainSim?.windAngleDeg ?? 45)}°
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={355}
+                step={5}
+                value={world.settings.terrainSim?.windAngleDeg ?? 45}
+                onPointerDown={() => onBeginEnvironmentAdjust?.()}
+                onChange={(e) => onResimulateEnvironment({ windAngleDeg: Number(e.target.value) })}
+                className="w-full accent-amber-500"
+              />
+            </div>
+          </div>
+        )}
+
         {/* River Pen Panel */}
         {(brushMode === 'draw_river' || (world.customRivers?.length || 0) > 0) && (
           <div className="p-2.5 rounded-xl bg-sky-950/25 border border-sky-800/45 space-y-2">
@@ -1099,5 +1192,6 @@ export const BuilderPalette: React.FC<BuilderPaletteProps> = ({
         )}
       </div>
     </aside>
+    </>
   );
 };

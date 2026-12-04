@@ -3,6 +3,7 @@ import { WorldState, Realm, Burg, County, Character, Army } from '../types/world
 import { COMMODITIES, CommodityType } from '../engine/economyEngine';
 import { getAllHouseProfiles } from '../engine/houseEngine';
 import { formatCharacterRoleLabel } from '../engine/fantasyTables';
+import { formatHouseDisplayName } from '../engine/namingEngine';
 import {
   Search,
   Crown,
@@ -123,14 +124,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     // 3. Characters / Dramatis Personae
     for (const char of world.characters) {
       const realm = world.realms.find((r) => r.id === char.realmId);
+      const houseDisp = formatHouseDisplayName(char.houseName, char.isNobleHouse);
+      const isCommoner = houseDisp === 'Commoner';
       list.push({
         id: `char_${char.id}`,
         type: 'character',
-        title: `${char.name} ${char.houseName ? `of House ${char.houseName}` : ''}`,
-        subtitle: `${formatCharacterRoleLabel(char, world)} · ${char.title || 'Noble'} · ${realm?.name || 'Wanderer'} · Age ${char.age}`,
-        badge: 'Noble',
-        badgeColor: 'bg-purple-950/80 text-purple-300 border-purple-800/60',
-        icon: <User className="w-4 h-4 text-purple-400" />,
+        title: isCommoner ? `${char.name} (${houseDisp})` : `${char.name} of ${houseDisp}`,
+        subtitle: `${formatCharacterRoleLabel(char, world)} · ${char.title || (isCommoner ? 'Commoner' : 'Noble')} · ${realm?.name || 'Wanderer'} · Age ${char.age}`,
+        badge: isCommoner ? 'Commoner' : 'Noble',
+        badgeColor: isCommoner
+          ? 'bg-stone-800/80 text-stone-300 border-stone-600/60'
+          : 'bg-purple-950/80 text-purple-300 border-purple-800/60',
+        icon: <User className={`w-4 h-4 ${isCommoner ? 'text-stone-400' : 'text-purple-400'}`} />,
         data: char,
       });
     }
@@ -374,7 +379,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               <span>↵ Select</span>
               <span>Esc Close</span>
             </div>
-            <span className="text-amber-500/80">RealmSmith Universal Spotlight</span>
+            <span className="text-amber-500/80">Atlas Imperialis Universal Spotlight</span>
           </div>
         </motion.div>
       </div>

@@ -15,6 +15,8 @@ import {
 
 interface TimelineBarProps {
   currentYear: number;
+  currentMonth?: number;
+  monthProgress?: number;
   currentSeason?: Season;
   onCycleSeason?: () => void;
   onAdvanceYears: (years: number) => void;
@@ -24,6 +26,8 @@ interface TimelineBarProps {
   onTriggerCourtEvent?: () => void;
   isPlaying?: boolean;
   onTogglePlay?: () => void;
+  simSpeed?: number;
+  onChangeSimSpeed?: (speed: number) => void;
   isBuilderMode?: boolean;
 }
 
@@ -37,8 +41,27 @@ const SEASON_META: Record<
   Winter: { Icon: Snowflake, colorClass: 'text-sky-300' },
 };
 
+const MONTH_PHASE_LABELS = [
+  'Early Spring',
+  'High Spring',
+  'Late Spring',
+  'Early Summer',
+  'High Summer',
+  'Late Summer',
+  'Early Autumn',
+  'High Autumn',
+  'Late Autumn',
+  'Early Winter',
+  'Deep Winter',
+  'Late Winter',
+];
+
+const SIM_SPEED_OPTIONS = [0.5, 1, 2, 4] as const;
+
 export const TimelineBar: React.FC<TimelineBarProps> = ({
   currentYear,
+  currentMonth = 1,
+  monthProgress = 0,
   currentSeason = 'Spring',
   onCycleSeason,
   onAdvanceYears,
@@ -48,18 +71,23 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
   onTriggerCourtEvent,
   isPlaying = false,
   onTogglePlay,
+  simSpeed = 1,
+  onChangeSimSpeed,
   isBuilderMode = false,
 }) => {
   const latestEvent = recentEvents[0];
   const lockedTitle = 'Switch to Simulator Mode to advance time';
   const seasonMeta = SEASON_META[currentSeason] || SEASON_META.Spring;
   const SeasonIcon = seasonMeta.Icon;
+  const monthIndex = Math.max(0, ((currentMonth || 1) - 1) % 12);
+  const monthLabel = MONTH_PHASE_LABELS[monthIndex] || currentSeason;
+  const pct = Math.max(0, Math.min(100, Math.round((monthProgress || 0) * 100)));
 
   return (
-    <footer className="h-11 w-full bg-stone-950/95 backdrop-blur-xl border-t border-white/[0.08] px-4 sm:px-5 flex items-center justify-between gap-4 text-xs select-none z-30">
-      {/* Date, Season & Time Progression */}
-      <div className="flex items-center gap-3 shrink-0">
-        <div className="flex items-center gap-2 font-cinzel text-amber-100 font-semibold tracking-wide whitespace-nowrap">
+    <footer className="h-11 w-full bg-stone-950/95 backdrop-blur-xl border-t border-white/[0.08] px-2.5 sm:px-5 flex items-center justify-between gap-2.5 sm:gap-4 text-xs select-none z-30 overflow-x-auto no-scrollbar">
+      {/* Date, Month Progress & Time Progression */}
+      <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+        <div className="relative flex items-center gap-1.5 sm:gap-2 font-cinzel text-amber-100 font-semibold tracking-wide whitespace-nowrap py-1">
           <History className="w-3.5 h-3.5 text-amber-400 shrink-0" />
           <span className="tabular-nums">Year {currentYear}</span>
           {onCycleSeason && (
@@ -68,14 +96,25 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
               <button
                 type="button"
                 onClick={onCycleSeason}
-                title="Click to cycle season"
-                className="inline-flex items-center gap-1.5 font-sans text-xs font-medium text-stone-300 hover:text-amber-200 transition-colors cursor-pointer whitespace-nowrap"
+                title="Click to advance to next season"
+                className="inline-flex items-center gap-1 font-sans text-xs font-medium text-stone-200 hover:text-amber-200 transition-colors cursor-pointer whitespace-nowrap"
               >
                 <SeasonIcon className={`w-3.5 h-3.5 shrink-0 ${seasonMeta.colorClass}`} />
-                <span>{currentSeason}</span>
+                <span>{monthLabel}</span>
+                <span className="hidden sm:inline font-mono text-[10px] text-stone-400 tabular-nums">
+                  ({monthIndex + 1}/12)
+                </span>
               </button>
             </>
           )}
+          <div className="absolute bottom-0 left-0 right-0 h-[2px] rounded-full bg-stone-800/80 overflow-hidden">
+            <div
+              className={`h-full transition-[width] duration-75 ${
+                isPlaying && !isBuilderMode ? 'bg-amber-400' : 'bg-stone-500/70'
+              }`}
+              style={{ width: `${pct}%` }}
+            />
+          </div>
         </div>
 
         <div className="w-px h-4 bg-stone-800" />
@@ -93,7 +132,13 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
                   ? 'bg-amber-600 text-white cursor-pointer'
                   : 'text-stone-300 hover:bg-stone-800 hover:text-white cursor-pointer'
               }`}
-              title={isBuilderMode ? lockedTitle : isPlaying ? 'Pause Timeline' : 'Auto-advance Timeline'}
+              title={
+                isBuilderMode
+                  ? lockedTitle
+                  : isPlaying
+                  ? 'Pause Timeline (Space)'
+                  : 'Auto-advance Timeline (Space)'
+              }
             >
               {isPlaying && !isBuilderMode ? (
                 <Pause className="w-3.5 h-3.5" />
@@ -101,6 +146,35 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
                 <Play className="w-3.5 h-3.5" />
               )}
             </button>
+          )}
+
+          {onChangeSimSpeed && (
+            <div
+              className={`hidden sm:flex items-center rounded-md border p-0.5 ${
+                isBuilderMode
+                  ? 'border-stone-800/60 bg-stone-900/30 opacity-50'
+                  : 'border-white/[0.08] bg-stone-900/80'
+              }`}
+              title="Simulation Clock Speed"
+            >
+              {SIM_SPEED_OPTIONS.map((spd) => (
+                <button
+                  key={spd}
+                  type="button"
+                  disabled={isBuilderMode}
+                  onClick={() => !isBuilderMode && onChangeSimSpeed(spd)}
+                  className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-medium transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                    isBuilderMode
+                      ? 'text-stone-600 cursor-not-allowed'
+                      : simSpeed === spd
+                      ? 'bg-amber-600/30 text-amber-200 border border-amber-500/40 cursor-pointer'
+                      : 'text-stone-400 hover:text-stone-200 cursor-pointer border border-transparent'
+                  }`}
+                >
+                  {spd}×
+                </button>
+              ))}
+            </div>
           )}
 
           {onAdvanceMonths && (

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { X, Sparkles, Check, Shuffle, Wand2 } from 'lucide-react';
 import {
   ALL_TINCTURES,
@@ -122,7 +123,7 @@ function resolveInitialConfig(target: HeraldryEditTarget | null, world: WorldSta
       if (ch?.coatOfArms?.config) return cloneHeraldryConfig(ch.coatOfArms.config);
     }
   }
-  return cloneHeraldryConfig(generateHeraldry(target?.label || 'RealmSmith').config);
+  return cloneHeraldryConfig(generateHeraldry(target?.label || 'Atlas Imperialis').config);
 }
 
 export const HeraldryStudioModal: React.FC<HeraldryStudioModalProps> = ({
@@ -142,7 +143,7 @@ export const HeraldryStudioModal: React.FC<HeraldryStudioModalProps> = ({
     setConfig(init);
     setBlazonInput('');
     setParseFeedback(null);
-  }, [isOpen, target?.id, target?.kind]);
+  }, [isOpen, target?.id, target?.kind, target?.label, target?.initialCoatOfArms]);
 
   const previewResult = useMemo(() => renderHeraldry(config, { width: 180, height: 216 }), [config]);
   const previewCoa = useMemo(() => configToCoatOfArmsData(previewResult), [previewResult]);
@@ -187,24 +188,24 @@ export const HeraldryStudioModal: React.FC<HeraldryStudioModalProps> = ({
 
   const currentCadency = config.cadency?.[0];
 
-  return (
+  const modalNode = (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 backdrop-blur-sm p-2 sm:p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-4xl max-h-[88vh] bg-stone-950 border border-stone-700/80 rounded-xl shadow-2xl flex flex-col overflow-hidden text-stone-100"
+        className="w-full max-w-4xl max-h-[94vh] sm:max-h-[88vh] bg-stone-950 border border-stone-700/80 rounded-xl shadow-2xl flex flex-col overflow-hidden text-stone-100"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-stone-800 bg-stone-900/90">
+        <div className="flex items-center justify-between px-4 sm:px-5 py-3 border-b border-stone-800 bg-stone-900/90 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
             <div className="min-w-0">
               <h2 className="text-sm font-bold tracking-wide text-amber-200 truncate">
                 Heraldry &amp; Blazon Studio · {target.label}
               </h2>
-              <p className="text-[11px] text-stone-400">
+              <p className="hidden sm:block text-[11px] text-stone-400">
                 Design field partitions, ordinaries, vector charges, cadency marks, or parse classic blazon text
               </p>
             </div>
@@ -212,22 +213,22 @@ export const HeraldryStudioModal: React.FC<HeraldryStudioModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 cursor-pointer"
+            className="p-1.5 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 cursor-pointer shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Body */}
-        <div className="flex-1 grid grid-cols-1 md:grid-cols-[280px_1fr] min-h-0 overflow-hidden">
+        <div className="flex-1 flex flex-col md:grid md:grid-cols-[280px_1fr] min-h-0 overflow-y-auto md:overflow-hidden">
           {/* Left Preview + Blazon */}
-          <div className="border-b md:border-b-0 md:border-r border-stone-800 bg-stone-900/40 p-5 flex flex-col items-center gap-4 overflow-y-auto">
-            <div className="p-4 rounded-xl bg-stone-950/90 border border-stone-800 flex items-center justify-center w-full">
+          <div className="border-b md:border-b-0 md:border-r border-stone-800 bg-stone-900/40 p-4 sm:p-5 flex flex-col items-center gap-3 sm:gap-4 md:overflow-y-auto shrink-0">
+            <div className="p-3 sm:p-4 rounded-xl bg-stone-950/90 border border-stone-800 flex items-center justify-center w-full">
               <HeraldryShield
                 coatOfArms={previewCoa}
                 shape={config.shape}
-                width={176}
-                height={212}
+                width={152}
+                height={184}
                 showTooltip={false}
               />
             </div>
@@ -286,7 +287,7 @@ export const HeraldryStudioModal: React.FC<HeraldryStudioModalProps> = ({
           </div>
 
           {/* Right Form Controls */}
-          <div className="p-5 overflow-y-auto space-y-5 text-xs">
+          <div className="p-4 sm:p-5 md:overflow-y-auto space-y-5 text-xs">
             {/* 1. Escutcheon & Field */}
             <section className="space-y-3">
               <h3 className="text-[11px] font-bold uppercase tracking-wider text-amber-300 border-b border-stone-800 pb-1">
@@ -642,11 +643,11 @@ export const HeraldryStudioModal: React.FC<HeraldryStudioModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between px-5 py-3 border-t border-stone-800 bg-stone-900/90">
-          <span className="text-[11px] text-stone-400">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-5 py-3 border-t border-stone-800 bg-stone-900/90 shrink-0">
+          <span className="hidden sm:inline text-[11px] text-stone-400">
             Saving syncs banners across royal dynasties, vassal fiefs, and army standards.
           </span>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 ml-auto">
             <button
               type="button"
               onClick={onClose}
@@ -670,4 +671,6 @@ export const HeraldryStudioModal: React.FC<HeraldryStudioModalProps> = ({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
 };

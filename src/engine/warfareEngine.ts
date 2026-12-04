@@ -7,6 +7,7 @@ import {
   Burg,
 } from '../types/world';
 import { pickContextualDeathCause } from './deathAndJusticeEngine';
+import { CRIME_BY_ID, createCrimeRecord } from './crimeCatalog';
 import { applyWarDevastationToBurg } from './settlementDevelopmentEngine';
 import type { CommodityType } from '../types/economy';
 import {
@@ -20,6 +21,7 @@ import {
   ActiveWar,
   SiegePhase,
   WarBattleRecord,
+  RecentBattleMarker,
   ArmyConductPolicy,
   WarConductOutcomeTier,
 } from '../types/warfare';
@@ -35,8 +37,17 @@ import {
   setRealmTruce,
 } from './feudalEngine';
 import { computeArmyMarchPath, reverseArmyWaypoints } from './armyPathfinding';
-import { pickSmartBattleTactic, evaluateBattleStrategy } from './battleStrategy';
+import {
+  pickSmartBattleTactic,
+  evaluateCommanderWarfareProfile,
+  getActiveArmyCommander,
+  resolveBattleRoundWithDice,
+  resolvePostBattleCharacterEvolution,
+} from './battleStrategy';
+import { getPrestigeRank, getStatusTraitMechanics } from './characterStandingEngine';
 import { globalModRegistry } from './modSystem/registryManager';
+import { collectAllCharacterTraits, grantCharacterTrait } from './v17TraitDB';
+import { recordCharacterMemory, maybeAwardEpithet } from './personalityEngine';
 
 export function getActiveRegimentDefinitions(): Record<string, RegimentDefinition> {
   const reg = globalModRegistry.getRegistry<RegimentDefinition & { id: string }>('units');
@@ -112,7 +123,7 @@ export const REGIMENT_DEFINITIONS: Record<UnitCategory, RegimentDefinition> = {
     recruitCostPer100: 40,
     upkeepGold: 3.5,
     upkeepGoldPer100: 3.5,
-    equipmentInputsPer100: { Iron: 3, Leather: 2 },
+    equipmentInputsPer100: { Iron: 3, 'Tanned Leather': 2 },
     siegeProgressPerMonth: 3,
   },
   Ranged: {
@@ -199,7 +210,7 @@ export function getUnitRecruitmentCost(category: UnitCategory, menCount: number)
   per100Gold: number;
   per100Upkeep: number;
 } {
-  const def = REGIMENT_DEFINITIONS[category] || REGIMENT_DEFINITIONS.Infantry;
+  const def = getActiveRegimentDefinition(category);
   const units = Math.max(1, menCount) / 100;
   return {
     goldCost: Math.round(def.recruitCostPer100 * units),
@@ -219,22 +230,30 @@ export function recruitNonLevyTroops(
   if (!ruler) return { success: false, message: 'Ruler not found.' };
 
   const count = Math.max(100, Math.round(menCount / 100) * 100);
-  const cost = getUnitRecruitmentCost(category, count);
+  const rawCost = getUnitRecruitmentCost(category, count);
+  const discountPct = Math.max(0, Math.min(50, ruler.inspirationDiscountPct || 0));
+  const finalGoldCost = Math.max(
+    1,
+    Math.round(rawCost.goldCost * (1 - discountPct / 100))
+  );
   const realm = world.realms?.find((r) => r.rulerId === ruler.id || (ruler.role === 'Monarch' && r.id === ruler.realmId));
   const useCrownFisc = Boolean(realm);
   const treasury = Math.max(0, useCrownFisc ? (realm!.treasury ?? 0) : (ruler.treasury || 0));
 
-  if (treasury < cost.goldCost) {
+  if (treasury < finalGoldCost) {
     return {
       success: false,
-      message: `Insufficient ${useCrownFisc ? 'Crown Fisc' : 'treasury'}: raising ${count} ${category} costs ${cost.goldCost}g (${cost.per100Gold}g / 100 men), but ${useCrownFisc ? realm!.name : ruler.name} holds ${Math.round(treasury)}g.`,
+      message: `Insufficient ${useCrownFisc ? 'Crown Fisc' : 'treasury'}: raising ${count} ${category} costs ${finalGoldCost}g (${rawCost.per100Gold}g / 100 men), but ${useCrownFisc ? realm!.name : ruler.name} holds ${Math.round(treasury)}g.`,
     };
   }
 
   if (useCrownFisc && realm) {
-    realm.treasury = Math.round((treasury - cost.goldCost) * 10) / 10;
+    realm.treasury = Math.round((treasury - finalGoldCost) * 10) / 10;
   } else {
-    ruler.treasury = Math.round((treasury - cost.goldCost) * 10) / 10;
+    ruler.treasury = Math.round((treasury - finalGoldCost) * 10) / 10;
+  }
+  if (discountPct > 0) {
+    ruler.inspirationDiscountPct = 0;
   }
   ruler.menAtArms = (ruler.menAtArms || 0) + count;
 
@@ -250,7 +269,7 @@ export function recruitNonLevyTroops(
       existingReg.count += count;
       existingReg.maxCount += count;
     } else {
-      const def = REGIMENT_DEFINITIONS[category];
+      const def = getActiveRegimentDefinition(category);
       activeArmy.regiments.push({
         id: generateUniqueId('reg'),
         category,
@@ -265,8 +284,8 @@ export function recruitNonLevyTroops(
 
   return {
     success: true,
-    goldSpent: cost.goldCost,
-    message: `Raised ${count} ${category} for ${cost.goldCost}g (${cost.per100Gold}g per 100 men; +${cost.monthlyUpkeep}g/mo upkeep).`,
+    goldSpent: finalGoldCost,
+    message: `Raised ${count} ${category} for ${finalGoldCost}g${discountPct > 0 ? ` (-${discountPct}% Inspiration Charter)` : ''} (${rawCost.per100Gold}g per 100 men; +${rawCost.monthlyUpkeep}g/mo upkeep).`,
   };
 }
 
@@ -322,26 +341,49 @@ export function hireMercenaryCompany(
   if (!company) return { success: false, message: 'Mercenary company not found.' };
 
   const realm = world.realms?.find((r) => r.rulerId === ruler.id || (ruler.role === 'Monarch' && r.id === ruler.realmId));
+  const alreadyHiredThisYear = (world.history || []).some(
+    (h) =>
+      h.year === world.currentYear &&
+      h.title === `Mercenaries Hired: ${company.name}` &&
+      (h.primaryActorId === ruler.id || (realm && h.realmId === realm.id))
+  );
+  if (alreadyHiredThisYear) {
+    return {
+      success: false,
+      message: `${company.name} is already under contract for Year ${world.currentYear} AC.`,
+    };
+  }
+
+  const prestigeRank = getPrestigeRank(ruler.prestige);
+  const effectiveCost = Math.max(
+    40,
+    Math.round(company.goldCost * (1 - prestigeRank.mercenaryDiscountPct / 100))
+  );
+
   const useCrownFisc = Boolean(realm);
   const treasury = Math.max(0, useCrownFisc ? (realm!.treasury ?? 0) : (ruler.treasury || 0));
 
-  if (treasury < company.goldCost) {
+  if (treasury < effectiveCost) {
     return {
       success: false,
-      message: `Insufficient ${useCrownFisc ? 'Crown Fisc' : 'treasury'}: chartering ${company.name} costs ${company.goldCost}g (Available: ${Math.round(treasury)}g).`,
+      message: `Insufficient ${useCrownFisc ? 'Crown Fisc' : 'treasury'}: chartering ${company.name} costs ${effectiveCost}g (Available: ${Math.round(treasury)}g).`,
     };
   }
 
   if (useCrownFisc && realm) {
-    realm.treasury = Math.round((treasury - company.goldCost) * 10) / 10;
+    realm.treasury = Math.round((treasury - effectiveCost) * 10) / 10;
   } else {
-    ruler.treasury = Math.round((treasury - company.goldCost) * 10) / 10;
+    ruler.treasury = Math.round((treasury - effectiveCost) * 10) / 10;
   }
   ruler.menAtArms = (ruler.menAtArms || 0) + company.troops;
 
-  const activeArmy = (world.armies || []).find(
-    (a) => !a.isReturning && !a.isGarrison && (a.attackerId === ruler.id || a.commanderId === ruler.id)
-  );
+  const activeArmy =
+    (world.armies || []).find(
+      (a) => !a.isReturning && !a.isGarrison && (a.attackerId === ruler.id || a.commanderId === ruler.id)
+    ) ||
+    (realm
+      ? (world.armies || []).find((a) => !a.isReturning && !a.isGarrison && a.realmId === realm.id)
+      : undefined);
   if (activeArmy) {
     activeArmy.strength += company.troops;
     if (!activeArmy.regiments) activeArmy.regiments = [];
@@ -362,15 +404,15 @@ export function hireMercenaryCompany(
     year: world.currentYear,
     title: `Mercenaries Hired: ${company.name}`,
     category: 'War & Conquest',
-    description: `${ruler.name} contracted the ${company.name} (+${company.troops} ${company.category}) for ${company.goldCost}g.`,
+    description: `${ruler.name} contracted the ${company.name} (+${company.troops} ${company.category}) for ${effectiveCost}g${prestigeRank.mercenaryDiscountPct > 0 ? ` (${prestigeRank.rank} -${prestigeRank.mercenaryDiscountPct}%)` : ''}.`,
     primaryActorId: ruler.id,
     realmId: ruler.realmId,
   });
 
   return {
     success: true,
-    goldSpent: company.goldCost,
-    message: `Chartered ${company.name} (+${company.troops} ${company.category}) for ${company.goldCost}g!`,
+    goldSpent: effectiveCost,
+    message: `Chartered ${company.name} (+${company.troops} ${company.category}) for ${effectiveCost}g${prestigeRank.mercenaryDiscountPct > 0 ? ` (-${prestigeRank.mercenaryDiscountPct}% ${prestigeRank.rank} discount)` : ''}!`,
   };
 }
 
@@ -478,7 +520,7 @@ export function getOriginRegimentName(
   const cultMap = culture ? CULTURE_UNIT_TITLES[culture] : undefined;
   const template =
     cultMap?.[category] ||
-    REGIMENT_DEFINITIONS[category]?.defaultPlaceholder ||
+    getActiveRegimentDefinition(category)?.defaultPlaceholder ||
     '{realm} Regiment';
   return resolveRegimentNameTemplate(template, realmName, culture, houseName);
 }
@@ -554,11 +596,20 @@ export function evaluateArmySupplyStatus(
   world: WorldState,
   consumeTick: boolean = false
 ): { supplied: boolean; missingGoods: CommodityType[]; combatPowerMult: number; siegeProgressMult: number } {
+  const nominalCmd = world.characters?.find((c) => c.id === army.commanderId || c.id === army.attackerId);
+  const { effectiveCommander: commander } = getActiveArmyCommander(nominalCmd, army.realmId, world);
+  const cmdProfile = evaluateCommanderWarfareProfile(commander, army, undefined, world);
+
+  // Track cumulative equipment wear (Stewardship >= 14 reduces wear by 25%, Greedy raises wear by 15%)
+  army.equipmentWearPct = Math.min(
+    60,
+    Math.round(((army.equipmentWearPct || 0) + (consumeTick ? 1.5 * cmdProfile.equipmentWearMult : 0)) * 10) / 10
+  );
+
   if (!world.economy?.burgMarkets) {
     return { supplied: true, missingGoods: [], combatPowerMult: 1.0, siegeProgressMult: 1.0 };
   }
 
-  const commander = world.characters?.find((c) => c.id === army.attackerId || c.id === army.commanderId);
   const realmId = army.realmId || commander?.realmId;
   const supplyBurgs = (world.burgs || []).filter(
     (b) => (realmId && b.stateId === realmId) || (commander && b.ownerId === commander.id)
@@ -589,6 +640,7 @@ export function evaluateArmySupplyStatus(
     }
   }
 
+  const supplyDrainFactor = Math.max(0.45, 1 - cmdProfile.supplyReductionPct / 100);
   const missingGoods: CommodityType[] = [];
   for (const good of neededGoods) {
     let totalStock = 0;
@@ -596,22 +648,30 @@ export function evaluateArmySupplyStatus(
       const m = world.economy.burgMarkets[b.id]?.markets?.[good];
       if (m) totalStock += m.stockpile || 0;
     }
-    const minRequired = Math.max(0.8, supplyBurgs.length * 0.8);
+    const minRequired = Math.max(0.5, supplyBurgs.length * 0.8 * supplyDrainFactor);
     if (totalStock < minRequired) {
       missingGoods.push(good);
     } else if (consumeTick) {
       const donor = supplyBurgs.find((b) => (world.economy?.burgMarkets?.[b.id]?.markets?.[good]?.stockpile || 0) >= 0.2);
       const m = donor ? world.economy.burgMarkets[donor.id]?.markets?.[good] : undefined;
-      if (m) m.stockpile = Math.max(0, Math.round((m.stockpile - 0.15) * 10) / 10);
+      if (m) m.stockpile = Math.max(0, Math.round((m.stockpile - 0.15 * supplyDrainFactor) * 10) / 10);
     }
   }
 
-  const supplied = missingGoods.length === 0;
+  const rawSupplied = missingGoods.length === 0;
+  if (rawSupplied) {
+    army.outOfSupplyMonths = 0;
+  } else if (consumeTick) {
+    army.outOfSupplyMonths = (army.outOfSupplyMonths || 0) + 1;
+  }
+
+  // Logistician / high-Stewardship grace period shields army until grace expires
+  const effectiveSupplied = rawSupplied || (army.outOfSupplyMonths || 0) <= cmdProfile.outOfSupplyGraceMonths;
   return {
-    supplied,
+    supplied: effectiveSupplied,
     missingGoods,
-    combatPowerMult: supplied ? 1.0 : 0.80,
-    siegeProgressMult: supplied ? 1.0 : 0.65,
+    combatPowerMult: effectiveSupplied ? 1.0 : 0.80,
+    siegeProgressMult: effectiveSupplied ? 1.0 : 0.65,
   };
 }
 
@@ -625,26 +685,43 @@ export function resolveTacticalFieldBattle(
   defenderLeader: Character,
   world: WorldState
 ): TacticalBattleReport {
-  const attackerCommander = world.characters.find((c) => c.id === army.commanderId) || world.characters.find((c) => c.id === army.attackerId);
+  const nominalAttacker =
+    world.characters.find((c) => c.id === army.commanderId) ||
+    world.characters.find((c) => c.id === army.attackerId);
+  const { effectiveCommander: attackerCommander } = getActiveArmyCommander(
+    nominalAttacker,
+    army.realmId,
+    world
+  );
+  const { effectiveCommander: effectiveDefender } = getActiveArmyCommander(
+    defenderLeader,
+    defenderLeader?.realmId,
+    world
+  );
+
   const defProv = world.provinces?.find((p) => p.id === targetHolding.provinceId);
   const terrain = defProv?.terrain || 'Plains';
 
   let attackerPower = 0;
   for (const reg of army.regiments || []) {
-    const def = REGIMENT_DEFINITIONS[reg.category];
+    const def = getActiveRegimentDefinition(reg.category);
     const terrainMod = def.terrainAffinities[terrain] || 1.0;
-    const veterancyBonus = 1.0 + (reg.veterancy / 200.0);
+    const veterancyBonus = 1.0 + reg.veterancy / 200.0;
     const effectiveCount = reg.count * (reg.morale / 100.0);
     attackerPower += effectiveCount * def.baseAttack * terrainMod * veterancyBonus;
   }
 
+  const totalAtkCount = (army.regiments || []).reduce((acc, r) => acc + r.count, 0) || Math.round(army.strength);
   if (attackerPower === 0) {
-    attackerPower = army.strength * 10;
+    attackerPower = totalAtkCount * 10;
   }
 
-  // Real Military Supply Check (-20% Combat Power when arms/horses/powder depleted)
   const supplyStatus = evaluateArmySupplyStatus(army, world, true);
   attackerPower *= supplyStatus.combatPowerMult;
+
+  const atkCmdPrestige = getPrestigeRank(attackerCommander?.prestige);
+  const atkCmdStatus = getStatusTraitMechanics(attackerCommander?.statusTrait);
+  attackerPower *= 1 + (atkCmdPrestige.levyMoraleBonusPct + atkCmdStatus.armyMoralePct) / 100;
 
   const matchingBurg = world.burgs?.find(
     (b) => b.id === targetHolding.id || `holding_${b.id}` === targetHolding.id || targetHolding.id.endsWith(b.id)
@@ -657,6 +734,10 @@ export function resolveTacticalFieldBattle(
   if (targetHolding.estateType === 'Castle') defenderPower *= 1.45;
   else if (targetHolding.estateType === 'City') defenderPower *= 1.15;
 
+  const defCmdPrestige = getPrestigeRank(effectiveDefender?.prestige);
+  const defCmdStatus = getStatusTraitMechanics(effectiveDefender?.statusTrait);
+  defenderPower *= 1 + (defCmdPrestige.levyMoraleBonusPct + defCmdStatus.armyMoralePct) / 100;
+
   const atkRealm = world.realms.find((r) => r.id === (army.realmId || attackerCommander?.realmId));
   const defRealm = world.realms.find((r) => r.id === defenderLeader?.realmId);
   if (atkRealm?.budget && atkRealm.budget.bankruptcyUntilYear > world.currentYear) {
@@ -665,205 +746,155 @@ export function resolveTacticalFieldBattle(
   if (defRealm?.budget && defRealm.budget.bankruptcyUntilYear > world.currentYear) {
     defenderPower *= 0.75;
   }
+
+  const activeWar = (world.activeWars || []).find(
+    (war) =>
+      war.id === army.warId ||
+      (war.attackerLeaderId === army.attackerId && war.defenderLeaderId === army.defenderId) ||
+      (war.attackerLeaderId === army.defenderId && war.defenderLeaderId === army.attackerId)
+  );
+  const atkRealmId = atkRealm?.id || attackerCommander?.realmId;
+  const defRealmId = defRealm?.id || defenderLeader?.realmId;
+  const areSameTeam = Boolean(
+    activeWar &&
+      atkRealmId &&
+      defRealmId &&
+      (([activeWar.attackerRealmId, ...(activeWar.attackerAlliedRealmIds || [])].includes(atkRealmId) &&
+        [activeWar.attackerRealmId, ...(activeWar.attackerAlliedRealmIds || [])].includes(defRealmId)) ||
+        ([activeWar.defenderRealmId, ...(activeWar.defenderAlliedRealmIds || [])].includes(atkRealmId) &&
+          [activeWar.defenderRealmId, ...(activeWar.defenderAlliedRealmIds || [])].includes(defRealmId)))
+  );
+  const areAlliedRealms = Boolean(
+    atkRealmId &&
+      defRealmId &&
+      (atkRealmId === defRealmId ||
+        areSameTeam ||
+        (atkRealm?.alliedRealmIds || []).includes(defRealmId) ||
+        (defRealm?.alliedRealmIds || []).includes(atkRealmId))
+  );
+  if (areAlliedRealms) {
+    return {
+      id: generateUniqueId('report_truce'),
+      year: world.currentYear,
+      attackerWon: false,
+      terrain,
+      attackerCasualties: 0,
+      defenderCasualties: 0,
+      attackerRemainingStrength: totalAtkCount,
+      defenderRemainingStrength: defLevy,
+      attackerTactic: army.tactic || 'Standard Line',
+      defenderTactic: 'Shieldwall',
+      narrativeSummary: `${attackerCommander?.name || 'The advancing host'} stood down at ${targetHolding.name} under standing treaties of alliance.`,
+    };
+  }
+  const defPrevTactic = defRealmId ? activeWar?.lastTacticByRealm?.[defRealmId] : undefined;
+  const atkPrevTactic = atkRealmId ? activeWar?.lastTacticByRealm?.[atkRealmId] : undefined;
+
   const attackerTactic =
-    army.tactic ||
-    atkRealm?.preferredBattleTactic ||
-    pickSmartBattleTactic(army, terrain, false, attackerCommander);
+    army.isPlayerControlled && army.tactic
+      ? army.tactic
+      : pickSmartBattleTactic(army, terrain, false, attackerCommander, defPrevTactic, defLevy);
   const defenderTactic =
-    defRealm?.preferredBattleTactic ||
-    pickSmartBattleTactic(undefined, terrain, true, defenderLeader);
-  const strat = evaluateBattleStrategy({
+    defRealm && world.appMode === 'game' && world.playerRealmId === defRealm.id && defRealm.preferredBattleTactic
+      ? defRealm.preferredBattleTactic
+      : pickSmartBattleTactic(undefined, terrain, true, effectiveDefender, atkPrevTactic, army.strength);
+  army.tactic = attackerTactic;
+  army.previousTactic = attackerTactic;
+
+  const currentWaypoint = army.waypoints?.[Math.min((army.waypoints?.length || 1) - 1, Math.floor((army.progress || 0) * ((army.waypoints?.length || 1) - 1)))];
+
+  const resolved = resolveBattleRoundWithDice({
+    attackerArmy: army,
+    attackerStrength: Math.max(40, Math.round(attackerPower / 10)),
+    defenderStrength: Math.max(40, Math.round(defenderPower / 11)),
     attackerTactic,
     defenderTactic,
     terrain,
     attackerCommander,
-    defenderCommander: defenderLeader,
+    defenderCommander: effectiveDefender,
+    world,
+    roundNumber: (activeWar?.battlesFought || 0) + 1,
+    waypointTerrainLabel: currentWaypoint?.terrainLabel,
+    hasRiverCell: currentWaypoint?.terrainLabel === 'River Ford',
   });
 
-  const finalAtk = attackerPower * strat.atkMultiplier;
-  const finalDef = defenderPower * strat.defMultiplier;
-
-  const attackerWon = finalAtk >= finalDef;
-
-  // Commander Duels
-  let duel: BattleDuelResult | undefined = undefined;
-  if (attackerCommander && defenderLeader && Math.random() < 0.35) {
-    const atkProwess = attackerCommander.baseProwess || 10;
-    const defProwess = defenderLeader.baseProwess || 10;
-    const rollA = atkProwess + Math.floor(Math.random() * 12);
-    const rollD = defProwess + Math.floor(Math.random() * 12);
-    const commanderWon = rollA >= rollD;
-
-    const diff = Math.abs(rollA - rollD);
-    let fatality: BattleDuelResult['fatalityOrInjury'] = 'Unharmed';
-    if (diff > 8) fatality = 'Slain';
-    else if (diff > 5) fatality = 'Maimed';
-    else if (diff > 2) fatality = 'Wounded';
-    else if (diff > 0) fatality = 'Captured';
-
-    const winner = commanderWon ? attackerCommander : defenderLeader;
-    const loser = commanderWon ? defenderLeader : attackerCommander;
-
-    duel = {
-      commanderWon,
-      attackerProwess: atkProwess,
-      defenderProwess: defProwess,
-      outcomeDescription: `Heroic duel beneath battle standards! ${winner.name} overwhelmed ${loser.name} in single combat (${fatality})!`,
-      fatalityOrInjury: fatality,
-    };
-
-    if (duel.fatalityOrInjury === 'Slain') {
-      // Centralized killCharacter triggers proper succession & title redistribution
-      const warDeath = pickContextualDeathCause(loser, 'war');
-      killCharacter(loser, warDeath.cause, world, warDeath.category);
-    } else if (duel.fatalityOrInjury === 'Maimed') {
-      const pTraits = loser.personalityTraits || [];
-      const vTraits = loser.v17Traits || [];
-      if (!pTraits.includes('Maimed')) pTraits.push('Maimed');
-      if (!vTraits.includes('Maimed')) vTraits.push('Maimed');
-      loser.personalityTraits = pTraits;
-      loser.v17Traits = vTraits;
-      loser.stress = Math.min(300, (loser.stress || 0) + 40);
-    } else if (duel.fatalityOrInjury === 'Wounded') {
-      const pTraits = loser.personalityTraits || [];
-      const vTraits = loser.v17Traits || [];
-      if (!pTraits.includes('Wounded')) pTraits.push('Wounded');
-      if (!vTraits.includes('Wounded')) vTraits.push('Wounded');
-      loser.personalityTraits = pTraits;
-      loser.v17Traits = vTraits;
-      loser.stress = Math.min(300, (loser.stress || 0) + 20);
-    } else if (duel.fatalityOrInjury === 'Captured') {
-      loser.isImprisoned = true;
-      const vTraits = loser.v17Traits || [];
-      if (!vTraits.includes('Imprisoned')) vTraits.push('Imprisoned');
-      loser.v17Traits = vTraits;
-    }
-  }
-
-  const totalAtkCount = (army.regiments || []).reduce((acc, r) => acc + r.count, 0) || Math.round(army.strength);
-  const totalDefCount = defLevy;
-
-  const atkLossRatio = (attackerWon ? (0.08 + Math.random() * 0.11) : (0.24 + Math.random() * 0.22)) * strat.atkCasualtyMod;
-  const defLossRatio = (attackerWon ? (0.34 + Math.random() * 0.32) : (0.09 + Math.random() * 0.14)) * strat.defCasualtyMod;
-
-  const attackerCasualties = Math.min(totalAtkCount, Math.round(totalAtkCount * atkLossRatio));
-  const defenderCasualties = Math.min(totalDefCount, Math.round(totalDefCount * defLossRatio));
+  const { attackerWon, roundReport, atkProfile } = resolved;
+  const attackerCasualties = Math.min(totalAtkCount, resolved.atkCasualties);
+  const defenderCasualties = Math.min(defLevy, resolved.defCasualties);
+  const atkLossRatio = attackerCasualties / Math.max(1, totalAtkCount);
+  const defLossRatio = defenderCasualties / Math.max(1, defLevy);
 
   for (const reg of army.regiments || []) {
     reg.count = Math.max(0, Math.round(reg.count * Math.max(0.15, 1.0 - atkLossRatio)));
-    reg.morale = Math.max(10, Math.round(reg.morale * (attackerWon ? 0.95 : 0.65)));
+    reg.morale = Math.max(10, Math.min(100, reg.morale + roundReport.attackerMoraleDelta));
+  }
+  army.strength = Math.max(20, totalAtkCount - attackerCasualties);
+
+  // Personality Warping: Compassionate stress on forage, Sadistic plunder, Greedy skim
+  let lootedOrSurrenderOutcome: string | undefined;
+  let plunderedGold = 0;
+  if (attackerWon && matchingBurg) {
+    if (atkProfile.triggersThreeDaysPlunder) {
+      plunderedGold = Math.min(85, Math.round((matchingBurg.population || 800) * 0.012));
+      matchingBurg.population = Math.max(80, (matchingBurg.population || 500) - Math.round(plunderedGold * 1.4));
+      lootedOrSurrenderOutcome = `Three Days of Plunder authorized (+${plunderedGold}g extracted)`;
+      if (attackerCommander && (attackerCommander.battlesWon || 0) >= 3) {
+        maybeAwardEpithet(attackerCommander, 'scourge', world);
+      }
+    } else if (atkProfile.sparesKeepOnSurrender) {
+      lootedOrSurrenderOutcome = 'Garrison spared under chivalric quarter';
+      if (attackerCommander && army.conductPolicy && army.conductPolicy !== 'Strict Quarter') {
+        attackerCommander.stress = Math.min(300, (attackerCommander.stress || 0) + atkProfile.forageStressPenalty);
+      }
+    }
+    if (plunderedGold > 0 && attackerCommander) {
+      const skim = Math.round(plunderedGold * atkProfile.skimsReparationsPct);
+      if (skim > 0) {
+        attackerCommander.treasury = (attackerCommander.treasury || 0) + skim;
+        plunderedGold -= skim;
+      }
+      if (atkRealm?.treasury !== undefined) atkRealm.treasury += plunderedGold;
+    }
   }
 
-  // BATTLE EXPERIENCE & DYNAMIC COMBAT TRAIT SYSTEM
-  const traitNotes: string[] = [];
-  const applyCommanderBattleExperience = (
-    cmd: Character | undefined,
-    won: boolean,
-    isDefending: boolean,
-    ownLossRatio: number,
-    enemyCasualties: number
-  ) => {
-    if (!cmd || cmd.isAlive === false) return;
-    cmd.battlesFought = (cmd.battlesFought || 0) + 1;
-    if (won) cmd.battlesWon = (cmd.battlesWon || 0) + 1;
+  const traitNotes = [
+    ...resolvePostBattleCharacterEvolution({
+      commander: attackerCommander,
+      enemyRealmId: defRealmId,
+      won: attackerWon,
+      isDefending: false,
+      ownLossRatio: atkLossRatio,
+      enemyCasualties: defenderCasualties,
+      terrainKey: roundReport.environment.terrainKey,
+      battleName: targetHolding.name,
+      world,
+    }),
+    ...resolvePostBattleCharacterEvolution({
+      commander: effectiveDefender,
+      enemyRealmId: atkRealmId,
+      won: !attackerWon,
+      isDefending: true,
+      ownLossRatio: defLossRatio,
+      enemyCasualties: attackerCasualties,
+      terrainKey: roundReport.environment.terrainKey,
+      battleName: targetHolding.name,
+      world,
+    }),
+  ];
 
-    const prevXp = cmd.battleExperience || 0;
-    const xpGain = won ? 28 + Math.min(18, Math.floor(enemyCasualties / 80)) : 12;
-    cmd.battleExperience = prevXp + xpGain;
-    cmd.prestige = (cmd.prestige || 0) + (won ? 55 : 12);
-
-    // Promote Martial & Prowess as commander seasons through warfare
-    const prevTier = Math.floor(prevXp / 55);
-    const nextTier = Math.floor(cmd.battleExperience / 55);
-    if (nextTier > prevTier) {
-      cmd.baseMartial = Math.min(28, (cmd.baseMartial || 10) + 1);
-      if (won) {
-        cmd.baseProwess = Math.min(26, (cmd.baseProwess || 10) + 1);
+  const duel: BattleDuelResult | undefined = roundReport.duelReport
+    ? {
+        commanderWon: roundReport.duelReport.winnerSide === 'attacker',
+        attackerProwess: roundReport.duelReport.attackerProwess,
+        defenderProwess: roundReport.duelReport.defenderProwess,
+        outcomeDescription: roundReport.duelReport.summary,
+        fatalityOrInjury: roundReport.duelReport.outcome,
       }
-      const note = `${cmd.name} grew seasoned in war (+1 Martial${won ? ', +1 Prowess' : ''})`;
-      traitNotes.push(note);
-      cmd.warTraitEvents = [
-        `[${world.currentYear}] ${note}`,
-        ...(cmd.warTraitEvents || []),
-      ].slice(0, 10);
-    }
+    : undefined;
 
-    const addTrait = (
-      trait: string,
-      bucket: 'commanderTraits' | 'personalityTraits' | 'physicalHealthTraits',
-      reason: string
-    ) => {
-      if (!cmd[bucket]) cmd[bucket] = [];
-      if (!cmd.v17Traits) cmd.v17Traits = [];
-      if (!cmd[bucket].includes(trait)) {
-        cmd[bucket].push(trait);
-        if (!cmd.v17Traits.includes(trait)) cmd.v17Traits.push(trait);
-        const note = `${cmd.name} gained [${trait}] (${reason})`;
-        traitNotes.push(note);
-        cmd.warTraitEvents = [
-          `[${world.currentYear}] ${note}`,
-          ...(cmd.warTraitEvents || []),
-        ].slice(0, 10);
-      }
-    };
-
-    // 1. Veteran Commander after 2+ battles
-    if (cmd.battlesFought >= 2 && !(cmd.commanderTraits || []).includes('Veteran Commander')) {
-      addTrait('Veteran Commander', 'commanderTraits', `${cmd.battlesFought} field battles`);
-    }
-
-    // 2. Terrain specialization on victory
-    if (won && Math.random() < 0.35) {
-      const terrainTraitMap: Record<string, string> = {
-        Forest: 'Forest Stalker',
-        Mountains: 'Mountain Goatherd',
-        Plains: 'Open Plains Master',
-        Coastal: 'Ford Crosser',
-      };
-      const tTrait = terrainTraitMap[terrain];
-      if (tTrait) addTrait(tTrait, 'commanderTraits', `victory in ${terrain}`);
-    }
-
-    // 3. Tactical / Personality shifts from winning or losing
-    if (won) {
-      if (isDefending && Math.random() < 0.30) {
-        addTrait('Unyielding Defender', 'commanderTraits', `held ${targetHolding.name}`);
-      } else if (!isDefending && ownLossRatio < 0.16 && Math.random() < 0.30) {
-        addTrait('Aggressive Attacker', 'commanderTraits', `decisive assault at ${targetHolding.name}`);
-      }
-
-      if (Math.random() < 0.22) {
-        // Courage forged in victory removes Craven if present
-        if ((cmd.personalityTraits || []).includes('Craven')) {
-          cmd.personalityTraits = cmd.personalityTraits.filter((t) => t !== 'Craven');
-          cmd.v17Traits = (cmd.v17Traits || []).filter((t) => t !== 'Craven');
-          const note = `${cmd.name} overcame [Craven] through battlefield victory`;
-          traitNotes.push(note);
-          cmd.warTraitEvents = [`[${world.currentYear}] ${note}`, ...(cmd.warTraitEvents || [])].slice(0, 10);
-        } else {
-          addTrait('Brave', 'personalityTraits', `led the charge at ${targetHolding.name}`);
-        }
-      }
-
-      if (enemyCasualties >= 250 && Math.random() < 0.18) {
-        addTrait('Ruthless', 'personalityTraits', `heavy slaughter at ${targetHolding.name}`);
-      }
-    } else {
-      // Hard defeat can shake morale or leave scars
-      if (ownLossRatio >= 0.32 && Math.random() < 0.24 && !(cmd.personalityTraits || []).includes('Brave')) {
-        addTrait('Craven', 'personalityTraits', `shattered at ${targetHolding.name}`);
-      }
-      cmd.stress = Math.min(300, (cmd.stress || 0) + 18);
-    }
-
-    // 4. Physical battle scars on bloody engagements
-    if (ownLossRatio >= 0.22 && Math.random() < 0.20) {
-      addTrait('Scarred', 'physicalHealthTraits', `wounded at ${targetHolding.name}`);
-    }
-  };
-
-  applyCommanderBattleExperience(attackerCommander, attackerWon, false, atkLossRatio, defenderCasualties);
-  applyCommanderBattleExperience(defenderLeader, !attackerWon, true, defLossRatio, attackerCasualties);
+  const atkLabel = attackerCommander?.name || 'The Host';
+  const defLabel = effectiveDefender?.name || 'the garrison';
+  const rollContext = `Atk (${atkLabel}) vs Def (${defLabel}) · ${roundReport.shockRollSummary}`;
 
   const report: TacticalBattleReport = {
     id: generateUniqueId('report'),
@@ -873,19 +904,27 @@ export function resolveTacticalFieldBattle(
     attackerCasualties,
     defenderCasualties,
     attackerRemainingStrength: Math.max(0, totalAtkCount - attackerCasualties),
-    defenderRemainingStrength: Math.max(0, totalDefCount - defenderCasualties),
+    defenderRemainingStrength: Math.max(0, defLevy - defenderCasualties),
     duelResult: duel,
     attackerTactic,
     defenderTactic,
-    weatherCondition: strat.weatherCondition,
-    tacticalSummary: strat.tacticalSummary,
-    diceSwingPct: strat.diceSwingPct,
+    weatherCondition: roundReport.environment.weatherLabel,
+    weatherType: roundReport.environment.weather,
+    windDirection: roundReport.environment.wind,
+    frontageCap: roundReport.environment.frontageCap,
+    tacticalSummary: resolved.tacticalSummary,
+    diceSwingPct: roundReport.shockMargin * 3,
+    plunderedGold,
+    retreatHazardNotes: roundReport.retreatHazards.length > 0 ? roundReport.retreatHazards : undefined,
+    lootedOrSurrenderOutcome,
+    roundReport,
     narrativeSummary: attackerWon
-      ? `VICTORY AT ${targetHolding.name.toUpperCase()}: ${attackerCommander?.name || 'The Host'} (${attackerTactic}) broke ${defenderLeader?.name || 'the garrison'} (${defenderTactic}) across ${terrain}. ${strat.tacticalSummary}. Enemy lost ${defenderCasualties} men.${traitNotes.length > 0 ? ` ${traitNotes[0]}.` : ''}`
-      : `DEFEAT AT ${targetHolding.name.toUpperCase()}: ${defenderLeader?.name || 'The defenders'} (${defenderTactic}) repulsed ${attackerCommander?.name || 'the host'} (${attackerTactic}) across ${terrain}. ${strat.tacticalSummary}. Attackers lost ${attackerCasualties} men.${traitNotes.length > 0 ? ` ${traitNotes[0]}.` : ''}`,
+      ? `VICTORY AT ${targetHolding.name.toUpperCase()}: ${atkLabel} (${attackerTactic}) broke ${defLabel} (${defenderTactic}) across ${terrain}. ${rollContext}. Enemy lost ${defenderCasualties} men.${traitNotes.length > 0 ? ` ${traitNotes[0]}.` : ''}`
+      : `DEFEAT AT ${targetHolding.name.toUpperCase()}: ${defLabel} (${defenderTactic}) repulsed ${atkLabel} (${attackerTactic}) across ${terrain}. ${rollContext}. Attackers lost ${attackerCasualties} men.${traitNotes.length > 0 ? ` ${traitNotes[0]}.` : ''}`,
   };
   army.lastBattleReport = report;
 
+  const battleCivLosses = atkProfile.triggersThreeDaysPlunder ? Math.round(plunderedGold * 1.4) : 0;
   if (!world.history) world.history = [];
   world.history.unshift({
     id: generateUniqueId('hist_battle'),
@@ -894,64 +933,106 @@ export function resolveTacticalFieldBattle(
     category: 'War & Conquest',
     description: report.narrativeSummary,
     primaryActorId: attackerCommander?.id,
-    secondaryActorId: defenderLeader?.id,
+    secondaryActorId: effectiveDefender?.id,
     realmId: attackerCommander?.realmId,
+    meta: {
+      attackerLosses: attackerCasualties,
+      defenderLosses: defenderCasualties,
+      civilianLosses: battleCivLosses,
+      totalCasualties: attackerCasualties + defenderCasualties + battleCivLosses,
+    },
   });
-  // UPDATE STRATEGIC WAR SCORE & BATTLE LOG
-  const activeWar = (world.activeWars || []).find(
-    (war) =>
-      war.id === army.warId ||
-      (war.attackerLeaderId === army.attackerId && war.defenderLeaderId === army.defenderId) ||
-      (war.attackerLeaderId === army.defenderId && war.defenderLeaderId === army.attackerId)
-  );
+
+  const battleX = matchingBurg?.x ?? defProv?.capitalX ?? army.targetX;
+  const battleY = matchingBurg?.y ?? defProv?.capitalY ?? army.targetY;
 
   if (activeWar) {
+    if (!activeWar.lastTacticByRealm) activeWar.lastTacticByRealm = {};
+    if (atkRealmId) activeWar.lastTacticByRealm[atkRealmId] = attackerTactic;
+    if (defRealmId) activeWar.lastTacticByRealm[defRealmId] = defenderTactic;
     activeWar.battlesFought += 1;
     const battleRec: WarBattleRecord = {
       id: report.id,
       year: world.currentYear,
       holdingName: targetHolding.name,
+      x: battleX,
+      y: battleY,
       terrain,
-      weatherCondition: strat.weatherCondition,
+      weatherCondition: roundReport.environment.weatherLabel,
+      weatherType: roundReport.environment.weather,
+      windDirection: roundReport.environment.wind,
+      frontageCap: roundReport.environment.frontageCap,
       attackerCommanderId: attackerCommander?.id,
       attackerCommanderName: attackerCommander?.name || 'Royal Vanguard',
-      defenderCommanderId: defenderLeader?.id,
-      defenderCommanderName: defenderLeader?.name || 'Garrison Commander',
+      defenderCommanderId: effectiveDefender?.id,
+      defenderCommanderName: effectiveDefender?.name || 'Garrison Commander',
       attackerWon,
       attackerTactic,
       defenderTactic,
       attackerCasualties,
       defenderCasualties,
-      tacticalSummary: strat.tacticalSummary,
+      tacticalSummary: resolved.tacticalSummary,
       duelSummary: duel?.outcomeDescription,
       traitNotes: traitNotes.length > 0 ? traitNotes : undefined,
+      roundReport,
     };
     activeWar.battleLog = [battleRec, ...(activeWar.battleLog || [])].slice(0, 24);
 
-    const isDefenderArmy =
-      army.isDefender === true || activeWar.defenderLeaderId === army.attackerId;
+    const isDefenderArmy = army.isDefender === true || activeWar.defenderLeaderId === army.attackerId;
     const warAttackerWon = isDefenderArmy ? !attackerWon : attackerWon;
     const sideSign = warAttackerWon ? 1 : -1;
 
-    // Capturing monarch in a duel triggers decisive 100% battle war score; otherwise accumulate battleWarScore (-60..60)
     if (duel?.fatalityOrInjury === 'Captured') {
-      const loser = attackerWon ? defenderLeader : attackerCommander;
+      const loser = attackerWon ? effectiveDefender : attackerCommander;
       const loserIsMonarch = loser?.role === 'Monarch';
       if (loserIsMonarch) {
         activeWar.battleWarScore = sideSign * 100;
       } else {
-        activeWar.battleWarScore = Math.max(
-          -60,
-          Math.min(60, (activeWar.battleWarScore ?? 0) + sideSign * 30)
-        );
+        activeWar.battleWarScore = Math.max(-65, Math.min(65, (activeWar.battleWarScore ?? 0) + sideSign * 35));
       }
     } else {
-      activeWar.battleWarScore = Math.max(
-        -60,
-        Math.min(60, (activeWar.battleWarScore ?? 0) + sideSign * 14)
+      activeWar.battleWarScore = Math.max(-65, Math.min(65, (activeWar.battleWarScore ?? 0) + sideSign * 18));
+    }
+    const warChronicleEv = world.history.find((ev) => ev.warRecord?.warId === activeWar.id);
+    if (warChronicleEv?.warRecord) {
+      warChronicleEv.warRecord.battlesFought = Math.max(
+        warChronicleEv.warRecord.battlesFought,
+        activeWar.battlesFought
       );
+      warChronicleEv.warRecord.totalCasualties +=
+        attackerCasualties + defenderCasualties + battleCivLosses;
+      warChronicleEv.warRecord.chapters.push({
+        year: world.currentYear,
+        title: `Battle of ${targetHolding.name}: ${attackerWon ? 'Attacker Victory' : 'Defender Repulse'}`,
+        summary: report.narrativeSummary,
+      });
     }
     recomputeWarScores(world);
+  }
+
+  if (battleX !== undefined && battleY !== undefined) {
+    const marker: RecentBattleMarker = {
+      id: report.id,
+      warId: activeWar?.id || army.warId || '',
+      x: battleX,
+      y: battleY,
+      holdingName: targetHolding.name,
+      attackerRealmId: atkRealm?.id,
+      defenderRealmId: defRealm?.id,
+      attackerColor: atkRealm?.color || army.color,
+      defenderColor: defRealm?.color,
+      attackerCommanderName: attackerCommander?.name || 'Royal Vanguard',
+      defenderCommanderName: effectiveDefender?.name || 'Garrison Commander',
+      attackerWon,
+      attackerCasualties,
+      defenderCasualties,
+      shockTierLabel: roundReport.shockTierLabel,
+      duelSummary: duel?.outcomeDescription,
+      winnerColor: (attackerWon ? atkRealm?.color : defRealm?.color) || army.color || '#f59e0b',
+      ttlMonths: 3,
+      year: world.currentYear,
+    };
+    world.recentBattles = [marker, ...(world.recentBattles || [])].slice(0, 12);
   }
   return report;
 }
@@ -1198,14 +1279,24 @@ export class SiegeAndPeaceEngine {
       const hasProportionalForce = besiegerArmy.strength >= Math.max(80, Math.round(siege.garrisonCount * 0.95));
       const siegeEfficiency = hasProportionalForce ? 1.0 : 0.2;
 
+      const defenderRealm = w.realms?.find(
+        (r) =>
+          r.id === burg?.stateId ||
+          r.id === w.provinces?.find((p) => p.id === holding.provinceId)?.realmId
+      );
+      const charterDefPct = defenderRealm?.sovereigntyCharter?.defenseBonusPct || 0;
+      const charterWallMult = charterDefPct > 0 ? 1 / (1 + charterDefPct / 100) : 1;
+
       // Wall bombardment & direct siege devastation on settlement development
       // Real Military Supply Check (-35% Siege Progress if Blackpowder/Bronze/Arms missing)
       const besiegerSupply = evaluateArmySupplyStatus(besiegerArmy, w, true);
       const siegeEngines = (besiegerArmy.regiments || []).filter((r) => r.category === 'Siege');
-      const wallDmg = (4 + siegeEngines.length * 8) * delta * siegeEfficiency * besiegerSupply.siegeProgressMult;
-      siege.wallIntegrity = Math.max(0, siege.wallIntegrity - wallDmg);
       const besiegerCmd = w.characters.find((c) => c.id === siege.attackerCommanderId || c.id === besiegerArmy.commanderId);
       const defenderCmd = w.characters.find((c) => c.id === siege.defenderLeaderId);
+      const besiegerProfile = evaluateCommanderWarfareProfile(besiegerCmd, besiegerArmy, undefined, w);
+      const siegeSpeedMult = 1 + besiegerProfile.siegeSpeedBonus;
+      const wallDmg = (4 + siegeEngines.length * 8) * delta * siegeEfficiency * besiegerSupply.siegeProgressMult * charterWallMult * siegeSpeedMult;
+      siege.wallIntegrity = Math.max(0, siege.wallIntegrity - wallDmg);
       if (burg) {
         applyWarDevastationToBurg(burg, 'siege_month', w);
         // Monthly foraging, countryside raiding & siege attrition cause civilian + garrison population losses
@@ -1220,17 +1311,18 @@ export class SiegeAndPeaceEngine {
         });
       }
 
-      // Starvation & Food Security
+      // Starvation & Food Security (Patient commanders tighten blockade starvation by +25%)
       if (siege.provisionsMonths <= 0) {
         const prevGarrison = siege.garrisonCount;
-        siege.garrisonCount = Math.max(0, Math.round(siege.garrisonCount * 0.85));
+        const starveRate = besiegerProfile.mastersFabianAndStarvation ? 0.80 : 0.85;
+        siege.garrisonCount = Math.max(0, Math.round(siege.garrisonCount * starveRate));
         siege.phase = 'STARVING';
         if (burg) {
           burg.isStarving = true;
           burg.foodSecurity = 'FAMINE';
           burg.monthsOfFoodReserves = 0;
           // Starvation kills civilians inside the besieged walls in addition to the garrison
-          const famineCivilianDeaths = Math.max(8, Math.round((burg.population || 500) * 0.018 * delta));
+          const famineCivilianDeaths = Math.max(4, Math.round((burg.population || 500) * 0.006 * delta));
           deductSettlementPopulation(burg, famineCivilianDeaths, Math.max(0, prevGarrison - siege.garrisonCount));
         }
       } else {
@@ -1249,21 +1341,31 @@ export class SiegeAndPeaceEngine {
         besiegerArmy.strength = Math.max(50, Math.round(besiegerArmy.strength * 0.90));
       }
 
+      // Chivalric Honorable Keep Surrender (Diplomacy >= 14 raises early surrender when walls weakened or starving; Sadistic refuses surrender)
+      const chivalricSurrender =
+        !besiegerProfile.triggersThreeDaysPlunder &&
+        besiegerProfile.chivalricSurrenderBonusPct > 0 &&
+        (siege.wallIntegrity <= 38 || siege.provisionsMonths <= 0) &&
+        Math.random() < besiegerProfile.chivalricSurrenderBonusPct / 100;
+
       // Capitulation condition
-      if ((siege.wallIntegrity <= 15 && siege.garrisonCount < siege.maxGarrison * 0.3) || siege.garrisonCount <= 25) {
+      if (chivalricSurrender || (siege.wallIntegrity <= 15 && siege.garrisonCount < siege.maxGarrison * 0.3) || siege.garrisonCount <= 25) {
         siege.phase = 'SURRENDERED';
-        SiegeAndPeaceEngine.resolveSiegeFall(siege, holding, besiegerArmy, w);
+        SiegeAndPeaceEngine.resolveSiegeFall(siege, holding, besiegerArmy, w, chivalricSurrender);
         // Do not splice here: signPeaceTreaty inside resolveSiegeFall already cleanly removed the siege!
       }
     }
   }
 
-static resolveSiegeFall(siege: SiegeState, holding: Holding, army: Army, w: WorldState): void {
-    const attacker = w.characters.find((c) => c.id === siege.attackerCommanderId);
+  static resolveSiegeFall(siege: SiegeState, holding: Holding, army: Army, w: WorldState, honorableSurrender = false): void {
+    const nominalAttacker = w.characters.find((c) => c.id === siege.attackerCommanderId);
+    const { effectiveCommander: attacker } = getActiveArmyCommander(nominalAttacker, army.realmId, w);
     const defender = w.characters.find((c) => c.id === siege.defenderLeaderId);
     const occupierRealmId = attacker?.realmId || w.realms.find((r) => r.rulerId === army.attackerId)?.id;
+    const atkProfile = evaluateCommanderWarfareProfile(attacker, army, undefined, w);
 
-    holding.dev = Math.max(5, (holding.dev || 25) - 4); // Sacking reduction
+    const effectiveHonorable = honorableSurrender || (atkProfile.sparesKeepOnSurrender && !atkProfile.triggersThreeDaysPlunder);
+    holding.dev = Math.max(5, (holding.dev || 25) - (effectiveHonorable ? 1 : atkProfile.triggersThreeDaysPlunder ? 6 : 4));
     holding.occupiedByRealmId = occupierRealmId;
     holding.occupiedSinceYear = w.currentYear;
 
@@ -1273,14 +1375,16 @@ static resolveSiegeFall(siege: SiegeState, holding: Holding, army: Army, w: Worl
     );
     let conductReport: WarConductResult | null = null;
     if (matchingBurg) {
-      applyWarDevastationToBurg(matchingBurg, 'siege_fall', w);
+      if (!effectiveHonorable) {
+        applyWarDevastationToBurg(matchingBurg, 'siege_fall', w);
+      }
       conductReport = applyWarConductAndPopulationCasualties({
         army,
         commander: attacker,
         defenderLeader: defender,
         burg: matchingBurg,
         context: 'siege_fall',
-        militaryCasualties: Math.max(25, Math.round((siege.maxGarrison || 150) * 0.45)),
+        militaryCasualties: Math.max(15, Math.round((siege.maxGarrison || 150) * (effectiveHonorable ? 0.15 : 0.45))),
         w,
       });
       matchingBurg.isStarving = false;
@@ -1290,7 +1394,35 @@ static resolveSiegeFall(siege: SiegeState, holding: Holding, army: Army, w: Worl
     // Recalculate feudal demesne so occupied holdings lose tax & levy output for their owner
     recalculateFeudalDemesne(w);
 
-    if (attacker) attacker.prestige = (attacker.prestige || 100) + 120;
+    if (attacker) {
+      attacker.prestige = (attacker.prestige || 100) + 120;
+      attacker.battlesWon = (attacker.battlesWon || 0) + 1;
+      resolvePostBattleCharacterEvolution({
+        commander: attacker,
+        enemyRealmId: defender?.realmId,
+        won: true,
+        isDefending: false,
+        ownLossRatio: 0.12,
+        enemyCasualties: siege.maxGarrison || 150,
+        terrainKey: 'plains_steppe',
+        battleName: holding.name,
+        isSiege: true,
+        world: w,
+      });
+      recordCharacterMemory(attacker, {
+        year: w.currentYear,
+        type: 'pride',
+        label: effectiveHonorable ? `Accepted Surrender of ${holding.name}` : `Stormed ${holding.name}`,
+        detail: effectiveHonorable
+          ? `Accepted the honorable surrender of ${holding.name} after ${siege.monthsActive} months.`
+          : `Stormed and carried the walls of ${holding.name} after ${siege.monthsActive} months of siege.`,
+        otherCharacterId: defender?.id,
+        otherCharacterName: defender?.name,
+      });
+      if ((attacker.siegesWon || 0) >= 3 || (attacker.battlesWon || 0) >= 3) {
+        maybeAwardEpithet(attacker, 'siege_victor', w);
+      }
+    }
     if (defender) {
       defender.stress = Math.min(300, (defender.stress || 0) + 60);
       if (attacker) {
@@ -1302,12 +1434,24 @@ static resolveSiegeFall(siege: SiegeState, holding: Holding, army: Army, w: Worl
             ? 18
             : 0;
         defender.opinions[attacker.id] = Math.max(-100, (defender.opinions[attacker.id] ?? 0) - (30 + extraAnger));
+        recordCharacterMemory(defender, {
+          year: w.currentYear,
+          type: conductReport?.conductTier === 'Brutal Sack & Atrocities' ? 'vendetta' : 'trauma',
+          label: `Lost ${holding.name}`,
+          detail: `Lost ${holding.name} to ${attacker.name}'s siege (${conductReport?.conductTier || 'Occupied'}).`,
+          otherCharacterId: attacker.id,
+          otherCharacterName: attacker.name,
+          opinionDelta: -(15 + Math.round(extraAnger * 0.6)),
+        });
       }
     }
 
     const conductText = conductReport
       ? ` ${conductReport.summary}`
       : '';
+    const siegeAtkLosses = Math.round((siege.maxGarrison || 120) * 0.12);
+    const siegeDefLosses = siege.maxGarrison || 120;
+    const siegeCivLosses = conductReport?.civilianCasualties || 0;
     w.history.unshift({
       id: generateUniqueId('hist_siege_fall'),
       year: w.currentYear,
@@ -1322,6 +1466,12 @@ static resolveSiegeFall(siege: SiegeState, holding: Holding, army: Army, w: Worl
       primaryActorId: attacker?.id,
       secondaryActorId: defender?.id,
       realmId: holding.provinceId,
+      meta: {
+        attackerLosses: siegeAtkLosses,
+        defenderLosses: siegeDefLosses,
+        civilianLosses: siegeCivLosses,
+        totalCasualties: siegeAtkLosses + siegeDefLosses + siegeCivLosses,
+      },
     });
 
     // RECOMPUTE WAR SCORE DYNAMICALLY FROM ALL OCCUPIED HOLDINGS, PROVINCES & BATTLES
@@ -1331,6 +1481,32 @@ static resolveSiegeFall(siege: SiegeState, holding: Holding, army: Army, w: Worl
         (war.attackerLeaderId === attacker?.id && war.defenderLeaderId === defender?.id) ||
         (war.attackerLeaderId === defender?.id && war.defenderLeaderId === attacker?.id)
     );
+
+    const siegeProv = w.provinces?.find((p) => p.id === holding.provinceId);
+    const sx = matchingBurg?.x ?? siegeProv?.capitalX ?? army.targetX;
+    const sy = matchingBurg?.y ?? siegeProv?.capitalY ?? army.targetY;
+    if (sx !== undefined && sy !== undefined) {
+      const siegeMarker: RecentBattleMarker = {
+        id: generateUniqueId('marker_siege'),
+        warId: activeWar?.id || army.warId || '',
+        x: sx,
+        y: sy,
+        holdingName: holding.name,
+        attackerRealmId: occupierRealmId,
+        defenderRealmId: defender?.realmId,
+        attackerColor: army.color,
+        attackerCommanderName: attacker?.name || 'Besieger',
+        defenderCommanderName: defender?.name || 'Garrison',
+        attackerWon: true,
+        attackerCasualties: Math.round((siege.maxGarrison || 120) * 0.12),
+        defenderCasualties: siege.maxGarrison || 120,
+        winnerColor: army.color || '#f59e0b',
+        ttlMonths: 3,
+        year: w.currentYear,
+        isSiegeAssault: true,
+      };
+      w.recentBattles = [siegeMarker, ...(w.recentBattles || [])].slice(0, 12);
+    }
 
     let warEnded = false;
     if (activeWar) {
@@ -1494,8 +1670,14 @@ static resolveSiegeFall(siege: SiegeState, holding: Holding, army: Army, w: Worl
       ? Math.round(Math.min(Math.max(0, loserPurse), 80 * cbMultiplier) * 10) / 10
       : 0;
     if (indemnity > 0 && resolvedLoser) {
+      const victorProfile = evaluateCommanderWarfareProfile(resolvedVictor, undefined, undefined, w);
+      const greedySkim = Math.round(indemnity * victorProfile.skimsReparationsPct * 10) / 10;
+      const crownShare = Math.round((indemnity - greedySkim) * 10) / 10;
       if (victorRealm?.treasury !== undefined) {
-        victorRealm.treasury = Math.round((victorRealm.treasury + indemnity) * 10) / 10;
+        victorRealm.treasury = Math.round((victorRealm.treasury + crownShare) * 10) / 10;
+        if (greedySkim > 0) {
+          resolvedVictor.treasury = Math.round(((resolvedVictor.treasury || 0) + greedySkim) * 10) / 10;
+        }
       } else {
         resolvedVictor.treasury = Math.round(((resolvedVictor.treasury || 0) + indemnity) * 10) / 10;
       }
@@ -1630,14 +1812,29 @@ export function computeArmyDiscipline(
     const stewardship = getCharacterV17Stat(commander, 'STEWARDSHIP');
     score += Math.round((martial - 10) * 1.1 + (stewardship - 10) * 0.6);
 
-    const traits = (commander.personalityTraits || []).map((t: string) => String(t).toLowerCase());
-    if (traits.some((t: string) => t.includes('just') || t.includes('honest') || t.includes('chival') || t.includes('temperate') || t.includes('diligent'))) {
+    const traits = collectAllCharacterTraits(commander).map((t: string) => String(t).toLowerCase());
+    if (traits.some((t: string) =>
+      t.includes('just') ||
+      t.includes('honest') ||
+      t.includes('honorable') ||
+      t.includes('brave') ||
+      t.includes('temperate') ||
+      t.includes('diligent')
+    )) {
       score += 14;
     }
-    if (traits.some((t: string) => t.includes('cruel') || t.includes('sadist') || t.includes('wrath') || t.includes('arbitrary'))) {
+    if (traits.some((t: string) =>
+      t.includes('sadistic') ||
+      t.includes('wrath') ||
+      t.includes('arbitrary')
+    )) {
       score -= 22;
     }
-    if (traits.some((t: string) => t.includes('greedy') || t.includes('callous') || t.includes('zealous'))) {
+    if (traits.some((t: string) =>
+      t.includes('greedy') ||
+      t.includes('callous') ||
+      t.includes('zealous')
+    )) {
       score -= 10;
     }
     if ((commander.treasury ?? 0) < 0) {
@@ -1746,12 +1943,12 @@ export function applyWarConductAndPopulationCasualties(params: {
   const pop = Math.max(50, burg.population || 300);
   const contextScale =
     context === 'siege_fall'
-      ? 1.0
+      ? 0.85
       : context === 'field_battle'
-      ? 0.55
-      : context === 'raid'
       ? 0.45
-      : 0.16; // siege_month
+      : context === 'raid'
+      ? 0.35
+      : 0.05; // siege_month
 
   let civPct = 0.005;
   let extraDev = 0;
@@ -1759,22 +1956,23 @@ export function applyWarConductAndPopulationCasualties(params: {
 
   if (conductTier === 'Orderly Occupation') {
     civPct = 0.004 * contextScale;
-    extraDev = context === 'siege_fall' ? 2 : 0;
+    extraDev = context === 'siege_fall' ? 1 : 0;
     plunderRate = 0.03 * contextScale;
   } else if (conductTier === 'Foraging & Requisitions') {
-    civPct = 0.022 * contextScale;
-    extraDev = Math.round(6 * contextScale);
-    plunderRate = 0.09 * contextScale;
+    civPct = 0.018 * contextScale;
+    extraDev = Math.round(4 * contextScale);
+    plunderRate = 0.08 * contextScale;
   } else if (conductTier === 'Unchecked Pillaging') {
-    civPct = 0.058 * contextScale;
-    extraDev = Math.round(14 * contextScale);
-    plunderRate = 0.18 * contextScale;
+    civPct = 0.045 * contextScale;
+    extraDev = Math.round(11 * contextScale);
+    plunderRate = 0.16 * contextScale;
   } else {
-    // Brutal Sack & Atrocities — complete breakdown of army discipline
-    civPct = 0.115 * contextScale;
-    extraDev = Math.round(24 * contextScale);
-    plunderRate = 0.28 * contextScale;
+    // Brutal Sack & Atrocities — severe breakdown of discipline
+    civPct = 0.085 * contextScale;
+    extraDev = Math.round(19 * contextScale);
+    plunderRate = 0.24 * contextScale;
   }
+  extraDev = Math.min(28, extraDev);
 
   const rawCivDeaths = Math.round(pop * civPct);
   const rawLevyDeaths = Math.round(militaryCasualties * 0.65);
@@ -1784,20 +1982,30 @@ export function applyWarConductAndPopulationCasualties(params: {
     rawLevyDeaths
   );
 
+  const prevDev = burg.devastation || 0;
   if (extraDev > 0) {
-    burg.devastation = Math.min(100, Math.round((burg.devastation || 0) + extraDev));
+    burg.devastation = Math.min(100, Math.round(prevDev + extraDev));
     if (extraDev >= 10) {
       burg.developmentLevel = Math.max(1, (burg.developmentLevel ?? 10) - Math.ceil(extraDev / 6));
     }
   }
+  const newDev = burg.devastation || 0;
 
   const settlementWealth = Math.max(20, (burg.developmentLevel ?? 10) * 14 + Math.round(pop / 80));
-  const plunderedGold = Math.round(settlementWealth * plunderRate);
+  const plunderedGold =
+    context === 'siege_month' && conductTier === 'Orderly Occupation'
+      ? 0
+      : Math.round(settlementWealth * plunderRate);
   if (plunderedGold > 0 && commander) {
     commander.treasury = Math.round((commander.treasury || 0) + plunderedGold);
   }
 
-  // Commander reputation & infamy consequences
+  // Commander & Sovereign reputation, tyranny, and opinion consequences
+  const crossedAtrocityThreshold =
+    extraDev > 25 ||
+    (prevDev <= 25 && newDev > 25) ||
+    (newDev > 25 && (conductTier === 'Unchecked Pillaging' || conductTier === 'Brutal Sack & Atrocities') && context !== 'siege_month');
+
   if (commander && context !== 'siege_month') {
     if (conductTier === 'Orderly Occupation') {
       commander.prestige = (commander.prestige || 100) + 25;
@@ -1811,6 +2019,56 @@ export function applyWarConductAndPopulationCasualties(params: {
           -100,
           (defenderLeader.opinions[commander.id] ?? 0) - 35
         );
+      }
+    }
+    if (conductTier === 'Unchecked Pillaging' || conductTier === 'Brutal Sack & Atrocities' || crossedAtrocityThreshold) {
+      const warAtrocityDef = CRIME_BY_ID.get('war_atrocities');
+      if (warAtrocityDef) {
+        if (!commander.crimes) commander.crimes = [];
+        const alreadyLogged = commander.crimes.some(
+          (cr) => !cr.resolved && cr.crimeId === 'war_atrocities' && cr.burgId === burg.id
+        );
+        if (!alreadyLogged) {
+          commander.crimes.push(
+            createCrimeRecord({
+              def: warAtrocityDef,
+              accused: commander,
+              evidenceStrength: conductTier === 'Brutal Sack & Atrocities' || newDev > 25 ? 'Proven' : 'Circumstantial',
+              world: w,
+              victim: defenderLeader,
+              burgId: burg.id,
+              courtOverride: 'Military',
+            })
+          );
+        }
+      }
+    }
+  }
+
+  if (crossedAtrocityThreshold) {
+    const atkRealm = w.realms?.find((r) => r.id === (commander?.realmId || army.realmId));
+    const atkMonarch = atkRealm?.rulerId ? w.characters.find((c) => c.id === atkRealm.rulerId && c.isAlive !== false) : undefined;
+    const tyrannyGain = newDev >= 50 ? 14 : 9;
+    if (atkRealm) {
+      atkRealm.tyranny = Math.min(100, (atkRealm.tyranny || 0) + tyrannyGain);
+    }
+    for (const culprit of [commander, atkMonarch].filter(Boolean) as Character[]) {
+      culprit.prestige = Math.max(0, (culprit.prestige || 0) - 55);
+      culprit.piety = Math.max(0, (culprit.piety || 0) - 35);
+      culprit.dread = Math.min(100, (culprit.dread || 0) + 10);
+    }
+    // Broad opinion backlash across the victim's realm, domestic peers, and foreign sovereigns
+    for (const peer of w.characters || []) {
+      if (!peer.isAlive || peer.id === commander?.id) continue;
+      const isVictimSide = peer.realmId === burg.stateId;
+      const isSovereign = peer.role === 'Monarch';
+      const isDomesticVassal = atkRealm && peer.realmId === atkRealm.id && peer.id !== atkMonarch?.id;
+      if (!isVictimSide && !isSovereign && !isDomesticVassal) continue;
+      if (!peer.opinions) peer.opinions = {};
+      const penalty = isVictimSide ? -28 : isDomesticVassal ? -16 : -14;
+      if (commander) peer.opinions[commander.id] = Math.max(-100, (peer.opinions[commander.id] ?? 0) + penalty);
+      if (atkMonarch && atkMonarch.id !== peer.id) {
+        peer.opinions[atkMonarch.id] = Math.max(-100, (peer.opinions[atkMonarch.id] ?? 0) + Math.round(penalty * 0.75));
       }
     }
   }
@@ -1849,11 +2107,12 @@ function getHoldingOwnerRealmId(holding: Holding, w: WorldState): string | undef
 }
 
 function getWarSideRealms(war: ActiveWar, w: WorldState): { attackerSide: Set<string>; defenderSide: Set<string> } {
-  const attackerSide = new Set<string>([war.attackerRealmId]);
-  const defenderSide = new Set<string>([war.defenderRealmId]);
+  const attackerSide = new Set<string>([war.attackerRealmId, ...(war.attackerAlliedRealmIds || [])]);
+  const defenderSide = new Set<string>([war.defenderRealmId, ...(war.defenderAlliedRealmIds || [])]);
   const atkRealm = w.realms?.find((r) => r.id === war.attackerRealmId);
   const defRealm = w.realms?.find((r) => r.id === war.defenderRealmId);
   for (const allyId of war.alliedRealmIds || []) {
+    if (attackerSide.has(allyId) || defenderSide.has(allyId)) continue;
     if (atkRealm?.alliedRealmIds?.includes(allyId)) attackerSide.add(allyId);
     else if (defRealm?.alliedRealmIds?.includes(allyId)) defenderSide.add(allyId);
   }
@@ -1876,12 +2135,12 @@ function areRealmsAtWarTogether(realmAId: string | undefined, realmBId: string |
 
 function computeHoldingSettlementWeight(holding: Holding, war: ActiveWar, w: WorldState): number {
   const burg = w.burgs?.find((b) => b.id === holding.id || `holding_${b.id}` === holding.id || holding.id.endsWith(b.id));
-  let base = 8;
-  if (burg?.type === 'Capital Citadel' || burg?.isCapital) base = 28;
-  else if (burg?.type === 'Royal Metropolis' || burg?.type === 'Trade Port' || burg?.type === 'Border Fortress') base = 18;
-  else if (burg?.type === 'Market Town' || holding.estateType === 'Castle' || holding.estateType === 'City') base = 12;
+  let base = 10;
+  if (burg?.type === 'Capital Citadel' || burg?.isCapital) base = 34;
+  else if (burg?.type === 'Royal Metropolis' || burg?.type === 'Trade Port' || burg?.type === 'Border Fortress') base = 22;
+  else if (burg?.type === 'Market Town' || holding.estateType === 'Castle' || holding.estateType === 'City') base = 14;
   const isGoal = (war.targetHoldingIds || []).includes(holding.id);
-  return isGoal ? base + 6 : base;
+  return isGoal ? base + 8 : base;
 }
 
 /**
@@ -1897,7 +2156,7 @@ export function recomputeWarScores(w: WorldState): void {
     const battlePart =
       war.battleWarScore !== undefined
         ? Math.max(-100, Math.min(100, war.battleWarScore))
-        : Math.max(-60, Math.min(60, war.warScore || 0));
+        : Math.max(-65, Math.min(65, war.warScore || 0));
 
     let occupationDelta = 0;
     const provHoldingsById = new Map<string, { totalDef: number; occByAtk: number; totalAtk: number; occByDef: number }>();

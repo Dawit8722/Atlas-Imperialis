@@ -99,7 +99,7 @@ export const ModStudioModal: React.FC<ModStudioModalProps> = ({
           name: packName.trim() || 'Custom Worldsmith Pack',
           version: '1.0.0',
           author: packAuthor.trim() || 'Worldsmith',
-          description: 'Created in RealmSmith No-Code Mod Studio.',
+          description: 'Created in Atlas Imperialis No-Code Mod Studio.',
           enabled: true,
           loadOrder: existingMods.length + 1,
           entries: {},

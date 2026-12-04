@@ -1,4 +1,4 @@
-import { WorldState, WorldCell, TradeRoute } from '../types/world';
+import { WorldState, WorldCell, TradeRoute, Character } from '../types/world';
 import { Army, ArmyWaypoint } from '../types/warfare';
 
 class PathMinHeap {
@@ -202,12 +202,19 @@ export function getCellTerrainCostAndLabel(
   cell: WorldCell,
   seaLevel: number,
   roadSnap: RoadSnap | undefined,
-  season?: WorldState['currentSeason']
+  season?: WorldState['currentSeason'],
+  cmdTraits?: Set<string>
 ): { multiplier: number; label: string; isRoad: boolean } {
   // Water cells are completely impassable to ground paths
   if (cell.elevation < seaLevel) {
     return { multiplier: Infinity, label: 'Sea', isRoad: false };
   }
+
+  const isWinterSoldier = Boolean(cmdTraits && (cmdTraits.has('Winter Soldier') || cmdTraits.has('Frostborn')));
+  const isMountaineer = Boolean(cmdTraits && (cmdTraits.has('Mountaineer') || cmdTraits.has('Mountain Goatherd')));
+  const isDesertNomad = Boolean(cmdTraits && (cmdTraits.has('Desert Nomad') || cmdTraits.has('Desert Fox') || cmdTraits.has('Open Plains Master')));
+  const isForder = Boolean(cmdTraits && (cmdTraits.has('Forder') || cmdTraits.has('Ford Crosser')));
+  const isForestStalker = Boolean(cmdTraits && cmdTraits.has('Forest Stalker'));
 
   if (roadSnap) {
     const baseRoad =
@@ -216,7 +223,7 @@ export function getCellTerrainCostAndLabel(
         : roadSnap.routeType === 'Mountain Pass'
         ? 0.78
         : 0.56;
-    const winterRoad = season === 'Winter' ? 1.12 : 1.0;
+    const winterRoad = season === 'Winter' ? (isWinterSoldier ? 1.04 : 1.12) : 1.0;
     return {
       multiplier: baseRoad * winterRoad,
       label: roadSnap.routeType,
@@ -228,13 +235,13 @@ export function getCellTerrainCostAndLabel(
   let label = 'Plains';
 
   if (cell.reliefType === 'mountain' || cell.elevation >= 0.65) {
-    mult = 3.2;
+    mult = isMountaineer ? 1.76 : 3.2;
     label = 'Mountains';
   } else if (cell.biome === 'Misty Wetland' || cell.reliefType === 'swamp') {
     mult = 2.25;
     label = 'Wetland';
   } else if (cell.reliefType === 'hill' || cell.elevation >= 0.48) {
-    mult = 1.78;
+    mult = isMountaineer ? 1.25 : 1.78;
     label = 'Hills';
   } else if (
     cell.isManualForest ||
@@ -243,20 +250,22 @@ export function getCellTerrainCostAndLabel(
     cell.biome === 'Boreal Taiga' ||
     cell.biome === 'Tropical Rainforest'
   ) {
-    mult = 1.68;
+    mult = isForestStalker ? 1.25 : 1.68;
     label = 'Forest';
   } else if (cell.biome === 'Scorched Desert' || cell.biome === 'Glacial Tundra') {
-    mult = 1.55;
+    mult = isDesertNomad && cell.biome === 'Scorched Desert' ? 1.15 : 1.55;
     label = cell.biome === 'Scorched Desert' ? 'Desert' : 'Tundra';
+  } else if (isDesertNomad) {
+    mult = 0.82;
   }
 
   if (cell.isRiver) {
-    mult += 0.55;
+    mult += isForder ? 0.12 : 0.55;
     if (label === 'Plains') label = 'River Ford';
   }
 
   if (season === 'Winter') {
-    mult *= 1.24;
+    mult *= isWinterSoldier ? 1.06 : 1.24;
   }
 
   return { multiplier: mult, label, isRoad: false };
@@ -272,7 +281,8 @@ function runCellAStar(
   bucketSize: number,
   seaLevel: number,
   season: WorldState['currentSeason'],
-  mode: 'overland' | 'maritime'
+  mode: 'overland' | 'maritime',
+  cmdTraits?: Set<string>
 ): number[] | null {
   if (startIdx === goalIdx) return [startIdx];
   const n = cells.length;
@@ -313,7 +323,7 @@ function runCellAStar(
     const uCell = cells[u];
     const uCostInfo =
       mode === 'overland'
-        ? getCellTerrainCostAndLabel(uCell, seaLevel, roadMap.get(u), season)
+        ? getCellTerrainCostAndLabel(uCell, seaLevel, roadMap.get(u), season, cmdTraits)
         : { multiplier: 1.45, label: 'Naval Crossing', isRoad: false };
     if (!isFinite(uCostInfo.multiplier)) continue;
 
@@ -346,7 +356,7 @@ function runCellAStar(
 
       let edgeMult: number;
       if (mode === 'overland') {
-        const vCostInfo = getCellTerrainCostAndLabel(vCell, seaLevel, roadMap.get(v), season);
+        const vCostInfo = getCellTerrainCostAndLabel(vCell, seaLevel, roadMap.get(v), season, cmdTraits);
         if (!isFinite(vCostInfo.multiplier)) continue;
         edgeMult = uCostInfo.isRoad && vCostInfo.isRoad
           ? Math.min(uCostInfo.multiplier, vCostInfo.multiplier)
@@ -428,7 +438,8 @@ export function computeArmyMarchPath(
   startY: number,
   targetX: number,
   targetY: number,
-  world: WorldState
+  world: WorldState,
+  commander?: Character
 ): {
   waypoints: ArmyWaypoint[];
   totalMarchCost: number;
@@ -440,6 +451,20 @@ export function computeArmyMarchPath(
   destinationPortName?: string;
   seaDistanceKm?: number;
 } {
+  const cmdTraits = commander
+    ? new Set([
+        ...(commander.personalityTraits || []),
+        ...(commander.commanderTraits || []),
+        ...(commander.congenitalTraits || []),
+        ...(commander.physicalHealthTraits || []),
+        ...(commander.v17Traits || []),
+      ])
+    : new Set<string>();
+  let commanderSpeedMult = 1.0;
+  if (cmdTraits.has('Logistician') || cmdTraits.has('Organizer')) commanderSpeedMult *= 1.28;
+  if (cmdTraits.has('Desert Nomad') || cmdTraits.has('Desert Fox') || cmdTraits.has('Open Plains Master')) commanderSpeedMult *= 1.15;
+  if (cmdTraits.has('Shattered Knee') || cmdTraits.has('Clubfooted') || cmdTraits.has('One-Legged')) commanderSpeedMult *= 0.85;
+
   const cells = world.cells || [];
   const straightDist = Math.hypot(targetX - startX, targetY - startY) || 80;
 
@@ -451,7 +476,7 @@ export function computeArmyMarchPath(
     return {
       waypoints,
       totalMarchCost: straightDist,
-      speed: Math.max(0.025, Math.min(0.14, 180 / Math.max(80, straightDist))),
+      speed: Math.max(0.025, Math.min(0.16, (180 / Math.max(80, straightDist)) * commanderSpeedMult)),
       landReachable: true,
     };
   }
@@ -464,7 +489,7 @@ export function computeArmyMarchPath(
   const goalIdx = findNearestCellInBuckets(targetX, targetY, cells, buckets, bucketSize, true, seaLevel);
 
   if (startIdx === goalIdx) {
-    const cInfo = getCellTerrainCostAndLabel(cells[startIdx], seaLevel, roadMap.get(startIdx), world.currentSeason);
+    const cInfo = getCellTerrainCostAndLabel(cells[startIdx], seaLevel, roadMap.get(startIdx), world.currentSeason, cmdTraits);
     const mult = isFinite(cInfo.multiplier) ? cInfo.multiplier : 1.0;
     const totalCost = Math.max(20, straightDist * mult);
     return {
@@ -473,7 +498,7 @@ export function computeArmyMarchPath(
         { x: targetX, y: targetY, cumCost: totalCost, isRoad: cInfo.isRoad, terrainLabel: cInfo.label },
       ],
       totalMarchCost: totalCost,
-      speed: Math.max(0.03, Math.min(0.18, 200 / totalCost)),
+      speed: Math.max(0.03, Math.min(0.20, (200 / totalCost) * commanderSpeedMult)),
       landReachable: true,
     };
   }
@@ -489,7 +514,8 @@ export function computeArmyMarchPath(
     bucketSize,
     seaLevel,
     world.currentSeason,
-    'overland'
+    'overland',
+    cmdTraits
   );
 
   if (landChain && landChain.length >= 1) {
@@ -505,7 +531,7 @@ export function computeArmyMarchPath(
       const cIdx = landChain[i];
       const c = cells[cIdx];
       const rSnap = roadMap.get(cIdx);
-      const info = getCellTerrainCostAndLabel(c, seaLevel, rSnap, world.currentSeason);
+      const info = getCellTerrainCostAndLabel(c, seaLevel, rSnap, world.currentSeason, cmdTraits);
       const mult = isFinite(info.multiplier) ? info.multiplier : 1.0;
       const wx = rSnap && Math.hypot(rSnap.x - c.x, rSnap.y - c.y) <= 22 ? rSnap.x : c.x;
       const wy = rSnap && Math.hypot(rSnap.x - c.x, rSnap.y - c.y) <= 22 ? rSnap.y : c.y;
@@ -524,7 +550,7 @@ export function computeArmyMarchPath(
     }
 
     const endSeg = Math.hypot(targetX - prevX, targetY - prevY);
-    const goalInfo = getCellTerrainCostAndLabel(cells[goalIdx], seaLevel, roadMap.get(goalIdx), world.currentSeason);
+    const goalInfo = getCellTerrainCostAndLabel(cells[goalIdx], seaLevel, roadMap.get(goalIdx), world.currentSeason, cmdTraits);
     const goalMult = isFinite(goalInfo.multiplier) ? goalInfo.multiplier : 1.0;
     cumCost += Math.max(1, endSeg) * goalMult;
     waypoints.push({
@@ -537,7 +563,7 @@ export function computeArmyMarchPath(
 
     const totalMarchCost = Math.max(25, cumCost);
     // Tuned visible march pace so armies visibly travel across the map over multiple steps
-    const speed = Math.max(0.018, Math.min(0.095, 130 / totalMarchCost));
+    const speed = Math.max(0.018, Math.min(0.12, (130 / totalMarchCost) * commanderSpeedMult));
     return { waypoints, totalMarchCost, speed, landReachable: true };
   }
 

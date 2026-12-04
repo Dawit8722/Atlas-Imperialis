@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { Character, WorldState } from '../types/world';
 import { HeraldryShield } from './HeraldryShield';
 import { computeCharacterStats } from '../engine/fantasyTables';
@@ -8,8 +9,11 @@ import {
   EventOption,
   EventDiceCheck,
   generateChronicleEvent,
-  countMatchingTraits,
+  evaluateOptionTraitAlignment,
+  canAffordEventOption,
+  getCharacterAvailableGold,
 } from '../engine/chronicleEventsEngine';
+import { formatCharacterDisplayName } from '../engine/personalityEngine';
 import {
   Crown,
   X,
@@ -18,6 +22,7 @@ import {
   AlertTriangle,
   RefreshCw,
   Sparkles,
+  Lock,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
@@ -48,6 +53,7 @@ export const ChronicleEventModal: React.FC<ChronicleEventModalProps> = ({
     optionLabel: string;
     matchedTraits: string[];
     traitBonus: number;
+    netStressDelta: number;
   } | null>(null);
 
   useEffect(() => {
@@ -79,7 +85,7 @@ export const ChronicleEventModal: React.FC<ChronicleEventModalProps> = ({
     setSeedOffset((prev) => prev + 1);
   };
 
-  return (
+  const modalNode = (
     <AnimatePresence>
       <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
         <motion.div
@@ -123,12 +129,14 @@ export const ChronicleEventModal: React.FC<ChronicleEventModalProps> = ({
                 size={38}
               />
               <div className="flex-1 min-w-0">
-                <div className="font-bold text-amber-200 truncate">{character.name}</div>
+                <div className="font-bold text-amber-200 truncate">
+                  {formatCharacterDisplayName(character)}
+                </div>
                 <div className="text-[11px] text-stone-400 truncate">
                   {character.title} · <span className="text-amber-400">{character.aiArchetype}</span>
                 </div>
               </div>
-              <div className="flex items-center gap-2 font-mono text-[11px] shrink-0">
+              <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums shrink-0">
                 <span className="px-2 py-0.5 bg-stone-950 border border-stone-800 rounded text-amber-400">
                   Prowess: {stats.prowess}
                 </span>
@@ -176,18 +184,34 @@ export const ChronicleEventModal: React.FC<ChronicleEventModalProps> = ({
                   </div>
                 )}
 
+                {resolvedOutcome.netStressDelta !== 0 && (
+                  <div
+                    className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs ${
+                      resolvedOutcome.netStressDelta > 0
+                        ? 'bg-rose-950/40 border-rose-700/50 text-rose-200'
+                        : 'bg-emerald-950/40 border-emerald-700/50 text-emerald-200'
+                    }`}
+                  >
+                    <span>
+                      {resolvedOutcome.netStressDelta > 0
+                        ? `Against Your Nature: +${resolvedOutcome.netStressDelta} Stress incurred.`
+                        : `True to Character: ${resolvedOutcome.netStressDelta} Stress relieved.`}
+                    </span>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center gap-3 p-3.5 bg-stone-950/90 border border-stone-800 rounded-lg">
                   <div className="flex items-center gap-2">
                     {resolvedOutcome.roll.rolls.map((face, i) => (
                       <div
                         key={i}
-                        className="w-10 h-10 rounded-lg bg-stone-900 border-2 border-amber-500/70 flex items-center justify-center text-lg font-bold font-mono text-amber-200 shadow-inner"
+                        className="w-10 h-10 rounded-lg bg-stone-900 border-2 border-amber-500/70 flex items-center justify-center text-lg font-bold font-mono tabular-nums text-amber-200 shadow-inner"
                       >
                         {face}
                       </div>
                     ))}
                   </div>
-                  <div className="text-sm font-mono text-stone-300">
+                  <div className="text-sm font-mono tabular-nums text-stone-300">
                     <span className="text-stone-400">
                       ({resolvedOutcome.roll.rawSum}) {resolvedOutcome.roll.modifier >= 0 ? '+' : ''}
                       {resolvedOutcome.roll.modifier} {resolvedOutcome.roll.statName}
@@ -215,47 +239,79 @@ export const ChronicleEventModal: React.FC<ChronicleEventModalProps> = ({
 
                 {event.options.map((option, idx) => {
                   const isSelected = selectedOptionIndex === idx;
-                  const synergy = countMatchingTraits(character, option.traitRequirements);
-                  const totalModifier = option.diceCheck.modifier + synergy.bonus;
+                  const alignment = evaluateOptionTraitAlignment(character, option);
+                  const affordable = canAffordEventOption(character, option, world);
+                  const canChoose = alignment.isUnlocked && affordable;
+                  const availGold = getCharacterAvailableGold(character, world);
+                  const totalModifier = option.diceCheck.modifier + alignment.synergyBonus;
                   const modSign = totalModifier >= 0 ? `+${totalModifier}` : `${totalModifier}`;
+                  const positiveTraits = Array.from(
+                    new Set([...alignment.matchedSynergy, ...alignment.matchedRelief])
+                  );
 
                   return (
                     <div
                       key={idx}
-                      onClick={() => setSelectedOptionIndex(idx)}
-                      className={`p-3.5 rounded-xl border transition-all cursor-pointer space-y-1.5 ${
-                        isSelected
-                          ? 'bg-amber-950/70 border-amber-500 shadow-lg ring-1 ring-amber-500'
-                          : 'bg-stone-900/80 border-stone-800 hover:border-amber-600/60 hover:bg-stone-900'
+                      onClick={() => canChoose && setSelectedOptionIndex(idx)}
+                      className={`p-3.5 rounded-xl border transition-all space-y-1.5 ${
+                        !canChoose
+                          ? 'bg-stone-900/35 border-stone-800/60 opacity-60 cursor-not-allowed'
+                          : isSelected
+                          ? 'bg-amber-950/70 border-amber-500 shadow-lg ring-1 ring-amber-500 cursor-pointer'
+                          : 'bg-stone-900/80 border-stone-800 hover:border-amber-600/60 hover:bg-stone-900 cursor-pointer'
                       }`}
                     >
                       <div className="flex items-start justify-between gap-2 flex-wrap">
-                        <div className="font-bold text-stone-100 text-sm leading-snug">
-                          {option.label}
+                        <div className="font-bold text-stone-100 text-sm leading-snug flex items-center gap-1.5">
+                          {!canChoose && <Lock className="w-3.5 h-3.5 text-stone-400 shrink-0" />}
+                          <span>{option.label}</span>
+                          {!affordable && option.goldCost && (
+                            <span className="text-[10px] font-sans font-semibold text-rose-400">
+                              (Need {option.goldCost}g · Have {Math.floor(availGold)}g)
+                            </span>
+                          )}
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0 font-sans flex-wrap">
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 bg-amber-950/80 border border-amber-600/60 rounded text-[10px] font-mono text-amber-300">
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 bg-amber-950/80 border border-amber-600/60 rounded text-[10px] font-mono tabular-nums text-amber-300">
                             <Dices className="w-3 h-3" />
                             2d10 {modSign} {option.diceCheck.statName} · DC {option.diceCheck.dc}
                           </span>
-                          {option.traitRequirements && (
+                          {option.requiredAnyTrait && option.requiredAnyTrait.length > 0 && (
                             <span
                               className={`px-1.5 py-0.5 rounded text-[10px] font-medium border ${
-                                synergy.bonus > 0
-                                  ? 'bg-emerald-950/80 border-emerald-600/70 text-emerald-300'
-                                  : 'bg-indigo-950/80 border-indigo-700/60 text-indigo-300'
+                                alignment.isUnlocked
+                                  ? 'bg-violet-950/80 border-violet-500/70 text-violet-200'
+                                  : 'bg-stone-950 border-stone-700 text-stone-400'
                               }`}
-                              title={
-                                synergy.bonus > 0
-                                  ? `Matched trait(s): ${synergy.matched.join(', ')} (+${synergy.bonus} bonus)`
-                                  : `Matching traits grant +2 to Fate Check`
-                              }
                             >
-                              {synergy.bonus > 0
-                                ? `✓ ${synergy.matched.join(', ')} (+${synergy.bonus})`
-                                : option.traitRequirements.join(' / ')}
+                              {alignment.isUnlocked
+                                ? `★ Exclusive: ${alignment.matchedRequired.join(', ')}`
+                                : `Requires: ${alignment.missingTraits.join(' / ')}`}
                             </span>
                           )}
+                          {(alignment.synergyBonus > 0 || alignment.reliefAmount > 0) && (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-medium border bg-emerald-950/80 border-emerald-600/70 text-emerald-300">
+                              ✓ {positiveTraits.join(', ')}
+                              {alignment.synergyBonus > 0 ? ` (+${alignment.synergyBonus} Roll)` : ''}
+                              {alignment.reliefAmount > 0 ? ` (-${alignment.reliefAmount} Stress)` : ''}
+                            </span>
+                          )}
+                          {alignment.conflictStress > 0 && (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-medium border bg-rose-950/85 border-rose-600/70 text-rose-200">
+                              ⚡ Against Nature: {alignment.matchedConflicts.join(', ')} (+{alignment.conflictStress} Stress)
+                            </span>
+                          )}
+                          {option.traitRequirements &&
+                            option.traitRequirements.length > 0 &&
+                            alignment.synergyBonus === 0 &&
+                            alignment.reliefAmount === 0 && (
+                              <span
+                                className="px-1.5 py-0.5 rounded text-[10px] font-medium border bg-indigo-950/70 border-indigo-700/50 text-indigo-300"
+                                title="Matching traits grant +2 to Fate Check and relieve Stress"
+                              >
+                                Favors: {option.traitRequirements.join(' / ')}
+                              </span>
+                            )}
                         </div>
                       </div>
 
@@ -294,7 +350,7 @@ export const ChronicleEventModal: React.FC<ChronicleEventModalProps> = ({
                     setSelectedOptionIndex(null);
                     onClose();
                   }}
-                  className="px-5 py-2.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg transition-all flex items-center gap-2 cursor-pointer shrink-0"
+                  className="px-5 py-2.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg transition-all flex items-center gap-2 cursor-pointer shrink-0 whitespace-nowrap"
                 >
                   <Crown className="w-4 h-4" />
                   <span>Seal &amp; Accept Outcome</span>
@@ -306,14 +362,14 @@ export const ChronicleEventModal: React.FC<ChronicleEventModalProps> = ({
                   <button
                     type="button"
                     onClick={onClose}
-                    className="px-3.5 py-2 text-stone-400 hover:text-stone-200 text-xs font-medium cursor-pointer"
+                    className="px-3.5 py-2 text-stone-400 hover:text-stone-200 text-xs font-medium cursor-pointer whitespace-nowrap shrink-0"
                   >
                     Dismiss
                   </button>
                   <button
                     type="button"
                     onClick={handleDrawAnother}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-stone-800/80 hover:bg-stone-800 border border-stone-700/70 text-stone-300 hover:text-amber-200 text-xs font-medium transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-stone-800/80 hover:bg-stone-800 border border-stone-700/70 text-stone-300 hover:text-amber-200 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
                     title="Draw another court event"
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
@@ -326,15 +382,16 @@ export const ChronicleEventModal: React.FC<ChronicleEventModalProps> = ({
                   onClick={() => {
                     if (selectedOptionIndex !== null) {
                       const opt = event.options[selectedOptionIndex];
-                      const synergy = countMatchingTraits(character, opt.traitRequirements);
+                      const alignment = evaluateOptionTraitAlignment(character, opt);
+                      if (!alignment.isUnlocked || !canAffordEventOption(character, opt, world)) return;
                       const statLabel =
-                        synergy.bonus > 0
+                        alignment.synergyBonus > 0
                           ? `${opt.diceCheck.statName} + Trait`
                           : opt.diceCheck.statName;
                       const roll = rollDiceCheck({
                         sides: 10,
                         count: 2,
-                        modifier: opt.diceCheck.modifier + synergy.bonus,
+                        modifier: opt.diceCheck.modifier + alignment.synergyBonus,
                         statName: statLabel,
                         dc: opt.diceCheck.dc,
                       });
@@ -344,12 +401,13 @@ export const ChronicleEventModal: React.FC<ChronicleEventModalProps> = ({
                         outcomeText: res.outcomeText,
                         updatedWorld: res.updatedWorld,
                         optionLabel: opt.label,
-                        matchedTraits: synergy.matched,
-                        traitBonus: synergy.bonus,
+                        matchedTraits: alignment.matchedSynergy,
+                        traitBonus: alignment.synergyBonus,
+                        netStressDelta: alignment.netStressDelta,
                       });
                     }
                   }}
-                  className={`px-5 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer shrink-0 ${
+                  className={`px-5 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer shrink-0 whitespace-nowrap ${
                     selectedOptionIndex !== null
                       ? 'bg-amber-600 hover:bg-amber-500 text-white shadow-lg shadow-amber-900/30'
                       : 'bg-stone-800 text-stone-500 cursor-not-allowed'
@@ -365,4 +423,6 @@ export const ChronicleEventModal: React.FC<ChronicleEventModalProps> = ({
       </div>
     </AnimatePresence>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
 };

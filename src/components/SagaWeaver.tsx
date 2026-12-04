@@ -2,7 +2,8 @@ import React, { useState } from 'react';
 import { WorldState, SagaStory, LoreEntity, Character } from '../types/world';
 import { PRNG } from '../utils/proceduralNoise';
 import { generateSagaChapterAsync } from '../engine/storyGenerator';
-import { Feather, BookOpen, Sparkles, User, MapPin, Skull } from 'lucide-react';
+import { formatHouseDisplayName } from '../engine/namingEngine';
+import { Feather, BookOpen, Sparkles, User, MapPin, Skull, BookmarkCheck, BookmarkPlus } from 'lucide-react';
 
 export interface GeneratedSagaPayload {
   story: SagaStory;
@@ -13,12 +14,14 @@ export interface GeneratedSagaPayload {
 interface SagaWeaverProps {
   world: WorldState;
   onSagaCreated: (result: GeneratedSagaPayload) => void;
+  onInscribeSaga?: (story: SagaStory) => void;
   onOpenCompendiumForEntity: (entityId: string) => void;
 }
 
 export const SagaWeaver: React.FC<SagaWeaverProps> = ({
   world,
   onSagaCreated,
+  onInscribeSaga,
   onOpenCompendiumForEntity,
 }) => {
   const [protagonistId, setProtagonistId] = useState<string>(() => world.characters[0]?.id || '');
@@ -147,7 +150,7 @@ export const SagaWeaver: React.FC<SagaWeaverProps> = ({
               .filter((c) => c.id !== protagonistId)
               .map((c) => (
                 <option key={c.id} value={c.id}>
-                  {c.name} (House {c.houseName})
+                  {c.name} ({formatHouseDisplayName(c.houseName, c.isNobleHouse)})
                 </option>
               ))}
           </select>
@@ -270,11 +273,35 @@ export const SagaWeaver: React.FC<SagaWeaverProps> = ({
               <p className="italic">{selectedStory.consequences}</p>
             </div>
 
-            {/* Read in WeasyPrint Compendium */}
-            <div className="pt-4 flex justify-end">
+            {/* Inscribe & Open in Imperial Scriptorium Compendium */}
+            <div className="pt-4 flex flex-wrap items-center justify-end gap-2.5">
+              {onInscribeSaga && (() => {
+                const inscribed = (world.loreEntities || []).find(
+                  (e) => e.id === `lore_${selectedStory.id}` && e.isLocked
+                );
+                return (
+                  <button
+                    type="button"
+                    onClick={() => onInscribeSaga(selectedStory)}
+                    className={`flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                      inscribed
+                        ? 'bg-amber-100 border border-amber-400 text-amber-900 hover:bg-amber-200/70'
+                        : 'bg-[#78350F] hover:bg-[#5F290B] text-white'
+                    }`}
+                  >
+                    {inscribed ? (
+                      <BookmarkCheck className="w-3.5 h-3.5" />
+                    ) : (
+                      <BookmarkPlus className="w-3.5 h-3.5" />
+                    )}
+                    <span>{inscribed ? 'Inscribed in Compendium (Locked)' : 'Inscribe in Compendium'}</span>
+                  </button>
+                );
+              })()}
               <button
+                type="button"
                 onClick={() => onOpenCompendiumForEntity(`lore_${selectedStory.id}`)}
-                className="flex items-center gap-1.5 px-4 py-2 bg-stone-900 hover:bg-stone-800 text-white rounded-lg text-xs font-medium transition-colors"
+                className="flex items-center gap-1.5 px-4 py-2 bg-stone-900 hover:bg-stone-800 text-white rounded-lg text-xs font-medium transition-colors cursor-pointer"
               >
                 <BookOpen className="w-3.5 h-3.5" />
                 <span>View in Compendium Lore Book</span>

@@ -67,48 +67,58 @@ export function evaluateGeographicSiteCommodity(
   prng?: PRNG
 ): CommodityType {
   const f = classifyClimateFlags(ctx);
+  // Deterministic contextual hash fallback so callers without a PRNG don't collapse onto opts[0]
+  const hashSeed =
+    Math.abs(
+      Math.round((f.elev || 0.25) * 997) * 31 +
+        Math.round((f.temp || 0.5) * 613) * 17 +
+        Math.round((f.moist || 0.5) * 439) * 13 +
+        (siteType || '').length * 7
+    ) >>> 0;
   const pick = (opts: CommodityType[]): CommodityType =>
-    prng ? opts[Math.floor(prng.next() * opts.length)] : opts[0];
+    prng ? opts[Math.floor(prng.next() * opts.length)] : opts[hashSeed % opts.length];
 
   // 1. Coastal & Estuary Harbors
   if (siteType === 'Estuary Harbor' || f.isCoastal) {
-    if (f.isTundra) return pick(['Dried Fish', 'Furs', 'Amber']);
-    if (f.isTaiga) return pick(['Dried Fish', 'Amber', 'Tar & Pitch', 'Timber']);
+    if (f.isTundra) return pick(['Furs', 'Amber', 'Tar & Pitch', 'Dried Fish', 'Timber']);
+    if (f.isTaiga) return pick(['Timber', 'Amber', 'Tar & Pitch', 'Furs', 'Dried Fish']);
     if (f.isRainforest) return pick(['Spices', 'Pearls', 'Cane Sugar', 'Dyes']);
     if (f.isDesert || f.isSavanna) return pick(['Salt', 'Pearls', 'Myrrh & Resins', 'Spices']);
-    return pick(['Dried Fish', 'Salt', 'Rope & Cordage', 'Wine']);
+    return pick(['Wine', 'Salt', 'Grain', 'Rope & Cordage', 'Wool', 'Dyes', 'Dried Fish']);
   }
 
   // 2. Mountain Passes & Highland Mines
   if (siteType === 'Mountain Pass' || f.isMountain) {
-    if (f.isCold) return pick(['Iron', 'Silver', 'Furs', 'Coal']);
+    if (f.isCold) return pick(['Iron', 'Silver', 'Furs', 'Coal', 'Stone']);
     if (f.isDesert || f.isSavanna) return pick(['Copper', 'Gems', 'Gold', 'Sulfur']);
-    return pick(['Iron', 'Stone', 'Coal', 'Silver']);
+    return pick(['Iron', 'Stone', 'Coal', 'Silver', 'Lead']);
   }
 
   // 3. River Confluences & Fertile Valleys
   if (siteType === 'River Confluence' || siteType === 'Fertile Basin') {
-    if (f.isTundra) return pick(['Dried Fish', 'Furs', 'Livestock']);
-    if (f.isTaiga) return pick(['Timber', 'Furs', 'Honey', 'Dried Fish']);
+    if (f.isTundra) return pick(['Furs', 'Livestock', 'Timber', 'Dried Fish']);
+    if (f.isTaiga) return pick(['Timber', 'Furs', 'Honey', 'Grain', 'Dried Fish']);
     if (f.isWetland) return pick(['Herbs', 'Medicinal Leeches', 'Clay & Pottery', 'Linen & Flax']);
     if (f.isRainforest) return pick(['Spices', 'Cane Sugar', 'Dyes', 'Herbs']);
     if (f.isDesert) return pick(['Cane Sugar', 'Myrrh & Resins', 'Grain', 'Clay & Pottery']);
     if (f.isSavanna) return pick(['Olive Oil', 'Livestock', 'Fine Saffron', 'Grain']);
     if (f.isSteppe) return pick(['Grain', 'Warhorses', 'Livestock', 'Wool']);
-    return f.isMildTemperate && f.elev >= 0.32 ? pick(['Wine', 'Grain', 'Orchard Fruit']) : pick(['Grain', 'Linen & Flax', 'Cheese']);
+    return f.isMildTemperate && f.elev >= 0.32
+      ? pick(['Wine', 'Grain', 'Orchard Fruit', 'Cheese'])
+      : pick(['Grain', 'Linen & Flax', 'Cheese', 'Ale & Beer', 'Wool']);
   }
 
   // 4. General Crossroads / Inland
-  if (f.isTundra) return pick(['Furs', 'Livestock', 'Iron']);
-  if (f.isTaiga) return pick(['Timber', 'Furs', 'Tar & Pitch']);
-  if (f.isWetland) return pick(['Herbs', 'Clay & Pottery', 'Medicinal Leeches']);
+  if (f.isTundra) return pick(['Furs', 'Livestock', 'Iron', 'Stone']);
+  if (f.isTaiga) return pick(['Timber', 'Furs', 'Tar & Pitch', 'Iron']);
+  if (f.isWetland) return pick(['Herbs', 'Clay & Pottery', 'Medicinal Leeches', 'Linen & Flax']);
   if (f.isRainforest) return pick(['Timber', 'Spices', 'Dyes']);
   if (f.isDesert) return pick(['Salt', 'Incense', 'Myrrh & Resins']);
   if (f.isSavanna) return pick(['Livestock', 'Ivory', 'Myrrh & Resins']);
-  if (f.isSteppe) return pick(['Warhorses', 'Wool', 'Livestock']);
+  if (f.isSteppe) return pick(['Warhorses', 'Wool', 'Livestock', 'Grain']);
   if (f.isTemperateForest) return pick(['Timber', 'Honey', 'Herbs', 'Furs']);
   if (f.isHighland) return pick(['Iron', 'Wool', 'Quarried Slate', 'Coal']);
-  return pick(['Grain', 'Wool', 'Ale & Beer', 'Orchard Fruit']);
+  return pick(['Grain', 'Wool', 'Ale & Beer', 'Orchard Fruit', 'Livestock']);
 }
 
 /**
@@ -146,15 +156,21 @@ export function deriveRealisticBurgExports(
       maybeAdd(true, 'Tin', 0.35);
     }
   } else if (f.isCoastal || site === 'Estuary Harbor' || burgType.includes('Port')) {
+    const isFishingBurg = burgType === 'Fishing Port';
     if (f.isTundra) {
-      exports.add('Dried Fish');
-      exports.add('Furs');
-      maybeAdd(true, 'Amber', 0.65);
+      const tundraCoastPool: CommodityType[] = ['Furs', 'Amber', 'Tar & Pitch', 'Dried Fish', 'Timber'];
+      const tundraFishPool: CommodityType[] = ['Furs', 'Dried Fish', 'Amber', 'Tar & Pitch'];
+      exports.add((isFishingBurg ? tundraFishPool : tundraCoastPool)[Math.floor(prng.next() * (isFishingBurg ? tundraFishPool.length : tundraCoastPool.length))]);
+      exports.add(prng.next() < 0.6 ? 'Furs' : 'Amber');
+      maybeAdd(true, 'Dried Fish', isFishingBurg ? 0.65 : 0.25);
     } else if (f.isTaiga) {
-      exports.add('Dried Fish');
+      const taigaCoastPool: CommodityType[] = ['Timber', 'Tar & Pitch', 'Amber', 'Furs', 'Dried Fish'];
+      const taigaFishPool: CommodityType[] = ['Tar & Pitch', 'Dried Fish', 'Timber', 'Amber'];
+      exports.add((isFishingBurg ? taigaFishPool : taigaCoastPool)[Math.floor(prng.next() * (isFishingBurg ? taigaFishPool.length : taigaCoastPool.length))]);
       exports.add(prng.next() < 0.5 ? 'Timber' : 'Tar & Pitch');
       maybeAdd(true, 'Amber', 0.55);
       maybeAdd(true, 'Furs', 0.45);
+      maybeAdd(true, 'Dried Fish', isFishingBurg ? 0.6 : 0.22);
     } else if (f.isRainforest) {
       exports.add('Spices');
       exports.add(prng.next() < 0.55 ? 'Pearls' : 'Dyes');
@@ -163,32 +179,47 @@ export function deriveRealisticBurgExports(
       exports.add('Salt');
       exports.add(prng.next() < 0.5 ? 'Pearls' : 'Myrrh & Resins');
       maybeAdd(f.isSavanna || f.isRiver, 'Spices', 0.55);
-      maybeAdd(true, 'Dried Fish', 0.45);
+      maybeAdd(true, 'Dried Fish', isFishingBurg ? 0.55 : 0.2);
     } else {
-      exports.add('Dried Fish');
-      exports.add('Salt');
-      maybeAdd(f.temp < 0.48, 'Amber', 0.5);
+      const temperateStaples: CommodityType[] = [
+        'Salt',
+        'Wine',
+        'Grain',
+        'Rope & Cordage',
+        'Wool',
+        'Dyes',
+        'Linen & Flax',
+        'Dried Fish',
+      ];
+      const temperateFishPool: CommodityType[] = ['Salt', 'Dried Fish', 'Rope & Cordage', 'Wool', 'Dried Fish'];
+      const primaryCoastal = isFishingBurg
+        ? temperateFishPool[Math.floor(prng.next() * temperateFishPool.length)]
+        : temperateStaples[Math.floor(prng.next() * temperateStaples.length)];
+      exports.add(primaryCoastal);
+      exports.add(prng.next() < 0.45 ? 'Salt' : prng.next() < 0.75 ? 'Grain' : 'Timber');
+      maybeAdd(f.temp < 0.48, 'Amber', 0.48);
       maybeAdd(f.temp >= 0.48, 'Dyes', 0.45);
-      maybeAdd(true, 'Rope & Cordage', 0.4);
-      maybeAdd(f.isMildTemperate && !f.isWetland, 'Wine', 0.35);
+      maybeAdd(true, 'Rope & Cordage', 0.42);
+      maybeAdd(f.isMildTemperate && !f.isWetland, 'Wine', 0.45);
+      maybeAdd(true, 'Dried Fish', isFishingBurg ? 0.7 : 0.2);
     }
   } else if (f.isTundra) {
     exports.add('Furs');
-    exports.add(f.isRiver ? 'Dried Fish' : 'Livestock');
+    exports.add(f.isRiver && prng.next() < 0.35 ? 'Dried Fish' : 'Livestock');
     maybeAdd(true, 'Coal', 0.4);
     maybeAdd(true, 'Stone', 0.4);
   } else if (f.isTaiga) {
     exports.add('Timber');
     exports.add('Furs');
     maybeAdd(true, prng.next() < 0.5 ? 'Tar & Pitch' : 'Beeswax Candles');
-    maybeAdd(f.isRiver, 'Dried Fish', 0.6);
-    maybeAdd(true, 'Honey', 0.35);
+    maybeAdd(f.isRiver, 'Dried Fish', 0.25);
+    maybeAdd(true, 'Honey', 0.4);
   } else if (f.isWetland) {
     exports.add(f.isRiver ? 'Medicinal Leeches' : 'Herbs');
     exports.add('Clay & Pottery');
     maybeAdd(true, 'Linen & Flax', 0.55);
     maybeAdd(true, 'Dyes', 0.45);
-    maybeAdd(f.isRiver, 'Dried Fish', 0.45);
+    maybeAdd(f.isRiver, 'Dried Fish', 0.22);
   } else if (f.isRainforest) {
     exports.add('Spices');
     exports.add(prng.next() < 0.55 ? 'Timber' : 'Dyes');

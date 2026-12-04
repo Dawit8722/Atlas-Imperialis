@@ -1,4 +1,5 @@
 import {
+  AllianceType,
   TitleTier,
   WorldState,
   Character,
@@ -30,11 +31,27 @@ import {
   DiplomaticProposalKind,
 } from '../types/world';
 import {
+  adjudicateTrialWithTraitsAndDice,
   checkMarriageLegality,
   distributeInheritanceTreasury,
+  evaluateMarriageHindrance,
   inferDeathCategory,
+  isLandedNobleCharacter,
   pickContextualDeathCause,
+  routeCrimeToCourt,
+  stepAutonomousJustice,
 } from './deathAndJusticeEngine';
+import {
+  WorldNameRegistry,
+  generateCultureAwareFirstName,
+  generateCultureAwareHouseName,
+  formatCharacterWithHouseSafe,
+  pluralizeTroopCount,
+  sanitizeHouseName,
+} from './namingEngine';
+import { PRNG } from '../utils/proceduralNoise';
+import { createCrimeRecord, getCrimeDefinition } from './crimeCatalog';
+import { ensureBurgTaverns, stepCharacterTavernSocialMonthly } from './tavernEngine';
 import {
   V17_TRAIT_DB,
   getHookMultiplier,
@@ -42,6 +59,8 @@ import {
   computeAIStrategyWeight,
   computeDispositionModifiers,
   syncCharacterTraits,
+  isTraitCompatibleWith,
+  grantCharacterTrait,
   V17Stat,
 } from './v17TraitDB';
 import {
@@ -103,7 +122,10 @@ import { ensureGovernanceInitialized, stepGovernanceSystem } from './governanceE
 import {
   autoEnfeoffExcessHoldings,
   calculateCharacterFeudalStanding,
+  calculateDemesneLimit,
   computeCountyPopulation,
+  ensureDynastyOnTitleGrant,
+  hasEqualMartialGenderLaw,
   recalculateFeudalDemesne,
   reconcileFeudalHierarchy,
   setRealmTruce,
@@ -118,14 +140,38 @@ import {
   calculateNavalCharterCost,
 } from './armyPathfinding';
 import { applyWarDevastationToBurg } from './settlementDevelopmentEngine';
-import { pickSmartBattleTactic, evaluateBattleStrategy } from './battleStrategy';
-import type { BattleTactic, CasusBelliEntry, WarPeaceTerms } from '../types/warfare';
+import {
+  pickSmartBattleTactic,
+  getActiveArmyCommander,
+  getHealthCombatEffects,
+  resolveBattleRoundWithDice,
+  resolvePostBattleCharacterEvolution,
+} from './battleStrategy';
+import type {
+  Army,
+  BattleTactic,
+  CasusBelliEntry,
+  RecentBattleMarker,
+  WarBattleRecord,
+  WarPeaceTerms,
+} from '../types/warfare';
 import {
   TradeNodeEngine,
   EstatesEngine,
   AggressiveExpansionEngine,
   LifestylePerksEngine,
 } from './grandStatecraftEngine';
+import { recordCharacterMemory, maybeAwardEpithet, ensureCharacterPassions } from './personalityEngine';
+import { buildWorldIndex, type WorldTickIndex } from '../utils/worldIndex';
+import { stepAIAutonomy } from './aiAutonomyEngine';
+import { rollDiceCheck } from './diceEngine';
+import {
+  computeCharacterInfluence,
+  getArchetypeBehavioralProfile,
+  getCharacterTraitAwareStressRelief,
+  getPrestigeRank,
+  getStatusTraitMechanics,
+} from './characterStandingEngine';
 
 export { evaluateBilateralConsent };
 // ============================================================================
@@ -244,14 +290,15 @@ export function getGravitasBreakdown(char: Character): GravitasBreakdown {
   };
 }
 
-export function recalculateAllGravitas(w: WorldState): void {
+export function recalculateAllGravitas(w: WorldState, sharedIdx?: WorldTickIndex): void {
   recalculateFeudalDemesne(w);
+  const idx = sharedIdx || buildWorldIndex(w);
   const houseCache = new Map<string, ReturnType<typeof computeHouseProfile>>();
-  for (const c of w.characters || []) {
-    if (c.isAlive === false || !c.organicGravitas) continue;
+  for (const c of idx.livingChars) {
+    if (!c.organicGravitas) continue;
     let hp = houseCache.get(c.houseName);
     if (!hp) {
-      hp = computeHouseProfile(c.houseName, w);
+      hp = computeHouseProfile(c.houseName, w, idx);
       houseCache.set(c.houseName, hp);
     }
     c.organicGravitas.lineagePrestige = Math.max(
@@ -264,15 +311,23 @@ export function recalculateAllGravitas(w: WorldState): void {
 const OPPOSITE_TRAIT_PAIRS: [string, string][] = [
   ['Just', 'Arbitrary'],
   ['Honest', 'Deceitful'],
-  ['Compassionate', 'Cruel'],
+  ['Compassionate', 'Sadistic'],
   ['Compassionate', 'Callous'],
+  ['Compassionate', 'Ruthless'],
   ['Brave', 'Craven'],
   ['Generous', 'Greedy'],
   ['Forgiving', 'Vengeful'],
+  ['Forgiving', 'Sadistic'],
   ['Humble', 'Arrogant'],
   ['Zealous', 'Cynical'],
   ['Patient', 'Impatient'],
+  ['Wrathful', 'Calm'],
+  ['Wrathful', 'Patient'],
+  ['Diligent', 'Lazy'],
+  ['Gregarious', 'Shy'],
+  ['Gregarious', 'Reclusive'],
   ['Temperate', 'Gluttonous'],
+  ['Temperate', 'Drunkard'],
   ['Chaste', 'Lustful'],
   ['Content', 'Ambitious'],
   ['Trusting', 'Paranoid'],
@@ -296,43 +351,50 @@ function computeTraitAffinity(a: Character, b: Character): number {
   return score;
 }
 
-export function recalculateCharacterRelationships(w: WorldState): void {
-  const living = (w.characters || []).filter((c) => c.isAlive);
+export function recalculateCharacterRelationships(w: WorldState, sharedIdx?: WorldTickIndex): void {
+  const idx = sharedIdx || buildWorldIndex(w);
+  const living = idx.livingChars;
   if (living.length === 0) return;
 
-  const activeWars = w.activeWars || [];
   const isAtWar = (r1?: string, r2?: string) =>
-    Boolean(
-      r1 &&
-        r2 &&
-        r1 !== r2 &&
-        activeWars.some(
-          (war) =>
-            (war.attackerRealmId === r1 && war.defenderRealmId === r2) ||
-            (war.attackerRealmId === r2 && war.defenderRealmId === r1)
-        )
-    );
+    Boolean(r1 && r2 && r1 !== r2 && idx.warPairs.has(`${r1}|${r2}`));
 
-  // Determine notable rulers & same-realm circles
-  const monarchIds = new Set((w.realms || []).map((r) => r.rulerId).filter(Boolean));
+  const monarchIds = new Set<string>();
+  const monarchChars: Character[] = [];
+  for (const r of w.realms || []) {
+    if (r.rulerId) {
+      monarchIds.add(r.rulerId);
+      const mc = idx.charById.get(r.rulerId);
+      if (mc && mc.isAlive !== false) monarchChars.push(mc);
+    }
+  }
 
   for (const a of living) {
     if (!a.opinions) a.opinions = {};
 
-    const peers = living.filter(
-      (b) =>
-        b.id !== a.id &&
-        (b.realmId === a.realmId ||
-          monarchIds.has(b.id) ||
-          a.spouseId === b.id ||
-          a.friendId === b.id ||
-          a.rivalId === b.id ||
-          a.loverId === b.id ||
-          a.liegeId === b.id ||
-          b.liegeId === a.id)
-    );
+    const peerSet = new Set<Character>();
+    const sameRealm = idx.livingByRealm.get(a.realmId);
+    if (sameRealm) {
+      for (const b of sameRealm) {
+        if (b.id !== a.id) peerSet.add(b);
+      }
+    }
+    for (const mc of monarchChars) {
+      if (mc.id !== a.id) peerSet.add(mc);
+    }
+    for (const relId of [a.spouseId, a.friendId, a.rivalId, a.loverId, a.liegeId]) {
+      if (!relId || relId === a.id) continue;
+      const rc = idx.charById.get(relId);
+      if (rc && rc.isAlive !== false) peerSet.add(rc);
+    }
+    const directVassals = idx.vassalsByLiege.get(a.id);
+    if (directVassals) {
+      for (const v of directVassals) {
+        if (v.id !== a.id) peerSet.add(v);
+      }
+    }
 
-    for (const b of peers) {
+    for (const b of peerSet) {
       const existing = a.opinions[b.id];
       let target = existing;
 
@@ -375,43 +437,47 @@ export function recalculateCharacterRelationships(w: WorldState): void {
     if (!isNotable) continue;
 
     if (!a.friendId) {
-      const candidate = living
-        .filter(
-          (b) =>
-            b.id !== a.id &&
-            b.realmId === a.realmId &&
-            b.id !== a.rivalId &&
-            (a.opinions[b.id] ?? 0) >= 24
-        )
-        .sort((x, y) => (a.opinions[y.id] ?? 0) - (a.opinions[x.id] ?? 0))[0];
-      if (candidate) {
-        a.friendId = candidate.id;
-        if (!candidate.friendId) candidate.friendId = a.id;
-        a.opinions[candidate.id] = Math.min(100, Math.max(a.opinions[candidate.id] ?? 30, 45));
-        candidate.opinions[a.id] = Math.min(100, Math.max(candidate.opinions[a.id] ?? 30, 45));
+      let bestFriend: Character | undefined;
+      let bestFriendOp = 23;
+      const realmPool = idx.livingByRealm.get(a.realmId) || [];
+      for (const b of realmPool) {
+        if (b.id === a.id || b.id === a.rivalId) continue;
+        const op = a.opinions[b.id] ?? 0;
+        if (op > bestFriendOp) {
+          bestFriendOp = op;
+          bestFriend = b;
+        }
+      }
+      if (bestFriend) {
+        a.friendId = bestFriend.id;
+        if (!bestFriend.friendId) bestFriend.friendId = a.id;
+        a.opinions[bestFriend.id] = Math.min(100, Math.max(a.opinions[bestFriend.id] ?? 30, 45));
+        bestFriend.opinions[a.id] = Math.min(100, Math.max(bestFriend.opinions[a.id] ?? 30, 45));
       }
     }
 
     if (!a.rivalId) {
-      const candidate = living
-        .filter(
-          (b) =>
-            b.id !== a.id &&
-            b.id !== a.friendId &&
-            b.id !== a.spouseId &&
-            (a.opinions[b.id] ?? 0) <= -20
-        )
-        .sort((x, y) => (a.opinions[x.id] ?? 0) - (a.opinions[y.id] ?? 0))[0];
-      if (candidate) {
-        a.rivalId = candidate.id;
-        if (!candidate.rivalId) candidate.rivalId = a.id;
-        a.opinions[candidate.id] = Math.max(-100, Math.min(a.opinions[candidate.id] ?? -30, -45));
-        candidate.opinions[a.id] = Math.max(-100, Math.min(candidate.opinions[a.id] ?? -30, -45));
+      let bestRival: Character | undefined;
+      let worstOp = -19;
+      for (const [peerId, op] of Object.entries(a.opinions)) {
+        if (op >= worstOp) continue;
+        if (peerId === a.id || peerId === a.friendId || peerId === a.spouseId) continue;
+        const b = idx.charById.get(peerId);
+        if (b && b.isAlive !== false) {
+          worstOp = op;
+          bestRival = b;
+        }
+      }
+      if (bestRival) {
+        a.rivalId = bestRival.id;
+        if (!bestRival.rivalId) bestRival.rivalId = a.id;
+        a.opinions[bestRival.id] = Math.max(-100, Math.min(a.opinions[bestRival.id] ?? -30, -45));
+        bestRival.opinions[a.id] = Math.max(-100, Math.min(bestRival.opinions[a.id] ?? -30, -45));
       }
     }
   }
 
-  recalculateDynamicLoyalty(w, false);
+  recalculateDynamicLoyalty(w, false, idx);
 }
 
 /**
@@ -425,16 +491,25 @@ export function recalculateCharacterRelationships(w: WorldState): void {
 export function computeDynamicLoyaltyTarget(
   c: Character,
   w: WorldState,
-  options?: { isInExclave?: boolean }
+  options?: {
+    isInExclave?: boolean;
+    idx?: WorldTickIndex;
+    houseCache?: Map<string, ReturnType<typeof computeHouseProfile>>;
+  }
 ): number {
-  const primaryRealm = w.realms?.find((r) => r.id === c.realmId);
+  const idx = options?.idx;
+  const primaryRealm = idx
+    ? idx.realmById.get(c.realmId)
+    : w.realms?.find((r) => r.id === c.realmId);
   const isRealmMonarch = c.id === primaryRealm?.rulerId || c.role === 'Monarch';
   if (isRealmMonarch) return 100;
 
   const effectiveLiegeId = c.liegeId || primaryRealm?.rulerId;
   if (!effectiveLiegeId) return c.loyalty ?? 60;
 
-  const liege = w.characters.find((x) => x.id === effectiveLiegeId);
+  const liege = idx
+    ? idx.charById.get(effectiveLiegeId)
+    : w.characters.find((x) => x.id === effectiveLiegeId);
   if (!liege) return c.loyalty ?? 60;
 
   const op = c.opinions?.[liege.id] ?? 0;
@@ -479,34 +554,67 @@ export function computeDynamicLoyaltyTarget(
     target += 8;
   }
 
-  // House Prestige negotiating leverage
+  // House Prestige negotiating leverage (cached per tick)
   if (c.houseName && liege.houseName && c.houseName !== liege.houseName) {
-    const liegeHouse = computeHouseProfile(liege.houseName, w);
-    const vassalHouse = computeHouseProfile(c.houseName, w);
+    let liegeHouse = options?.houseCache?.get(liege.houseName);
+    if (!liegeHouse) {
+      liegeHouse = computeHouseProfile(liege.houseName, w, idx);
+      options?.houseCache?.set(liege.houseName, liegeHouse);
+    }
+    let vassalHouse = options?.houseCache?.get(c.houseName);
+    if (!vassalHouse) {
+      vassalHouse = computeHouseProfile(c.houseName, w, idx);
+      options?.houseCache?.set(c.houseName, vassalHouse);
+    }
     target += Math.max(-10, Math.min(12, Math.round((liegeHouse.negotiatingPower - vassalHouse.negotiatingPower) * 0.35)));
   }
 
-  const realm = w.realms?.find((r) => r.id === c.realmId);
-  if (realm?.government) {
-    target += getGovernmentProfile(realm.government).vassalLoyaltyMod;
+  if (primaryRealm?.government) {
+    target += getGovernmentProfile(primaryRealm.government).vassalLoyaltyMod;
   }
+
+  // Liege Prestige Rank & Status Trait Loyalty Aura
+  const liegePrestige = getPrestigeRank(liege.prestige);
+  target += liegePrestige.vassalLoyaltyBonus;
+  const liegeStatus = getStatusTraitMechanics(liege.statusTrait);
+  target += liegeStatus.vassalLoyaltyAura;
 
   if ((w.hegemony || 1) < 0.75) target -= 8;
   if ((liege.dread || 0) > 65) target += 8;
   if (options?.isInExclave) target -= 24;
 
+  // Demesne Overextension Penalty: Subjects resent an overlord hoarding titles past their administrative capacity
+  const liegeHeldCount =
+    liege.heldHoldingIds?.length ??
+    (w.burgs || []).filter((b) => b.ownerId === liege.id).length;
+  const liegeLimit = liege.demesneLimit ?? calculateDemesneLimit(liege);
+  const liegeExcess = Math.max(0, liegeHeldCount - liegeLimit);
+  if (liegeExcess > 0) {
+    target -= Math.min(28, liegeExcess * 6);
+  }
+  const ownHeldCount = c.heldHoldingIds?.length ?? 0;
+  const ownLimit = c.demesneLimit ?? calculateDemesneLimit(c);
+  if (ownHeldCount > ownLimit) {
+    target -= Math.min(12, (ownHeldCount - ownLimit) * 3);
+  }
+
   return Math.max(5, Math.min(100, Math.round(target)));
 }
 
-export function recalculateDynamicLoyalty(w: WorldState, immediate = false): void {
-  for (const c of w.characters || []) {
-    if (c.isAlive === false) continue;
-    const primaryRealm = w.realms?.find((r) => r.id === c.realmId);
+export function recalculateDynamicLoyalty(
+  w: WorldState,
+  immediate = false,
+  sharedIdx?: WorldTickIndex
+): void {
+  const idx = sharedIdx || buildWorldIndex(w);
+  const houseCache = new Map<string, ReturnType<typeof computeHouseProfile>>();
+  for (const c of idx.livingChars) {
+    const primaryRealm = idx.realmById.get(c.realmId);
     if (c.id === primaryRealm?.rulerId || c.role === 'Monarch') {
       c.loyalty = 100;
       continue;
     }
-    const target = computeDynamicLoyaltyTarget(c, w);
+    const target = computeDynamicLoyaltyTarget(c, w, { idx, houseCache });
     if (immediate || c.loyalty === undefined) {
       c.loyalty = target;
     } else {
@@ -569,6 +677,22 @@ export function killCharacter(
   if (victim.deathYear === undefined) victim.deathYear = w.currentYear;
   victim.causeOfDeath = cause;
   victim.deathCategory = category || inferDeathCategory(cause);
+  if (victim.spouseId) {
+    if (!victim.formerSpouseIds) victim.formerSpouseIds = [];
+    if (!victim.formerSpouseIds.includes(victim.spouseId)) {
+      victim.formerSpouseIds.push(victim.spouseId);
+    }
+    const livingSpouse = w.characters?.find((sp) => sp.id === victim.spouseId);
+    if (livingSpouse) {
+      if (!livingSpouse.formerSpouseIds) livingSpouse.formerSpouseIds = [];
+      if (!livingSpouse.formerSpouseIds.includes(victim.id)) {
+        livingSpouse.formerSpouseIds.push(victim.id);
+      }
+      if (livingSpouse.spouseId === victim.id) {
+        livingSpouse.spouseId = undefined;
+      }
+    }
+  }
 
   if (isNotableForDeathChronicle(victim, w)) {
     if (!w.history) w.history = [];
@@ -578,7 +702,7 @@ export function killCharacter(
       year: w.currentYear,
       title: `Passing of ${rankLabel} ${victim.name}`,
       category: 'Death',
-      description: `${rankLabel} ${victim.name} of House ${victim.houseName || 'Noble'} died of ${cause} at the age of ${victim.age}.`,
+      description: `${rankLabel} ${formatCharacterWithHouseSafe(victim.name, victim.houseName)} died of ${cause} at the age of ${victim.age}.`,
       primaryActorId: victim.id,
       realmId: victim.realmId,
     });
@@ -589,7 +713,8 @@ export function killCharacter(
       (e) => e.characterId === victim.id || e.id === `lore_${victim.id}`
     );
     if (loreEntry) {
-      loreEntry.summary = `Late noble of House ${victim.houseName} (Age ${victim.age}, d. ${w.currentYear}) · ${victim.houseMotto || cause}.`;
+      const safeVictHouse = sanitizeHouseName(victim.houseName);
+      loreEntry.summary = `Late ${safeVictHouse ? `noble of House ${safeVictHouse}` : 'notable figure'} (Age ${victim.age}, d. ${w.currentYear}) · ${victim.houseMotto || cause}.`;
     }
   }
 
@@ -624,16 +749,18 @@ export function cleanupDeceasedAndEnsureSuccessors(w: WorldState): void {
   if (!w.characters) return;
 
   // 1. Trigger succession for any dead noble still referenced as owner/ruler before purging
-  const deadIds = new Set<string>(w.characters.filter((c) => !c.isAlive).map((c) => c.id));
+  const deadIds = new Set<string>();
+  const referencedDeadIds = new Set<string>();
+  if (w.monarchId) referencedDeadIds.add(w.monarchId);
+  for (const r of w.realms || []) if (r.rulerId) referencedDeadIds.add(r.rulerId);
+  for (const ct of w.counties || []) if (ct.rulerId) referencedDeadIds.add(ct.rulerId);
+  for (const b of w.burgs || []) if (b.ownerId) referencedDeadIds.add(b.ownerId);
+  for (const h of w.holdings || []) if (h.ownerId) referencedDeadIds.add(h.ownerId);
+
   for (const dead of w.characters) {
     if (!dead.isAlive) {
-      const stillReferenced =
-        w.monarchId === dead.id ||
-        w.realms?.some((r) => r.rulerId === dead.id) ||
-        w.counties?.some((ct) => ct.rulerId === dead.id) ||
-        w.burgs?.some((b) => b.ownerId === dead.id) ||
-        w.holdings?.some((h) => h.ownerId === dead.id);
-      if (stillReferenced) {
+      deadIds.add(dead.id);
+      if (referencedDeadIds.has(dead.id)) {
         const res = SuccessionEngine.resolveSuccession(dead, w);
         if (res.events.length > 0) {
           if (!w.history) w.history = [];
@@ -670,13 +797,17 @@ export function cleanupDeceasedAndEnsureSuccessors(w: WorldState): void {
     enqueueRef(cur.motherId);
     enqueueRef(cur.spouseId);
   }
-  w.characters = w.characters.filter(
-    (c) =>
+  w.characters = w.characters.filter((c) => {
+    if (c.isTransientTrialActor && (c.isAlive === false || c.isBanished || c.isPenalConscript || c.isMonk)) {
+      return false;
+    }
+    return (
       c.isAlive !== false ||
       Boolean((c.houseName || '').trim()) ||
       Boolean(c.isNobleHouse) ||
       referencedAncestorIds.has(c.id)
-  );
+    );
+  });
   const aliveSet = new Set(w.characters.filter((c) => c.isAlive !== false).map((c) => c.id));
 
   // Helper to ensure every realm has at least a living ruler and living nobles
@@ -684,12 +815,14 @@ export function cleanupDeceasedAndEnsureSuccessors(w: WorldState): void {
     let realmAlive = w.characters.filter((c) => c.realmId === realm.id && c.isAlive !== false);
     const realmCleanName = stripRealmPrefix(realm.name);
     if (realmAlive.length === 0) {
-      const houseBase = realmCleanName.split(' ')[0] || 'Valen';
       const capBurg = w.burgs?.find((b) => b.stateId === realm.id && b.isCapital) || w.burgs?.find((b) => b.stateId === realm.id);
+      const existingHouses = new Set((w.characters || []).map((c) => sanitizeHouseName(c.houseName).toLowerCase()).filter(Boolean));
+      const houseBase = generateCultureAwareHouseName(realm.culture, existingHouses, realmCleanName.split(' ')[0], `${realm.id}_restore_${w.currentYear}`);
+      const restoredFirst = generateCultureAwareFirstName(realm.culture, 'male', [], `${realm.id}_rest_first_${w.currentYear}`);
       const restoredRank = getRealmSovereignRank(realm, 'male');
       const freshMonarch: Character = {
         id: generateUniqueId('char_succ'),
-        name: `Aldric of House ${houseBase}`,
+        name: `${restoredFirst} of House ${houseBase}`,
         houseName: houseBase,
         houseMotto: 'Endure and Ascend',
         title: `${restoredRank.rankTitle} of ${realmCleanName}`,
@@ -725,7 +858,8 @@ export function cleanupDeceasedAndEnsureSuccessors(w: WorldState): void {
         menAtArms: 180,
         ambition: 'Restore dynastic order across the realm',
         tragicFlaw: 'Pride in restored lineage',
-        darkSecret: 'Ascended during an interregnum council crisis',
+        darkSecret: 'None',
+        darkSecretRevealed: false,
         sacredOath: 'Uphold the ancient charters',
         knownSecrets: [],
         hooksHeld: [],
@@ -737,6 +871,7 @@ export function cleanupDeceasedAndEnsureSuccessors(w: WorldState): void {
         isNobleHouse: true,
         hasPersonalBanner: true,
       };
+      ensureCharacterPassions(freshMonarch);
       w.characters.push(freshMonarch);
       aliveSet.add(freshMonarch.id);
       realmAlive = [freshMonarch];
@@ -775,7 +910,18 @@ export function cleanupDeceasedAndEnsureSuccessors(w: WorldState): void {
     );
     if (!hasHeir && ruler) {
       const heirMale = Math.random() < 0.82;
-      const heirFirst = heirMale ? ['Cassian', 'Alaric', 'Godfrey', 'Valen', 'Roland'][Math.floor(Math.random() * 5)] : ['Aurelia', 'Elysia', 'Isolde', 'Beatrix', 'Seraphina'][Math.floor(Math.random() * 5)];
+      const existingRealmFirsts = realmAlive.map((c) => c.name);
+      const heirFirst = generateCultureAwareFirstName(
+        realm.culture,
+        heirMale ? 'male' : 'female',
+        existingRealmFirsts,
+        `${realm.id}_heir_${w.currentYear}_${w.characters.length}`
+      );
+      if (!sanitizeHouseName(ruler.houseName)) {
+        const capBurg = w.burgs?.find((b) => b.id === realm.capitalBurgId || b.stateId === realm.id);
+        ensureDynastyOnTitleGrant(ruler, capBurg, w);
+      }
+      const heirHouse = sanitizeHouseName(ruler.houseName) || generateCultureAwareHouseName(realm.culture, undefined, realmCleanName);
       const rulerRankForHeir = getRealmSovereignRank(realm, ruler.gender);
       const heirStyle = getHeirStyleForRealm(
         realm,
@@ -784,8 +930,8 @@ export function cleanupDeceasedAndEnsureSuccessors(w: WorldState): void {
       );
       const heirChar: Character = {
         id: generateUniqueId('char_heir'),
-        name: `${heirFirst} of House ${ruler.houseName}`,
-        houseName: ruler.houseName,
+        name: `${heirFirst} of House ${heirHouse}`,
+        houseName: heirHouse,
         houseMotto: ruler.houseMotto || 'Honor Above All',
         title: heirStyle.title,
         role: rulerRankForHeir.isRoyalOrHigher ? 'Crown Heir' : 'Heir',
@@ -823,7 +969,8 @@ export function cleanupDeceasedAndEnsureSuccessors(w: WorldState): void {
         menAtArms: 75,
         ambition: 'Prepare for lawful succession',
         tragicFlaw: 'Youthful impatience',
-        darkSecret: 'Unproven on the field of battle',
+        darkSecret: 'None',
+        darkSecretRevealed: false,
         sacredOath: 'Serve the Crown faithfully',
         knownSecrets: [],
         hooksHeld: [],
@@ -835,6 +982,7 @@ export function cleanupDeceasedAndEnsureSuccessors(w: WorldState): void {
           ? cloneCoatOfArmsData(ruler.coatOfArms)
           : generateRealmHeraldry(`${realm.id}_House_${ruler.houseName}`),
       };
+      ensureCharacterPassions(heirChar);
       ruler.heirId = heirChar.id;
       if (!ruler.children) ruler.children = [];
       ruler.children.push(heirChar.id);
@@ -872,6 +1020,14 @@ export function cleanupDeceasedAndEnsureSuccessors(w: WorldState): void {
   }
 
   // 3. Guarantee w.monarchId, counties, burgs, holdings, armies, activeWars, factions only point to alive IDs
+  const cleanupRealmById = new Map((w.realms || []).map((r) => [r.id, r]));
+  const cleanupCountyById = new Map((w.counties || []).map((ct) => [ct.id, ct]));
+  const cleanupBurgById = new Map((w.burgs || []).map((bg) => [bg.id, bg]));
+  const cleanupHoldingById = new Map((w.holdings || []).map((hh) => [hh.id, hh]));
+  const cleanupArmyById = new Map((w.armies || []).map((am) => [am.id, am]));
+  const cleanupWarById = new Map((w.activeWars || []).map((wr) => [wr.id, wr]));
+  const cleanupCharById = new Map(w.characters.map((ch) => [ch.id, ch]));
+
   const primaryRealmRuler = w.realms?.[0]?.rulerId;
   const firstLivingChar = w.characters.find((c) => c.isAlive !== false);
   if (!w.monarchId || !aliveSet.has(w.monarchId)) {
@@ -880,10 +1036,11 @@ export function cleanupDeceasedAndEnsureSuccessors(w: WorldState): void {
 
   for (const county of w.counties || []) {
     if (!county.rulerId || !aliveSet.has(county.rulerId)) {
-      const realm = w.realms?.find((r) => r.id === county.realmId);
+      const realm = cleanupRealmById.get(county.realmId);
+      const realmRuler = realm?.rulerId ? cleanupCharById.get(realm.rulerId) : undefined;
       const fallbackOwner =
         w.characters.find((c) => c.isAlive !== false && c.countyId === county.id) ||
-        w.characters.find((c) => c.isAlive !== false && c.id === realm?.rulerId) ||
+        (realmRuler && realmRuler.isAlive !== false ? realmRuler : undefined) ||
         w.characters.find((c) => c.isAlive !== false && c.realmId === county.realmId) ||
         firstLivingChar;
       if (fallbackOwner) county.rulerId = fallbackOwner.id;
@@ -892,11 +1049,13 @@ export function cleanupDeceasedAndEnsureSuccessors(w: WorldState): void {
 
   for (const burg of w.burgs || []) {
     if (!burg.ownerId || !aliveSet.has(burg.ownerId)) {
-      const county = w.counties?.find((ct) => ct.id === burg.countyId);
-      const realm = w.realms?.find((r) => r.id === burg.stateId);
+      const county = cleanupCountyById.get(burg.countyId);
+      const realm = cleanupRealmById.get(burg.stateId);
+      const ctChar = county?.rulerId ? cleanupCharById.get(county.rulerId) : undefined;
+      const rlChar = realm?.rulerId ? cleanupCharById.get(realm.rulerId) : undefined;
       const successor =
-        w.characters.find((c) => c.id === county?.rulerId && c.isAlive !== false) ||
-        w.characters.find((c) => c.id === realm?.rulerId && c.isAlive !== false) ||
+        (ctChar && ctChar.isAlive !== false ? ctChar : undefined) ||
+        (rlChar && rlChar.isAlive !== false ? rlChar : undefined) ||
         firstLivingChar;
       if (successor) {
         burg.ownerId = successor.id;
@@ -907,12 +1066,16 @@ export function cleanupDeceasedAndEnsureSuccessors(w: WorldState): void {
 
   for (const holding of w.holdings || []) {
     if (!holding.ownerId || !aliveSet.has(holding.ownerId)) {
-      const matchingBurg = w.burgs?.find((b) => `holding_${b.id}` === holding.id || b.id === holding.id);
-      const county = w.counties?.find((ct) => ct.id === holding.provinceId);
+      const strippedId = holding.id.startsWith('holding_') ? holding.id.slice(8) : holding.id;
+      const matchingBurg = cleanupBurgById.get(holding.id) || cleanupBurgById.get(strippedId);
+      const county = cleanupCountyById.get(holding.provinceId);
+      const bgChar = matchingBurg?.ownerId ? cleanupCharById.get(matchingBurg.ownerId) : undefined;
+      const ctChar = county?.rulerId ? cleanupCharById.get(county.rulerId) : undefined;
+      const monChar = w.monarchId ? cleanupCharById.get(w.monarchId) : undefined;
       const successor =
-        w.characters.find((c) => c.id === matchingBurg?.ownerId && c.isAlive !== false) ||
-        w.characters.find((c) => c.id === county?.rulerId && c.isAlive !== false) ||
-        w.characters.find((c) => c.id === w.monarchId && c.isAlive !== false) ||
+        (bgChar && bgChar.isAlive !== false ? bgChar : undefined) ||
+        (ctChar && ctChar.isAlive !== false ? ctChar : undefined) ||
+        (monChar && monChar.isAlive !== false ? monChar : undefined) ||
         firstLivingChar;
       if (successor) holding.ownerId = successor.id;
     }
@@ -920,11 +1083,11 @@ export function cleanupDeceasedAndEnsureSuccessors(w: WorldState): void {
 
   for (const war of w.activeWars || []) {
     if (!aliveSet.has(war.attackerLeaderId)) {
-      const realm = w.realms?.find((r) => r.id === war.attackerRealmId);
+      const realm = cleanupRealmById.get(war.attackerRealmId);
       if (realm?.rulerId && aliveSet.has(realm.rulerId)) war.attackerLeaderId = realm.rulerId;
     }
     if (!aliveSet.has(war.defenderLeaderId)) {
-      const realm = w.realms?.find((r) => r.id === war.defenderRealmId);
+      const realm = cleanupRealmById.get(war.defenderRealmId);
       if (realm?.rulerId && aliveSet.has(realm.rulerId)) war.defenderLeaderId = realm.rulerId;
     }
   }
@@ -935,24 +1098,24 @@ export function cleanupDeceasedAndEnsureSuccessors(w: WorldState): void {
         ? army.attackerId
         : w.realms?.find((r) => r.rulerId && aliveSet.has(r.rulerId))?.rulerId;
       if (leaderId) {
-        const leader = w.characters.find((c) => c.id === leaderId);
+        const leader = cleanupCharById.get(leaderId);
         army.commanderId = leaderId;
         army.commanderName = leader ? `${getCharacterRankTitle(leader, w)} ${leader.name}` : army.commanderName;
       }
     }
     if (!aliveSet.has(army.attackerId)) {
-      const war = (w.activeWars || []).find((wr) => wr.id === army.warId);
+      const war = army.warId ? cleanupWarById.get(army.warId) : undefined;
       if (war) army.attackerId = army.isDefender ? war.defenderLeaderId : war.attackerLeaderId;
     }
     if (!aliveSet.has(army.defenderId)) {
-      const war = (w.activeWars || []).find((wr) => wr.id === army.warId);
+      const war = army.warId ? cleanupWarById.get(army.warId) : undefined;
       if (war) army.defenderId = army.isDefender ? war.attackerLeaderId : war.defenderLeaderId;
     }
   }
 
   for (const siege of w.activeSieges || []) {
     if (!aliveSet.has(siege.attackerCommanderId)) {
-      const besieger = (w.armies || []).find((a) => a.id === siege.besiegerArmyId);
+      const besieger = cleanupArmyById.get(siege.besiegerArmyId);
       const fallbackAtk =
         (besieger?.commanderId && aliveSet.has(besieger.commanderId) ? besieger.commanderId : undefined) ||
         (besieger?.attackerId && aliveSet.has(besieger.attackerId) ? besieger.attackerId : undefined) ||
@@ -960,9 +1123,10 @@ export function cleanupDeceasedAndEnsureSuccessors(w: WorldState): void {
       if (fallbackAtk) siege.attackerCommanderId = fallbackAtk;
     }
     if (!aliveSet.has(siege.defenderLeaderId)) {
-      const h = w.holdings?.find((hh) => hh.id === siege.holdingId);
-      const b = w.burgs?.find((bg) => `holding_${bg.id}` === siege.holdingId || bg.id === siege.holdingId);
-      const r = b ? w.realms?.find((rl) => rl.id === b.stateId) : undefined;
+      const h = cleanupHoldingById.get(siege.holdingId);
+      const stripped = siege.holdingId.startsWith('holding_') ? siege.holdingId.slice(8) : siege.holdingId;
+      const b = cleanupBurgById.get(siege.holdingId) || cleanupBurgById.get(stripped);
+      const r = b ? cleanupRealmById.get(b.stateId) : undefined;
       const fallbackDef =
         (h?.ownerId && aliveSet.has(h.ownerId) ? h.ownerId : undefined) ||
         (r?.rulerId && aliveSet.has(r.rulerId) ? r.rulerId : undefined) ||
@@ -985,6 +1149,7 @@ export function cleanupDeceasedAndEnsureSuccessors(w: WorldState): void {
   }
 
   reconcileFeudalHierarchy(w);
+  demoteUnlandedNoblesToClaimants(w);
 
   // 4. Scrub transient active links from living character objects while preserving genealogical spouse/parent lineage
   for (const char of w.characters) {
@@ -996,7 +1161,7 @@ export function cleanupDeceasedAndEnsureSuccessors(w: WorldState): void {
     if (char.guardianId && !aliveSet.has(char.guardianId)) char.guardianId = undefined;
     if (char.regentId && !aliveSet.has(char.regentId)) char.regentId = undefined;
     if (char.liegeId && !aliveSet.has(char.liegeId)) {
-      const realm = w.realms?.find((r) => r.id === char.realmId);
+      const realm = cleanupRealmById.get(char.realmId);
       char.liegeId = realm && realm.rulerId !== char.id ? realm.rulerId : undefined;
     }
     if (char.heirId && !aliveSet.has(char.heirId)) {
@@ -1004,7 +1169,7 @@ export function cleanupDeceasedAndEnsureSuccessors(w: WorldState): void {
       const nextHeir = nextLine[0];
       char.heirId = nextHeir?.id;
       if (nextHeir) {
-        const realm = w.realms?.find((r) => r.id === char.realmId);
+        const realm = cleanupRealmById.get(char.realmId);
         if (realm && realm.rulerId === char.id) {
           const sovTier = char.titleTier || getRealmSovereignRank(realm, char.gender).titleTier;
           if (!nextHeir.titleTier || getTitleTierRank(nextHeir.titleTier) >= getTitleTierRank(sovTier)) {
@@ -1058,53 +1223,74 @@ export class GeneticsEngine {
   }
 
   static generate(mother: Character | undefined, father: Character | undefined, w: WorldState): string[] {
-    const traits = new Set<string>();
+    const chosen: string[] = [];
     const parents = [mother, father].filter(Boolean) as Character[];
+    const RARE_HEREDITARY_TRAITS = new Set([
+      'Genius', 'Genius_Blood', 'Herculean', 'Herculean_Blood', 'Blessed_Blood',
+      'Pure-Blooded', 'Beautiful_Blood', 'Beautiful', 'Giant', 'Dwarf', 'Albino',
+      'Scaly', 'Hunchbacked', 'Bleeder', 'Imbecile', 'Hideous', 'Feeble',
+      'Lunatic', 'Lunatic_Blood', 'Cursed_Blood', 'Possessed', 'Leprous',
+    ]);
 
-    // 1. Inherit Physical & Mental traits from parents (40% chance)
+    const tryPush = (tName: string) => {
+      if (isTraitCompatibleWith(chosen, tName)) {
+        chosen.push(tName);
+      }
+    };
+
+    // 1. Inherit Physical & Mental traits from parents (rarity-gated so special/rare traits remain scarce)
     for (const p of parents) {
       const pTraits = p.v17Traits || p.personalityTraits || [];
       for (const tName of pTraits) {
         const def = V17_TRAIT_DB[tName];
         if (def && def.inheritable && (def.category === 'PHYSICAL' || def.category === 'MENTAL')) {
-          if (Math.random() < 0.40) traits.add(tName);
+          const inheritProb = RARE_HEREDITARY_TRAITS.has(tName) ? 0.10 : 0.18;
+          if (Math.random() < inheritProb) tryPush(tName);
         }
       }
     }
 
-    // 2. Behavioral personality traits (pick 1-3 randomly, excluding direct opposites)
+    // 2. Behavioral personality traits (pick 1-3 randomly, excluding all incompatible traits)
     const behavioralDefs = Object.values(V17_TRAIT_DB).filter(
       (t) => t.category === 'BEHAVIORAL' && t.minAge === 0 && !t.reqEvent
     );
-    const blockedOpposites = new Set<string>();
     const count = 1 + Math.floor(Math.random() * 3);
     let attempts = 0;
-    while (traits.size < count && attempts < 15 && behavioralDefs.length > 0) {
+    let behavioralAdded = 0;
+    while (behavioralAdded < count && attempts < 20 && behavioralDefs.length > 0) {
       attempts++;
-      const chosen = behavioralDefs[Math.floor(Math.random() * behavioralDefs.length)];
-      if (blockedOpposites.has(chosen.name) || traits.has(chosen.name)) continue;
-      traits.add(chosen.name);
-      blockedOpposites.add(chosen.name);
-      for (const opp of chosen.opposites || []) blockedOpposites.add(opp);
+      const pick = behavioralDefs[Math.floor(Math.random() * behavioralDefs.length)];
+      if (isTraitCompatibleWith(chosen, pick.name)) {
+        chosen.push(pick.name);
+        behavioralAdded++;
+      }
     }
 
-    // 3. Inbreeding checks
+    // 3. Inbreeding checks (Inbred restricted strictly to close consanguinity, never stacked with Pure-Blooded / Blessed_Blood)
     if (mother && father) {
       if (GeneticsEngine.areSiblings(mother, father)) {
-        if (Math.random() < 0.40) traits.add('Inbred');
+        if (Math.random() < 0.25) {
+          for (let i = chosen.length - 1; i >= 0; i--) {
+            if (chosen[i] === 'Pure-Blooded' || chosen[i] === 'Blessed_Blood') chosen.splice(i, 1);
+          }
+          tryPush('Inbred');
+        }
       } else if (GeneticsEngine.areCousins(mother, father, w)) {
-        if (Math.random() < 0.08) traits.add('Inbred');
+        if (Math.random() < 0.03 && !chosen.includes('Pure-Blooded') && !chosen.includes('Blessed_Blood')) {
+          tryPush('Inbred');
+        }
       }
 
-      // Congenital bloodlines pass-through (40% if parent has it)
+      // Congenital bloodlines pass-through (restricted probabilities for rare bloodlines)
       for (const t of Object.values(V17_TRAIT_DB)) {
         if (t.category === 'CONGENITAL' && parents.some(p => (p.v17Traits || []).includes(t.name))) {
-          if (Math.random() < 0.40) traits.add(t.name);
+          const congProb = RARE_HEREDITARY_TRAITS.has(t.name) ? 0.08 : 0.18;
+          if (Math.random() < congProb) tryPush(t.name);
         }
       }
     }
 
-    return Array.from(traits);
+    return chosen;
   }
 }
 
@@ -1223,7 +1409,7 @@ export class LustAndDynastyEngine {
     let knownFatherId = mother.spouseId;
 
     const adulteryExposed = (mother.crimes || []).some(
-      cr => cr.crimeType === 'Adultery' && cr.monthRecorded >= ((w.month || 0) - 9)
+      cr => cr.crimeType === 'Adultery' && (cr.monthRecorded ?? 0) >= ((w.month || 0) - 9)
     );
 
     if (mother.conceivedInWedlockWith) {
@@ -1259,14 +1445,54 @@ export class LustAndDynastyEngine {
 
     const cid = generateUniqueId('char_birth');
     const kFather = w.characters.find(c => c.id === knownFatherId);
-    const dynName = isKnownBastard ? mother.houseName : (kFather?.houseName || mother.houseName);
-    const dynPrestige = isKnownBastard ? (mother.prestige || 100) : (kFather?.prestige || mother.prestige || 100);
+    const birthRealm = w.realms?.find((r) => r.id === mother.realmId);
+    const homeBurg = w.burgs?.find((b) => b.id === mother.homeBurgId || b.countyId === mother.countyId || b.stateId === mother.realmId);
+    const unionType = mother.marriageType || kFather?.marriageType;
+    const motherHasHigherDynasticClaim =
+      mother.role === 'Monarch' ||
+      mother.role === 'Crown Heir' ||
+      mother.role === 'Heir' ||
+      ['Emperor', 'King', 'Duke', 'Count'].includes(mother.titleTier || '');
+    const fatherIsSovereign = Boolean(
+      kFather && (kFather.role === 'Monarch' || ['Emperor', 'King'].includes(kFather.titleTier || ''))
+    );
+    const isMatrilineal =
+      !isKnownBastard &&
+      (unionType === 'Matrilineal' ||
+        (unionType !== 'Patrilineal' && motherHasHigherDynasticClaim && !fatherIsSovereign));
+
+    const rawDynName = isKnownBastard || isMatrilineal
+      ? (mother.houseName || kFather?.houseName)
+      : (kFather?.houseName || mother.houseName);
+    let dynName = sanitizeHouseName(rawDynName);
+    if (!dynName && (isLandedNobleCharacter(mother, w) || (kFather && isLandedNobleCharacter(kFather, w)))) {
+      dynName = generateCultureAwareHouseName(
+        birthRealm?.culture || homeBurg?.culture,
+        undefined,
+        homeBurg?.name,
+        `${cid}_dyn`
+      );
+      if (!sanitizeHouseName(mother.houseName) && isLandedNobleCharacter(mother, w)) mother.houseName = dynName;
+      if (kFather && !sanitizeHouseName(kFather.houseName) && isLandedNobleCharacter(kFather, w)) kFather.houseName = dynName;
+    }
+    const dynPrestige = isKnownBastard || isMatrilineal ? (mother.prestige || 100) : (kFather?.prestige || mother.prestige || 100);
 
     const isBoy = Math.random() < 0.5;
-    const names = isBoy
-      ? ['Aethelgard', 'Baelor', 'Cassian', 'Godfrey', 'Theodoric', 'Valerius', 'Almeric', 'Gareth']
-      : ['Aurelia', 'Elysia', 'Gwendolyn', 'Isolde', 'Seraphina', 'Vespera', 'Vivienne', 'Beatrix'];
-    const chosenName = `${names[Math.floor(Math.random() * names.length)]} of House ${dynName}`;
+    const birthCulture = birthRealm?.culture || homeBurg?.culture;
+    const siblingNames: string[] = [mother.name];
+    if (kFather) siblingNames.push(kFather.name);
+    for (const ch of w.characters || []) {
+      if (ch.motherId === mother.id || (kFather && ch.knownFatherId === kFather.id)) {
+        siblingNames.push(ch.name);
+      }
+    }
+    const childFirst = generateCultureAwareFirstName(
+      birthCulture,
+      isBoy ? 'male' : 'female',
+      siblingNames,
+      `${cid}_${w.currentYear}`
+    );
+    const chosenName = formatCharacterWithHouseSafe(childFirst, dynName, homeBurg?.name);
 
     const childTraits = GeneticsEngine.generate(mother, realFather, w);
     if (isKnownBastard && !childTraits.includes('Bastard')) {
@@ -1283,7 +1509,6 @@ export class LustAndDynastyEngine {
         t === 'Inbred' ||
         t === 'Genius'
     );
-    const birthRealm = w.realms?.find((r) => r.id === mother.realmId);
     const birthMonarch = birthRealm?.rulerId ? w.characters.find((c) => c.id === birthRealm.rulerId) : undefined;
     const childIdentity = getChildRoleForParents(
       mother,
@@ -1293,16 +1518,16 @@ export class LustAndDynastyEngine {
       isKnownBastard,
       birthMonarch
     );
-    const parentRef = (mother.houseName === dynName ? mother : kFather) || mother;
+    const parentRef = (isMatrilineal || mother.houseName === dynName ? mother : kFather) || mother;
     const childIsNoble = isNobleOrigin(parentRef);
     const parentHouseArms =
-      (mother.houseName === dynName ? mother.coatOfArms : kFather?.coatOfArms) || mother.coatOfArms;
+      ((isMatrilineal || mother.houseName === dynName) ? mother.coatOfArms : kFather?.coatOfArms) || mother.coatOfArms;
 
     const child: Character = {
       id: cid,
       name: chosenName,
       houseName: dynName,
-      houseMotto: mother.houseMotto || 'Unbroken by Time',
+      houseMotto: (isMatrilineal ? mother.houseMotto : kFather?.houseMotto || mother.houseMotto) || 'Unbroken by Time',
       title: childIdentity.title,
       role: childIdentity.role,
       titleTier: 'Commoner',
@@ -1336,6 +1561,7 @@ export class LustAndDynastyEngine {
       ambition: 'To survive court plots and uphold dynastic honors',
       tragicFlaw: 'Youthful inexperience in statecraft',
       darkSecret: isKnownBastard ? 'Born of forbidden passion outside royal wedlock' : 'None',
+      darkSecretRevealed: false,
       sacredOath: 'To defend family and realm unto death',
       knownSecrets: [],
       hooksHeld: [],
@@ -1347,6 +1573,7 @@ export class LustAndDynastyEngine {
       knownFatherId: knownFatherId,
     };
     syncCharacterTraits(child);
+    ensureCharacterPassions(child);
 
     w.characters.push(child);
     if (!mother.children) mother.children = [];
@@ -1429,10 +1656,58 @@ export class GeographyAndTravelEngine {
       c.travelMonthsLeft = Math.max(0, (c.travelMonthsLeft || 1) - stepMonths);
 
       const currentProv = w.provinces.find((p) => p.id === c.provinceId);
-      let hazardChance = 0.04;
-      if (currentProv && currentProv.terrain === 'Mountains') hazardChance = 0.08;
+      const isPageantTravel =
+        c.travelPurpose === 'Grand Tournament' || c.travelPurpose === 'Great Charter Fair';
+      let hazardChance = isPageantTravel ? 0.025 : 0.04;
+      if (currentProv && currentProv.terrain === 'Mountains') hazardChance += 0.04;
 
-      if (Math.random() < hazardChance) {
+      if (isPageantTravel && Math.random() < 0.22) {
+        const encounterRoll = Math.random();
+        if (encounterRoll < 0.34) {
+          c.prestige = (c.prestige || 100) + 25;
+          c.baseProwess = Math.min(26, (c.baseProwess || 8) + (Math.random() < 0.35 ? 1 : 0));
+          recordCharacterMemory(c, {
+            year: w.currentYear,
+            type: 'pride',
+            label: `Bridge Joust on the Road`,
+            detail: `Broke a lance in an impromptu bridge joust en route to the ${c.travelPurpose}.`,
+          });
+          w.history.unshift({
+            id: generateUniqueId('hist_road_joust'),
+            year: w.currentYear,
+            title: `Bridge Joust on the High Road`,
+            category: 'War & Conquest',
+            description: `Traveling toward ${c.travelPurpose}, ${c.name} accepted an impromptu bridge tilt and upheld House ${c.houseName}'s honor (+25 Prestige).`,
+            primaryActorId: c.id,
+            realmId: c.realmId,
+          });
+        } else if (encounterRoll < 0.68) {
+          c.stress = Math.max(0, (c.stress || 0) - 18);
+          c.prestige = (c.prestige || 100) + 15;
+          w.history.unshift({
+            id: generateUniqueId('hist_road_inn'),
+            year: w.currentYear,
+            title: `Roadside Revelry: ${c.name}`,
+            category: 'Diplomacy',
+            description: `${c.name}'s retinue was warmly fêted at a coaching inn while bound for the ${c.travelPurpose} (-18 Stress).`,
+            primaryActorId: c.id,
+            realmId: c.realmId,
+          });
+        } else {
+          const loss = Math.min(c.treasury || 0, 12);
+          c.treasury = Math.max(0, (c.treasury || 0) - loss);
+          c.stress = Math.min(300, (c.stress || 0) + 14);
+          w.history.unshift({
+            id: generateUniqueId('hist_road_hedge'),
+            year: w.currentYear,
+            title: `Hedge Knights on the March`,
+            category: 'Dynastic Drama',
+            description: `${c.name}'s entourage fought off toll-demanding hedge knights on the way to ${c.travelPurpose}.`,
+            primaryActorId: c.id,
+            realmId: c.realmId,
+          });
+        }
+      } else if (Math.random() < hazardChance) {
         const hazards = ['Bandit Ambush', 'Treacherous Mountain Storm', 'Alpine Rockslide'];
         const chosenHazard = hazards[Math.floor(Math.random() * hazards.length)];
         c.stress = Math.min(300, c.stress + 25);
@@ -1443,6 +1718,7 @@ export class GeographyAndTravelEngine {
           traits.push('Wounded');
           c.v17Traits = traits;
           injured = true;
+          maybeAwardEpithet(c, 'scarred', w);
         }
 
         w.history.unshift({
@@ -1459,18 +1735,35 @@ export class GeographyAndTravelEngine {
       }
 
       if ((c.travelMonthsLeft || 0) <= 0) {
-        c.isTraveling = false;
+        const arrivedPurpose = c.travelPurpose;
         c.provinceId = c.travelDestProvinceId || c.provinceId;
         const dest = w.provinces.find((p) => p.id === c.provinceId);
-        c.travelDestProvinceId = undefined;
-        c.travelPurpose = '';
+
+        if (
+          (arrivedPurpose === 'Grand Tournament' || arrivedPurpose === 'Great Charter Fair') &&
+          c.homeProvinceId &&
+          c.homeProvinceId !== c.provinceId
+        ) {
+          c.isTraveling = true;
+          c.travelDestProvinceId = c.homeProvinceId;
+          c.travelMonthsLeft = 2;
+          c.travelPurpose = 'Return Home';
+          c.homeProvinceId = undefined;
+        } else {
+          c.isTraveling = false;
+          c.travelDestProvinceId = undefined;
+          c.travelPurpose = '';
+          c.homeProvinceId = undefined;
+        }
 
         w.history.unshift({
           id: generateUniqueId('hist_arrival'),
           year: w.currentYear,
           title: `Arrival at ${dest?.name || 'Destination'}`,
           category: 'Dynastic Drama',
-          description: `${c.name} has arrived safely in ${dest?.name || 'the province'} to take up residence.`,
+          description: `${c.name} has arrived safely in ${dest?.name || 'the province'}${
+            c.isTraveling ? ' and prepares to return homeward.' : ' to take up residence.'
+          }`,
           primaryActorId: c.id,
           realmId: c.realmId,
         });
@@ -1699,19 +1992,40 @@ function triggerExclaveRebellion(rebelLeader: Character, exclaveProv: Province, 
     w.burgs?.find((b) => componentIds.has(b.countyId)) ||
     w.burgs?.[0];
   const cleanProvName = exclaveProv.name
-    .replace(/^(Free State of|Free Duchy of|Free County of|Grand Duchy of|Royal Duchy of|Duchy of|Crown County of|Appanage County of|County of|Earldom of)\s*/i, '')
+    .replace(
+      /^(Principality of|Margraviate of|March of|Republic of|City-State of|League of|Free March of|Free State of|Free Duchy of|Free County of|Grand Duchy of|Royal Duchy of|Duchy of|Crown County of|Appanage County of|County of|Earldom of|Lordship of|Palatinate of)\s*/i,
+      ''
+    )
     .trim();
   const seatName = seatBurg?.name || cleanProvName || rebelLeader.houseName;
   const existingRealmNames = new Set((w.realms || []).map((r) => r.name.toLowerCase()));
   const isMercantileHub = Boolean(seatBurg?.type.includes('Port') || seatBurg?.type.includes('Market'));
   const candidateTitles = isMercantileHub
-    ? [`Republic of ${seatName}`, `City-State of ${seatName}`, `League of ${cleanProvName}`]
+    ? [
+        `Republic of ${seatName}`,
+        `Free Port of ${seatName}`,
+        `League of ${cleanProvName}`,
+        `Commonwealth of ${seatName}`,
+      ]
     : componentIds.size >= 2
-    ? [`Duchy of ${cleanProvName}`, `Duchy of ${seatName}`, `Margraviate of ${cleanProvName}`, `Duchy of ${rebelLeader.houseName}`]
-    : [`County of ${cleanProvName}`, `Earldom of ${seatName}`, `County of ${rebelLeader.houseName}`];
+    ? [
+        `Duchy of ${cleanProvName}`,
+        `Principality of ${seatName}`,
+        `Margraviate of ${cleanProvName}`,
+        `Free March of ${seatName}`,
+        `Palatinate of ${cleanProvName}`,
+        `Duchy of ${rebelLeader.houseName}`,
+      ]
+    : [
+        `County of ${cleanProvName}`,
+        `Free March of ${seatName}`,
+        `Lordship of ${seatName}`,
+        `Earldom of ${cleanProvName}`,
+        `County of ${rebelLeader.houseName}`,
+      ];
   const realmTitle =
     candidateTitles.find((t) => !existingRealmNames.has(t.toLowerCase())) ||
-    `${candidateTitles[0]} (${rebelLeader.houseName})`;
+    `Principality of ${seatName} ${w.realms.length + 1}`;
   if (!rebelLeader.coatOfArms?.config) {
     rebelLeader.coatOfArms = generateRealmHeraldry(`${newRealmId}_${realmTitle}_${w.currentYear}`);
   }
@@ -1736,14 +2050,17 @@ function triggerExclaveRebellion(rebelLeader: Character, exclaveProv: Province, 
     religion: oldRealm.religion,
     government: breakawayGov,
     societyType: oldRealm.societyType || 'Borderland March-Folk',
-    foundingLegend: `Proclaimed independence as a ${breakawayGov.toLowerCase()} from ${oldRealm.name} in ${w.currentYear} after royal authority failed across severed marches.`,
+    foundingLegend: `a ${breakawayGov.toLowerCase()} forged in ${w.currentYear} when isolated marches severed ties from ${oldRealm.name}`,
     countyIds: Array.from(componentIds),
     heraldry,
     coatOfArms: cloneCoatOfArmsData(heraldry),
     diplomaticRelations: { [oldRealm.id]: -65 },
     enemyRealmIds: [oldRealm.id],
     alliedRealmIds: [],
+    allianceTypesByRealm: {},
     truceUntilYearByRealm: {},
+    foundedBySecession: true,
+    elevatedTierCount: 0,
   };
 
   w.realms = w.realms || [];
@@ -1778,17 +2095,33 @@ function triggerExclaveRebellion(rebelLeader: Character, exclaveProv: Province, 
     }
   }
 
-  // Record hostility on former overlord and clear old faction membership
+  // Record hostility on former overlord, grant pressed reclamation claims on ALL seceded lands, and clear blocking truces
   if (!oldRealm.enemyRealmIds) oldRealm.enemyRealmIds = [];
   if (!oldRealm.enemyRealmIds.includes(newRealmId)) oldRealm.enemyRealmIds.push(newRealmId);
   if (!oldRealm.diplomaticRelations) oldRealm.diplomaticRelations = {};
-  oldRealm.diplomaticRelations[newRealmId] = -65;
+  oldRealm.diplomaticRelations[newRealmId] = -80;
+  if (oldRealm.truceUntilYearByRealm && oldRealm.truceUntilYearByRealm[newRealmId]) {
+    delete oldRealm.truceUntilYearByRealm[newRealmId];
+  }
 
   if (oldMonarch) {
+    if (!oldMonarch.claims) oldMonarch.claims = [];
+    for (const h of w.holdings || []) {
+      if (componentIds.has(h.provinceId) && !oldMonarch.claims.some((cl) => cl.holdingId === h.id)) {
+        oldMonarch.claims.push({
+          holdingId: h.id,
+          claimantId: oldMonarch.id,
+          isPressed: true,
+          isStrong: true,
+          isAncestral: true,
+          originHouse: oldMonarch.houseName,
+        });
+      }
+    }
     if (!oldMonarch.opinions) oldMonarch.opinions = {};
-    oldMonarch.opinions[rebelLeader.id] = -85;
+    oldMonarch.opinions[rebelLeader.id] = -95;
     if (!rebelLeader.opinions) rebelLeader.opinions = {};
-    rebelLeader.opinions[oldMonarch.id] = -70;
+    rebelLeader.opinions[oldMonarch.id] = -80;
   }
   if (w.factions) {
     w.factions = w.factions
@@ -1805,7 +2138,7 @@ function triggerExclaveRebellion(rebelLeader: Character, exclaveProv: Province, 
     year: w.currentYear,
     title: `Exclave Secession: ${realmTitle}`,
     category: 'War & Conquest',
-    description: `Cut off from the heartland of ${oldRealm.name}, ${rebelLeader.name} rallied the isolated garrison of ${exclaveProv.name} and proclaimed the independent ${realmTitle}!`,
+    description: `Taking advantage of weakened royal authority, ${rebelLeader.name} rallied isolated garrisons in ${exclaveProv.name} and proclaimed the independent ${realmTitle}, prompting ${oldMonarch?.name || oldRealm.name} to swear reclamation of the severed crownlands!`,
     primaryActorId: rebelLeader.id,
     secondaryActorId: oldMonarch?.id,
     realmId: newRealmId,
@@ -1912,6 +2245,15 @@ export class PlagueEngine {
 
       ep.infectedProvinceIds.push(...Array.from(newlyInfected));
 
+      const physicianReductionByRealm = new Map<string, number>();
+      for (const doc of w.characters || []) {
+        if (!doc.isAlive || doc.isImprisoned || !doc.realmId || !doc.statusTrait) continue;
+        const red = getStatusTraitMechanics(doc.statusTrait).diseaseMortalityReductionPct;
+        if (red > (physicianReductionByRealm.get(doc.realmId) || 0)) {
+          physicianReductionByRealm.set(doc.realmId, red);
+        }
+      }
+
       for (const c of w.characters) {
         if (!c.isAlive || !c.provinceId) continue;
         if (ep.infectedProvinceIds.includes(c.provinceId)) {
@@ -1919,13 +2261,15 @@ export class PlagueEngine {
 
           const traits = collectAllCharacterTraits(c);
           if (Math.random() < 0.08 && !traits.includes('Ill')) {
-            if (!c.v17Traits) c.v17Traits = [...traits];
-            if (!c.v17Traits.includes('Ill')) c.v17Traits.push('Ill');
+            grantCharacterTrait(c, 'Ill', 'physicalHealthTraits', { replaceConflicts: true });
             c.stress = Math.min(300, c.stress + 40);
 
-            const healthMod = getHookMultiplier(traits, 'HEALTH');
+            const docRed = c.realmId ? (physicianReductionByRealm.get(c.realmId) || 0) : 0;
+            const healthMod = getHookMultiplier(traits, 'HEALTH') * Math.max(0.4, 1 - docRed / 100);
             if (Math.random() < ep.lethality * healthMod) {
               killCharacter(c, ep.name, w, 'Disease & Illness');
+            } else if (Math.random() < 0.25) {
+              maybeAwardEpithet(c, 'plague_survivor', w);
             }
           }
         }
@@ -1963,6 +2307,299 @@ export class PlagueEngine {
         realmId: prov.realmId,
       });
       return true;
+    }
+  }
+}
+
+// ============================================
+// 5A-PLUS. WAR GRACE PERIOD, LOGICAL CLAIMS, SECESSION AMBITION & UNLANDED CLAIMANTS
+// ============================================
+
+/**
+ * Enforces a 1-year initial peace grace period from campaign genesis before any wars ignite.
+ */
+export function isInitialPeaceGraceActive(w: WorldState): boolean {
+  const startYear = w.settings?.year ?? 1042;
+  const curYear = w.currentYear ?? startYear;
+  if (curYear <= startYear) return true;
+  // During the first simulated year (advanceTimeline(w,1) sets currentYear = startYear+1 while month <= 13)
+  if (curYear === startYear + 1 && (w.month ?? 1) <= 13) return true;
+  return false;
+}
+
+/**
+ * Filters foreign holdings to geographically contiguous, sea-lane coastal, rival-adjacent,
+ * or ancestrally linked targets so AI claim fabrication is strategic and spatial rather than random.
+ */
+export function getLogicalClaimTargets(
+  c: Character,
+  w: WorldState,
+  sharedIdx?: WorldTickIndex
+): Holding[] {
+  const idx = sharedIdx || buildWorldIndex(w);
+  const holdings = w.holdings || [];
+  if (holdings.length === 0) return [];
+
+  const ownProvIds = new Set<string>();
+  const ownProvNeighbors = new Set<string>();
+  const ownCoastalCoords: Array<{ x: number; y: number }> = [];
+  for (const p of w.provinces || []) {
+    if (p.realmId === c.realmId) {
+      ownProvIds.add(p.id);
+      for (const nid of p.neighbors || []) ownProvNeighbors.add(nid);
+    }
+  }
+  for (const b of w.burgs || []) {
+    if (b.stateId === c.realmId && (b.type.includes('Port') || b.settlementSite === 'Estuary Harbor')) {
+      ownCoastalCoords.push({ x: b.x, y: b.y });
+    }
+  }
+
+  const burgsByHoldingId = new Map<string, (typeof w.burgs)[number]>();
+  for (const b of w.burgs || []) {
+    burgsByHoldingId.set(`holding_${b.id}`, b);
+    burgsByHoldingId.set(b.id, b);
+  }
+
+  const candidateScoreList: Array<{ holding: Holding; score: number }> = [];
+  for (const h of holdings) {
+    const owner = h.ownerId ? idx.charById.get(h.ownerId) : undefined;
+    if (!owner || !owner.isAlive || owner.realmId === c.realmId) continue;
+    if (owner.id === c.spouseId || owner.id === c.friendId) continue;
+    if (c.claims?.some((cl) => cl.holdingId === h.id)) continue;
+    if (RealmDiplomacyEngine.areRealmsAllied(c.realmId, owner.realmId, w)) continue;
+    if (RealmDiplomacyEngine.isUnderTruce(c.realmId, owner.realmId, w)) continue;
+
+    const isAdjacentBorder = ownProvNeighbors.has(h.provinceId) || ownProvIds.has(h.provinceId);
+    const hBurg = burgsByHoldingId.get(h.id);
+    const isTargetCoastal = Boolean(
+      hBurg && (hBurg.type.includes('Port') || hBurg.settlementSite === 'Estuary Harbor')
+    );
+    const minSeaDist =
+      hBurg && isTargetCoastal && ownCoastalCoords.length > 0
+        ? Math.min(...ownCoastalCoords.map((oc) => Math.hypot(oc.x - hBurg.x, oc.y - hBurg.y)))
+        : Infinity;
+    const isReachableSeaLane = minSeaDist <= 310;
+    const isEnemyRealm = RealmDiplomacyEngine.areRealmsEnemies(c.realmId, owner.realmId, w);
+    const isHouseClaim = Boolean(
+      (c.claims || []).some((cl) => cl.isAncestral && cl.holdingId === h.id) ||
+        owner.id === c.rivalId
+    );
+    const hCulture =
+      hBurg?.culture || (owner.realmId ? idx.realmById.get(owner.realmId)?.culture : undefined);
+    const sameCultureOrHeritage = Boolean(
+      hCulture && c.realmId && idx.realmById.get(c.realmId)?.culture === hCulture
+    );
+
+    if (!isAdjacentBorder && !isReachableSeaLane && !(isEnemyRealm && sameCultureOrHeritage) && !isHouseClaim) {
+      continue;
+    }
+
+    let score = 0;
+    if (isAdjacentBorder) score += 45;
+    if (isReachableSeaLane) score += Math.round(32 - minSeaDist * 0.05);
+    if (isEnemyRealm) score += 25;
+    if (sameCultureOrHeritage) score += 16;
+    if (isHouseClaim) score += 20;
+    if (hBurg && !hBurg.isCapital) score += 8;
+    candidateScoreList.push({ holding: h, score });
+  }
+
+  candidateScoreList.sort((a, b) => b.score - a.score);
+  return candidateScoreList.map((entry) => entry.holding);
+}
+
+/**
+ * Strips landed noble titles from unlanded nobles (holding 0 burgs, 0 counties, 0 holdings,
+ * or reigning over an exiled 0-settlement realm) and converts them into Claimants carrying
+ * strong pressed claims on lost seats instead of styled sovereigns.
+ */
+export function demoteUnlandedNoblesToClaimants(w: WorldState, sharedIdx?: WorldTickIndex): void {
+  const idx = sharedIdx || buildWorldIndex(w);
+  const ownedHoldingIdsByChar = new Map<string, string[]>();
+  for (const h of w.holdings || []) {
+    if (!h.ownerId) continue;
+    const list = ownedHoldingIdsByChar.get(h.ownerId) || [];
+    list.push(h.id);
+    ownedHoldingIdsByChar.set(h.ownerId, list);
+  }
+  const ownedCountyIdsByChar = new Map<string, string[]>();
+  for (const ct of w.counties || []) {
+    if (!ct.rulerId) continue;
+    const list = ownedCountyIdsByChar.get(ct.rulerId) || [];
+    list.push(ct.id);
+    ownedCountyIdsByChar.set(ct.rulerId, list);
+  }
+  const realmBurgCounts = new Map<string, number>();
+  for (const b of w.burgs || []) {
+    realmBurgCounts.set(b.stateId, (realmBurgCounts.get(b.stateId) || 0) + 1);
+  }
+  const hasAnyMapBurgs = (w.burgs || []).length > 0;
+
+  const landedRankTiers = new Set<TitleTier>(['Emperor', 'King', 'Duke', 'Count']);
+  const landedRoles = new Set(['Monarch', 'Vassal Duke', 'Vassal Count', 'Vassal Baron']);
+
+  for (const ch of idx.livingChars) {
+    if (ch.isAlive === false) continue;
+    const ownedBurgs = idx.burgsByOwner.get(ch.id)?.length || 0;
+    const ownedCounties = ownedCountyIdsByChar.get(ch.id)?.length || 0;
+    const ownedHoldings = ownedHoldingIdsByChar.get(ch.id)?.length || 0;
+    const hasPersonalLand = ownedBurgs > 0 || ownedCounties > 0 || ownedHoldings > 0;
+
+    const ruledRealm = idx.realmByRulerId.get(ch.id);
+    const ruledRealmHasLand = Boolean(
+      ruledRealm && (!hasAnyMapBurgs || (realmBurgCounts.get(ruledRealm.id) || 0) > 0)
+    );
+
+    if (hasPersonalLand || ruledRealmHasLand) continue;
+
+    // Preserve active royal court family roles inside a landed court (Queen Consort, Crown Heir, Child)
+    const isLandedCourtFamily =
+      Boolean(ch.realmId && (!hasAnyMapBurgs || (realmBurgCounts.get(ch.realmId) || 0) > 0)) &&
+      ['Consort', 'Crown Heir', 'Heir', 'Child', 'Cadet Prince', 'Cadet Princess', 'Dowager Regent', 'Royal Uncle', 'Vassal Consort', 'Vassal Heir'].includes(ch.role);
+    if (isLandedCourtFamily && !ruledRealm) continue;
+
+    const holdsLandedTitle =
+      landedRoles.has(ch.role) ||
+      landedRankTiers.has(ch.titleTier || 'Commoner') ||
+      Boolean(ruledRealm && !ruledRealmHasLand) ||
+      Boolean(ch.title && /^(Emperor|Empress|King|Queen|Duke|Duchess|Margrave|Margravine|Archduke|Grand Duke|Prince|Princess|Count|Countess|Earl|Baron|Baroness|Deposed)\b/i.test(ch.title));
+
+    if (!holdsLandedTitle) continue;
+
+    // Snapshot lost landed title once so lore & claim heritage remain accurate
+    if (!ch.formerTitle && ch.title && !ch.title.startsWith('Claimant') && !ch.title.startsWith('Deposed')) {
+      ch.formerTitle = ch.title;
+    }
+
+    // Ensure they possess at least a strong claim if evicted from an identifiable realm/county seat
+    if (!ch.claims) ch.claims = [];
+    if (ch.claims.length === 0 && ch.countyId) {
+      const seatH = (w.holdings || []).find((h) => h.provinceId === ch.countyId);
+      if (seatH) {
+        ch.claims.push({
+          holdingId: seatH.id,
+          claimantId: ch.id,
+          isPressed: true,
+          isStrong: true,
+          isAncestral: true,
+          originHouse: ch.houseName,
+          grantedYear: w.currentYear || 1042,
+        });
+      }
+    }
+
+    const claimSeatName =
+      (ch.formerTitle && ch.formerTitle.replace(/^.*\bof\s+/i, '').trim()) ||
+      idx.realmById.get(ch.realmId)?.name.replace(/^(Kingdom|Duchy|Principality|County|Earldom)\s+of\s+/i, '').trim() ||
+      sanitizeHouseName(ch.houseName) ||
+      'the Realm';
+
+    if (!ch.isImprisoned) {
+      ch.role = 'Exiled Claimant';
+    }
+    ch.titleTier = 'Commoner';
+    ch.title = `Claimant of ${claimSeatName}`;
+  }
+}
+
+/**
+ * Gives seceded breakaway realms proactive statecraft: forging alliances against former overlords,
+ * reinforcing levies, and elevating title rank (Count -> Duke -> King) as power & territory expand.
+ */
+export function stepSecededRealmAmbition(w: WorldState, sharedIdx?: WorldTickIndex): void {
+  const idx = sharedIdx || buildWorldIndex(w);
+  for (const realm of w.realms || []) {
+    const isSeceded = Boolean(realm.foundedBySecession || realm.id.startsWith('realm_sec'));
+    if (!isSeceded) continue;
+
+    const ruler = realm.rulerId ? idx.charById.get(realm.rulerId) : undefined;
+    if (!ruler || ruler.isAlive === false) continue;
+
+    const realmBurgs = idx.burgsByRealm.get(realm.id) || [];
+    if (realmBurgs.length === 0) continue;
+
+    // 1. Seek defensive alliances with enemies of our enemies / non-hostile neighbors
+    if (
+      (realm.alliedRealmIds?.length || 0) < RealmDiplomacyEngine.getMaxAlliancesForRealm(realm.id, w) &&
+      Math.random() < 0.22
+    ) {
+      const candidateAlly = (w.realms || []).find((other) => {
+        if (other.id === realm.id) return false;
+        if (RealmDiplomacyEngine.areRealmsAllied(realm.id, other.id, w)) return false;
+        if (RealmDiplomacyEngine.areRealmsEnemies(realm.id, other.id, w)) return false;
+        const sharesRival = (realm.enemyRealmIds || []).some((eid) => other.enemyRealmIds?.includes(eid));
+        return sharesRival || (realm.diplomaticRelations?.[other.id] ?? 0) >= 15;
+      });
+      if (candidateAlly) {
+        RealmDiplomacyEngine.forgeAlliance(realm.id, candidateAlly.id, w, false, 'Defensive Pact');
+      }
+    }
+
+    // 2. Active military standing build-up for seceded states seeking legitimacy
+    const availGold = realm.treasury ?? ruler.treasury ?? 0;
+    const standingCap = calculateCharacterFeudalStanding(ruler, w, {
+      burgsByOwner: idx.burgsByOwner,
+      childrenByLiege: idx.vassalsByLiege,
+    }).menAtArms;
+    if (availGold >= 140 && (ruler.menAtArms || 0) < Math.max(120, Math.round(standingCap * 1.15)) && Math.random() < 0.35) {
+      if (realm.treasury !== undefined) realm.treasury = Math.round((realm.treasury - 45) * 10) / 10;
+      else ruler.treasury = Math.round(((ruler.treasury || 0) - 45) * 10) / 10;
+      ruler.menAtArms = (ruler.menAtArms || 0) + 35;
+      ruler.prestige = (ruler.prestige || 0) + 12;
+    }
+
+    // 3. Title Elevation Ladder: Count/County/City-State -> Duke/High Duchy -> King/Kingdom
+    const countyCount = Math.max(
+      realm.countyIds?.length || 0,
+      new Set(realmBurgs.map((b) => b.countyId).filter(Boolean)).size
+    );
+    const totalPop = realmBurgs.reduce((sum, b) => sum + (b.population || 0), 0);
+    const prestige = ruler.prestige || 0;
+    const curRank = getRealmSovereignRank(realm, ruler.gender);
+    const cleanRealmCore = stripRealmPrefix(realm.name) || sanitizeHouseName(ruler.houseName) || 'the Marches';
+    const existingNames = new Set((w.realms || []).filter((r) => r.id !== realm.id).map((r) => r.name.toLowerCase()));
+
+    let elevatedTier: TitleTier | null = null;
+    let nextGov = realm.government;
+    let nextRealmName = realm.name;
+
+    if ((curRank.titleTier === 'Count' || curRank.titleTier === 'Baron' || curRank.titleTier === 'Mayor') && (countyCount >= 2 || totalPop >= 18000) && prestige >= 260) {
+      elevatedTier = 'Duke';
+      nextGov = 'High Duchy';
+      const dukeOpts = [`Duchy of ${cleanRealmCore}`, `Principality of ${cleanRealmCore}`, `Grand Duchy of ${cleanRealmCore}`];
+      nextRealmName = dukeOpts.find((n) => !existingNames.has(n.toLowerCase())) || `Principality of ${cleanRealmCore}`;
+    } else if (curRank.titleTier === 'Duke' && (countyCount >= 4 || totalPop >= 40000) && prestige >= 580 && availGold >= 250) {
+      elevatedTier = 'King';
+      nextGov = 'Feudal Kingdom';
+      const kingOpts = [`Kingdom of ${cleanRealmCore}`, `Crown of ${cleanRealmCore}`, `High Realm of ${cleanRealmCore}`];
+      nextRealmName = kingOpts.find((n) => !existingNames.has(n.toLowerCase())) || `Crown of ${cleanRealmCore}`;
+    }
+
+    if (elevatedTier && nextRealmName !== realm.name) {
+      const oldName = realm.name;
+      realm.name = nextRealmName;
+      realm.government = nextGov;
+      realm.elevatedTierCount = (realm.elevatedTierCount || 0) + 1;
+      const newRank = getRealmSovereignRank(realm, ruler.gender);
+      ruler.role = 'Monarch';
+      ruler.titleTier = newRank.titleTier;
+      ruler.title = `${newRank.rankTitle} of ${stripRealmPrefix(realm.name)}`;
+      ruler.prestige = (ruler.prestige || 0) + (elevatedTier === 'King' ? 220 : 120);
+
+      for (const b of realmBurgs) {
+        if (b.ownerId === ruler.id) b.rulerTitle = ruler.title;
+      }
+      if (!w.history) w.history = [];
+      w.history.unshift({
+        id: generateUniqueId('hist_elev'),
+        year: w.currentYear,
+        title: `${newRank.rankTitle} Proclaimed: ${realm.name}`,
+        category: 'Coronation',
+        description: `Backed by growing domains and renown, ${ruler.name} elevated ${oldName} into the ${realm.name}, claiming sovereign ${newRank.rankTitle} rank.`,
+        primaryActorId: ruler.id,
+        realmId: realm.id,
+      });
     }
   }
 }
@@ -2045,45 +2682,66 @@ export class RealmDiplomacyEngine {
     );
     if (alreadySeeded) return;
 
+    const allianceCandidates: Array<{ ra: (typeof realms)[number]; rb: (typeof realms)[number]; rel: number; married: boolean }> = [];
+
     for (let i = 0; i < realms.length; i++) {
       for (let j = i + 1; j < realms.length; j++) {
         const ra = realms[i];
         const rb = realms[j];
         const ka = w.characters.find((c) => c.id === ra.rulerId);
         const kb = w.characters.find((c) => c.id === rb.rulerId);
+        const married = Boolean(ka && kb && (ka.spouseId === kb.id || kb.spouseId === ka.id));
         let rel = 0;
-        if (ra.religion === rb.religion) rel += 15;
-        if (ra.culture === rb.culture) rel += 12;
+        if (ra.religion === rb.religion) rel += 12;
+        if (ra.culture === rb.culture) rel += 10;
         if (ka && kb) {
           rel += Math.round(((ka.opinions?.[kb.id] ?? 0) + (kb.opinions?.[ka.id] ?? 0)) * 0.2);
-          if (ka.spouseId === kb.id || kb.spouseId === ka.id) rel += 45;
+          if (married) rel += 42;
         }
         const capA = w.burgs?.find((b) => b.id === ra.capitalBurgId);
         const capB = w.burgs?.find((b) => b.id === rb.capitalBurgId);
         const dist = capA && capB ? Math.hypot(capA.x - capB.x, capA.y - capB.y) : 300;
-        // Close neighbors tend to have moderate border friction unless bound by marriage/kin
-        if (dist < 230 && (!ka || !kb || ka.spouseId !== kb.id)) rel -= 12;
+        // Close neighbors tend to have border friction unless bound by marriage
+        if (dist < 240 && !married) rel -= 14;
 
         rel = Math.max(-100, Math.min(100, rel));
         ra.diplomaticRelations![rb.id] = rel;
         rb.diplomaticRelations![ra.id] = rel;
 
-        if (rel >= 28 || (ka && kb && ka.spouseId === kb.id)) {
-          ra.alliedRealmIds!.push(rb.id);
-          rb.alliedRealmIds!.push(ra.id);
-        } else if (rel <= -35) {
+        if (rel >= 32 || married) {
+          allianceCandidates.push({ ra, rb, rel, married });
+        } else if (rel <= -32) {
           ra.enemyRealmIds!.push(rb.id);
           rb.enemyRealmIds!.push(ra.id);
         }
       }
     }
+
+    // Prioritize marriages & highest-trust pairs while capping initial alliances at 2 per realm
+    allianceCandidates.sort((a, b) => Number(b.married) - Number(a.married) || b.rel - a.rel);
+    for (const cand of allianceCandidates) {
+      if ((cand.ra.alliedRealmIds?.length || 0) >= 2 || (cand.rb.alliedRealmIds?.length || 0) >= 2) {
+        continue;
+      }
+      cand.ra.alliedRealmIds!.push(cand.rb.id);
+      cand.rb.alliedRealmIds!.push(cand.ra.id);
+    }
+  }
+
+  static getMaxAlliancesForRealm(realmId: string, w: WorldState): number {
+    const realm = w.realms?.find((r) => r.id === realmId);
+    const ruler = realm?.rulerId ? w.characters.find((c) => c.id === realm.rulerId && c.isAlive !== false) : undefined;
+    const traits = ruler ? collectAllCharacterTraits(ruler) : [];
+    const hasDiplomatBonus = traits.includes('Diplomat') || traits.includes('Grey Eminence');
+    return hasDiplomatBonus ? 3 : 2;
   }
 
   static forgeAlliance(
     realmAId: string,
     realmBId: string,
     w: WorldState,
-    bypassNegotiation = false
+    bypassNegotiation = false,
+    allianceType: AllianceType = 'Full Military Alliance'
   ): { success: boolean; summary: string } {
     if (realmAId === realmBId) return { success: false, summary: 'A realm cannot ally with itself.' };
     RealmDiplomacyEngine.ensureRealmDiplomacy(w);
@@ -2102,13 +2760,25 @@ export class RealmDiplomacyEngine {
       return { success: false, summary: `${ra.name} and ${rb.name} are already bound by alliance.` };
     }
 
+    const maxAlliesA = RealmDiplomacyEngine.getMaxAlliancesForRealm(realmAId, w);
+    const maxAlliesB = RealmDiplomacyEngine.getMaxAlliancesForRealm(realmBId, w);
+    const isPlayerInvolved = Boolean(w.playerRealmId && (realmAId === w.playerRealmId || realmBId === w.playerRealmId));
+    if (!isPlayerInvolved || !bypassNegotiation) {
+      if ((ra.alliedRealmIds?.length || 0) >= maxAlliesA || (rb.alliedRealmIds?.length || 0) >= maxAlliesB) {
+        return {
+          success: false,
+          summary: `Diplomatic capacity reached (${ra.name} or ${rb.name} already maintains maximum standing alliances).`,
+        };
+      }
+    }
+
     if (!bypassNegotiation) {
-      const consent = evaluateBilateralConsent(realmAId, realmBId, 'alliance', w);
-      const evalRes = evaluateAllianceNegotiation(realmAId, realmBId, w);
+      const consent = evaluateBilateralConsent(realmAId, realmBId, 'alliance', w, allianceType);
+      const evalRes = evaluateAllianceNegotiation(realmAId, realmBId, w, allianceType);
       if (!consent.accepted || !evalRes.accepted) {
         return {
           success: false,
-          summary: `${rb.name} declined Alliance (Mutual Consent ${consent.score >= 0 ? '+' : ''}${consent.score}): ${consent.reasons[0] || evalRes.reasons[0] || 'Requires stronger bilateral trust & House Prestige.'}`,
+          summary: `${rb.name} declined ${allianceType} (Mutual Consent ${consent.score >= 0 ? '+' : ''}${consent.score}): ${consent.reasons[0] || evalRes.reasons[0] || 'Requires stronger bilateral trust & House Prestige.'}`,
         };
       }
     }
@@ -2117,6 +2787,16 @@ export class RealmDiplomacyEngine {
     rb.enemyRealmIds = (rb.enemyRealmIds || []).filter((id) => id !== realmAId);
     if (!ra.alliedRealmIds!.includes(realmBId)) ra.alliedRealmIds!.push(realmBId);
     if (!rb.alliedRealmIds!.includes(realmAId)) rb.alliedRealmIds!.push(realmAId);
+    if (!ra.allianceTypesByRealm) ra.allianceTypesByRealm = {};
+    if (!rb.allianceTypesByRealm) rb.allianceTypesByRealm = {};
+    ra.allianceTypesByRealm[realmBId] = allianceType;
+    rb.allianceTypesByRealm[realmAId] = allianceType;
+    if (allianceType === 'Mercantile League') {
+      if (!ra.tradePactRealmIds) ra.tradePactRealmIds = [];
+      if (!rb.tradePactRealmIds) rb.tradePactRealmIds = [];
+      if (!ra.tradePactRealmIds.includes(realmBId)) ra.tradePactRealmIds.push(realmBId);
+      if (!rb.tradePactRealmIds.includes(realmAId)) rb.tradePactRealmIds.push(realmAId);
+    }
     RealmDiplomacyEngine.adjustRealmRelation(realmAId, realmBId, 38, w);
 
     const ka = w.characters.find((c) => c.id === ra.rulerId);
@@ -2128,38 +2808,107 @@ export class RealmDiplomacyEngine {
       kb.opinions[ka.id] = Math.min(100, (kb.opinions[ka.id] ?? 0) + 25);
     }
 
+    const pactDetail =
+      allianceType === 'Defensive Pact'
+        ? 'a solemn Defensive Pact pledging mutual aid against foreign aggression'
+        : allianceType === 'Mercantile League'
+        ? 'a Mercantile League charter uniting ports, merchant tariffs, and coastal defense'
+        : allianceType === 'Dynastic Marriage Pact'
+        ? 'a Dynastic Marriage Pact binding both houses in blood and mutual security'
+        : 'a Full Military Alliance pledging offensive banners, mutual defense, and free trade';
+
     if (!w.history) w.history = [];
     w.history.unshift({
       id: generateUniqueId('hist_ally'),
       year: w.currentYear,
-      title: `Grand Alliance: ${ra.name} & ${rb.name}`,
+      title: `${allianceType}: ${ra.name} & ${rb.name}`,
       category: 'Diplomacy',
-      description: `${ra.name} and ${rb.name} sealed a solemn Pact of Mutual Defense, Free Trade, and Dynastic Friendship.`,
+      description: `${ra.name} and ${rb.name} sealed ${pactDetail}.`,
       primaryActorId: ka?.id,
       secondaryActorId: kb?.id,
       realmId: ra.id,
     });
-    return { success: true, summary: `Alliance sealed between ${ra.name} and ${rb.name}! Trade & marriage pacts unlocked.` };
+    return { success: true, summary: `${allianceType} sealed between ${ra.name} and ${rb.name}!` };
   }
 
-  static breakAlliance(realmAId: string, realmBId: string, w: WorldState): { success: boolean; summary: string } {
+  static breakAlliance(
+    realmAId: string,
+    realmBId: string,
+    w: WorldState,
+    refusedWarCall = false
+  ): { success: boolean; summary: string } {
     RealmDiplomacyEngine.ensureRealmDiplomacy(w);
     const ra = w.realms?.find((r) => r.id === realmAId);
     const rb = w.realms?.find((r) => r.id === realmBId);
     if (!ra || !rb) return { success: false, summary: 'Realm not found.' };
+    const priorType = ra.allianceTypesByRealm?.[realmBId] || rb.allianceTypesByRealm?.[realmAId] || 'Alliance';
     ra.alliedRealmIds = (ra.alliedRealmIds || []).filter((id) => id !== realmBId);
     rb.alliedRealmIds = (rb.alliedRealmIds || []).filter((id) => id !== realmAId);
-    RealmDiplomacyEngine.adjustRealmRelation(realmAId, realmBId, -35, w);
+    if (ra.allianceTypesByRealm) delete ra.allianceTypesByRealm[realmBId];
+    if (rb.allianceTypesByRealm) delete rb.allianceTypesByRealm[realmAId];
+
+    // Oathbreaker Penalty: severe prestige, piety, tyranny, bilateral & international reputation fallout
+    const curYear = w.currentYear || 1042;
+    ra.oathbreakerUntilYear = Math.max(ra.oathbreakerUntilYear || 0, curYear + 10);
+    ra.tyranny = Math.min(100, (ra.tyranny || 0) + (refusedWarCall ? 15 : 12));
+    RealmDiplomacyEngine.adjustRealmRelation(realmAId, realmBId, refusedWarCall ? -55 : -45, w);
+    RealmDiplomacyEngine.setRealmTruce(realmAId, realmBId, 3, w);
+
+    // Every third-party court views the oathbreaker with distrust
+    for (const third of w.realms || []) {
+      if (third.id !== realmAId && third.id !== realmBId) {
+        RealmDiplomacyEngine.adjustRealmRelation(realmAId, third.id, -15, w);
+      }
+    }
 
     const ka = w.characters.find((c) => c.id === ra.rulerId);
     const kb = w.characters.find((c) => c.id === rb.rulerId);
+    if (ka) {
+      ka.oathbreakerUntilYear = Math.max(ka.oathbreakerUntilYear || 0, curYear + 10);
+      ka.prestige = Math.max(0, (ka.prestige || 100) - (refusedWarCall ? 115 : 95));
+      ka.piety = Math.max(0, (ka.piety || 50) - 50);
+      ka.stress = Math.min(300, (ka.stress || 0) + 25);
+      // Vassals lose faith in an oathbreaking liege
+      for (const ch of w.characters || []) {
+        if (ch.isAlive !== false && ch.realmId === ra.id && ch.id !== ka.id) {
+          if (!ch.opinions) ch.opinions = {};
+          ch.opinions[ka.id] = Math.max(-100, (ch.opinions[ka.id] ?? 0) - 18);
+          ch.loyalty = Math.max(5, (ch.loyalty ?? 55) - 10);
+        }
+      }
+    }
     if (ka && kb) {
       if (!ka.opinions) ka.opinions = {};
       if (!kb.opinions) kb.opinions = {};
-      ka.opinions[kb.id] = Math.max(-100, (ka.opinions[kb.id] ?? 0) - 25);
-      kb.opinions[ka.id] = Math.max(-100, (kb.opinions[ka.id] ?? 0) - 30);
+      ka.opinions[kb.id] = Math.max(-100, (ka.opinions[kb.id] ?? 0) - 35);
+      kb.opinions[ka.id] = Math.max(-100, (kb.opinions[ka.id] ?? 0) - 55);
+      if (!kb.grudges) kb.grudges = [];
+      kb.grudges.push({
+        reason: refusedWarCall
+          ? `${ra.name} betrayed our ${priorType} by refusing our call to arms`
+          : `${ra.name} tore up our sworn ${priorType}`,
+        value: -45,
+        months: 120,
+      });
     }
-    return { success: true, summary: `Treaty of Alliance dissolved between ${ra.name} and ${rb.name}.` };
+
+    if (!w.history) w.history = [];
+    w.history.unshift({
+      id: generateUniqueId('hist_oathbreak'),
+      year: curYear,
+      title: `Oathbreaker: ${ra.name} Breaks ${priorType} with ${rb.name}`,
+      category: 'Diplomacy',
+      description: refusedWarCall
+        ? `${ra.name} dishonored its sworn ${priorType} and abandoned ${rb.name} in its hour of need, earning the Oathbreaker stain across neighboring courts (-95+ Prestige, -15 global relations).`
+        : `${ra.name} unilaterally dissolved its ${priorType} with ${rb.name}, staining ${ka?.name || 'its sovereign'} as an Oathbreaker (-95 Prestige, +12 Tyranny, -15 global relations).`,
+      primaryActorId: ka?.id,
+      secondaryActorId: kb?.id,
+      realmId: ra.id,
+    });
+    return {
+      success: true,
+      summary: `${priorType} broken! ${ra.name} brands itself Oathbreaker (-95 Prestige, -50 Piety, +12 Tyranny, -15 all foreign relations).`,
+    };
   }
 
   static declareRivalry(realmAId: string, realmBId: string, w: WorldState): { success: boolean; summary: string } {
@@ -2711,11 +3460,32 @@ export class RealmDiplomacyEngine {
         )
       );
 
-      if ((effectiveRel >= 22 || hasSharedEnemy) && !zealousClash && (ra.alliedRealmIds?.length || 0) < 2 && Math.random() < allyLikelihood) {
+      const maxAlliesA = RealmDiplomacyEngine.getMaxAlliancesForRealm(ra.id, w);
+      const maxAlliesB = RealmDiplomacyEngine.getMaxAlliancesForRealm(rb.id, w);
+      const allianceScore = effectiveRel + (hasSharedEnemy ? 10 : 0);
+
+      if (
+        allianceScore >= 24 &&
+        !zealousClash &&
+        (ra.alliedRealmIds?.length || 0) < maxAlliesA &&
+        (rb.alliedRealmIds?.length || 0) < maxAlliesB &&
+        Math.random() < allyLikelihood
+      ) {
         if (targetIsPlayer) {
           RealmDiplomacyEngine.queueProposalForPlayer(ra.id, rb.id, 'alliance', w);
         } else {
-          RealmDiplomacyEngine.forgeAlliance(ra.id, rb.id, w);
+          const hasPortsBoth =
+            (w.burgs || []).some((b) => b.stateId === ra.id && b.type.includes('Port')) &&
+            (w.burgs || []).some((b) => b.stateId === rb.id && b.type.includes('Port'));
+          const areKin = Boolean(ka?.spouseId && ka.spouseId === kb?.id);
+          const aiAllianceType: AllianceType = areKin
+            ? 'Dynastic Marriage Pact'
+            : hasPortsBoth && (ra.government === 'Republic' || rb.government === 'Republic' || Math.random() < 0.45)
+            ? 'Mercantile League'
+            : effectiveRel >= 42
+            ? 'Full Military Alliance'
+            : 'Defensive Pact';
+          RealmDiplomacyEngine.forgeAlliance(ra.id, rb.id, w, false, aiAllianceType);
         }
       } else if (
         !(ra.tradePactRealmIds || []).includes(rb.id) &&
@@ -2757,12 +3527,16 @@ export class ArmyCommandEngine {
       Mayor: 1,
       Commoner: 0,
     };
-    return (w.characters || [])
+    const realm = w.realms?.find((r) => r.id === realmId);
+    const equalGender = hasEqualMartialGenderLaw(realm, w);
+    const allQualified = (w.characters || [])
       .filter(
         (c) =>
           c.isAlive !== false &&
           !c.isImprisoned &&
           !c.isMonk &&
+          (c.age ?? 25) >= 16 &&
+          !getHealthCombatEffects(c).commandLocked &&
           c.realmId === realmId &&
           (c.titleTier !== 'Commoner' || ['Marshal', 'Court Champion', 'Captain of the Guard', 'Hedge Knight'].includes(c.role))
       )
@@ -2772,16 +3546,26 @@ export class ArmyCommandEngine {
         if (rb !== ra) return rb - ra;
         return (b.baseMartial || 10) - (a.baseMartial || 10);
       });
+    if (equalGender) return allQualified;
+    const traditionalQualified = allQualified.filter(
+      (c) => c.gender !== 'female' || c.id === realm?.rulerId
+    );
+    return traditionalQualified.length > 0 ? traditionalQualified : allQualified;
   }
 
   static pickDefaultCommander(leader: Character, realmId: string, w: WorldState): Character {
+    const realm = w.realms?.find((r) => r.id === realmId);
+    const equalGender = hasEqualMartialGenderLaw(realm, w);
     const eligible = ArmyCommandEngine.getEligibleCommanders(realmId, w);
+    const leaderLocked = getHealthCombatEffects(leader).commandLocked;
+    const leaderPermitted = !leaderLocked && (equalGender || leader.gender !== 'female' || Math.random() < 0.02);
     const marshal = eligible.find((c) => c.role === 'Marshal');
-    if (marshal && (marshal.baseMartial || 10) >= (leader.baseMartial || 10)) return marshal;
+    if (marshal && (!leaderPermitted || (marshal.baseMartial || 10) >= (leader.baseMartial || 10))) return marshal;
+    if (!leaderPermitted && eligible.length > 0) return eligible[0];
     const bestNoble = eligible.find(
       (c) => (c.titleTier === 'Duke' || c.titleTier === 'Count') && (c.baseMartial || 10) >= 12
     );
-    return bestNoble || leader;
+    return bestNoble || (leaderPermitted ? leader : eligible[0] || leader);
   }
 
   static assignArmyCommander(
@@ -2834,7 +3618,8 @@ export class ArmyCommandEngine {
     if (!army) return { success: false, summary: 'Field host not found.' };
 
     const curPos = getArmyPositionAtProgress(army);
-    const march = computeArmyMarchPath(curPos.x, curPos.y, targetX, destY, w);
+    const armyCmd = w.characters?.find((c) => c.id === army.commanderId);
+    const march = computeArmyMarchPath(curPos.x, curPos.y, targetX, destY, w, armyCmd);
 
     army.startX = curPos.x;
     army.startY = curPos.y;
@@ -2887,6 +3672,33 @@ export class ClaimAndWarEngine {
     );
   }
 
+  static isRealmInActiveWar(realmId: string, w: WorldState): boolean {
+    return (w.activeWars || []).some(
+      (war) =>
+        war.attackerRealmId === realmId ||
+        war.defenderRealmId === realmId ||
+        (war.alliedRealmIds || []).includes(realmId)
+    );
+  }
+
+  static isRealmDefendingInWar(realmId: string, w: WorldState): boolean {
+    return (w.activeWars || []).some((war) => war.defenderRealmId === realmId);
+  }
+
+  static isTargetAlreadyOverwhelmedOrAttackerBusy(
+    attackerRealmId: string,
+    defenderRealmId: string,
+    w: WorldState
+  ): boolean {
+    if (!attackerRealmId || !defenderRealmId || attackerRealmId === defenderRealmId) return true;
+    // Allow escalating an already existing bilateral war with another CB, otherwise keep AI focused
+    const existing = ClaimAndWarEngine.findActiveWarBetweenRealms(attackerRealmId, defenderRealmId, w);
+    if (!existing && ClaimAndWarEngine.isRealmInActiveWar(attackerRealmId, w)) return true;
+    // Prevent AI dogpiling a realm that is already defending against another war
+    if (!existing && ClaimAndWarEngine.isRealmDefendingInWar(defenderRealmId, w)) return true;
+    return false;
+  }
+
   static fabricateClaim(c: Character, targetHolding: Holding, w: WorldState): boolean {
     const cost = 300;
     if ((c.treasury || 0) < cost) return false;
@@ -2918,8 +3730,15 @@ export class ClaimAndWarEngine {
   static declareClaimantWar(
     attacker: Character,
     claim: Claim,
-    w: WorldState
+    w: WorldState,
+    options?: { allowTruceBreak?: boolean }
   ): { won: boolean; summary: string } {
+    if (isInitialPeaceGraceActive(w)) {
+      return {
+        won: false,
+        summary: 'Year 1 Peace Accord: Realms must complete one full year of realm-building before wars may begin.',
+      };
+    }
     if (claim.revokedByDecree) {
       return { won: false, summary: 'This ancestral claim was revoked by Royal Decree and cannot be pressed.' };
     }
@@ -2927,6 +3746,9 @@ export class ClaimAndWarEngine {
     if (!holding || !holding.ownerId) return { won: false, summary: 'Holding has no ruler.' };
     const defender = w.characters.find((c) => c.id === holding.ownerId);
     if (!defender || defender.id === attacker.id) return { won: false, summary: 'Invalid defender.' };
+    if (!(w.burgs || []).some((b) => b.stateId === attacker.realmId)) {
+      return { won: false, summary: 'Courts in exile without settled lands cannot launch offensive claim wars.' };
+    }
 
     if (
       attacker.realmId !== defender.realmId &&
@@ -2934,7 +3756,7 @@ export class ClaimAndWarEngine {
     ) {
       return {
         won: false,
-        summary: 'Cannot declare war against an Allied state! Dissolve the alliance first.',
+        summary: 'Cannot declare war against an Allied state! Dissolve the alliance first (incurring Oathbreaker penalties).',
       };
     }
 
@@ -2947,10 +3769,42 @@ export class ClaimAndWarEngine {
       !activeBetween &&
       RealmDiplomacyEngine.isUnderTruce(attacker.realmId, defender.realmId, w)
     ) {
-      return {
-        won: false,
-        summary: 'Cannot declare war while bound by a Peace Truce.',
-      };
+      if (!options?.allowTruceBreak) {
+        return {
+          won: false,
+          summary: 'Cannot declare war while bound by a Peace Truce (unless deliberately Trucebreaking).',
+        };
+      }
+      // Deliberate Trucebreaker Fallout
+      const atkR = w.realms.find((r) => r.id === attacker.realmId);
+      const defR = w.realms.find((r) => r.id === defender.realmId);
+      const curY = w.currentYear || 1042;
+      if (atkR) {
+        if (atkR.truceUntilYearByRealm) delete atkR.truceUntilYearByRealm[defender.realmId];
+        atkR.trucebreakerUntilYear = Math.max(atkR.trucebreakerUntilYear || 0, curY + 10);
+        atkR.tyranny = Math.min(100, (atkR.tyranny || 0) + 18);
+      }
+      if (defR?.truceUntilYearByRealm) delete defR.truceUntilYearByRealm[attacker.realmId];
+      attacker.trucebreakerUntilYear = Math.max(attacker.trucebreakerUntilYear || 0, curY + 10);
+      attacker.prestige = Math.max(0, (attacker.prestige || 100) - 120);
+      attacker.piety = Math.max(0, (attacker.piety || 50) - 75);
+      RealmDiplomacyEngine.adjustRealmRelation(attacker.realmId, defender.realmId, -65, w);
+      for (const third of w.realms || []) {
+        if (third.id !== attacker.realmId && third.id !== defender.realmId) {
+          RealmDiplomacyEngine.adjustRealmRelation(attacker.realmId, third.id, -20, w);
+        }
+      }
+      if (!w.history) w.history = [];
+      w.history.unshift({
+        id: generateUniqueId('hist_trucebreak'),
+        year: curY,
+        title: `Trucebreaker: ${atkR?.name || attacker.name} Shatters Peace!`,
+        category: 'Diplomacy',
+        description: `${attacker.name} violated an active Peace Truce to strike ${defR?.name || defender.name}, suffering severe Trucebreaker infamy (-120 Prestige, -75 Piety, +18 Tyranny, -20 global relations).`,
+        primaryActorId: attacker.id,
+        secondaryActorId: defender.id,
+        realmId: attacker.realmId,
+      });
     }
 
     if (!w.armies) w.armies = [];
@@ -3083,12 +3937,19 @@ export class ClaimAndWarEngine {
       monthsActive: 0,
       targetHoldingIds: [holding.id],
       battlesFought: 0,
+      attackerExhaustion: 0,
+      defenderExhaustion: 0,
+      attackerWavesSpawned: 0,
+      defenderWavesSpawned: 0,
       alliedRealmIds: [],
+      attackerAlliedRealmIds: [],
+      defenderAlliedRealmIds: [],
     });
+    if (attackerRealm) attackerRealm.lastWarDeclaredYear = w.currentYear;
 
     // 2. SPAWN ATTACKER ARMY (Road & Terrain Weighted Pathfinding + Noble Commander)
     const atkCmd = ArmyCommandEngine.pickDefaultCommander(attacker, attacker.realmId, w);
-    const atkPath = computeArmyMarchPath(startX, startY, targetX, targetY, w);
+    const atkPath = computeArmyMarchPath(startX, startY, targetX, targetY, w, atkCmd);
 
     const attackerStanding = calculateCharacterFeudalStanding(attacker, w);
     const attackerMil = Math.max(
@@ -3141,7 +4002,7 @@ export class ClaimAndWarEngine {
       const defCapitalBurg = w.burgs?.find((b) => b.id === defenderRealm?.capitalBurgId || b.ownerId === defender.id);
       const defStartX = defCapitalBurg?.x ?? targetX;
       const defStartY = defCapitalBurg?.y ?? targetY;
-      const defPath = computeArmyMarchPath(defStartX, defStartY, targetX, targetY, w);
+      const defPath = computeArmyMarchPath(defStartX, defStartY, targetX, targetY, w, defCmd);
       const defRegiments = buildArmyRegiments(defCmd, defenderMil, w, defender.realmId);
       w.armies.push({
         id: generateUniqueId('army_def'),
@@ -3168,16 +4029,79 @@ export class ClaimAndWarEngine {
       });
     }
 
-    // 4. CALL STATE ALLIES & MARITAL ALLIES TO ARMS
+    // 4. CALL STATE ALLIES & MARITAL ALLIES TO ARMS (strictly slotted into Attacker vs Defender camps)
     const warRec = w.activeWars[w.activeWars.length - 1];
     const calledRealmSet = new Set<string>([attacker.realmId, defender.realmId]);
+    const attackerSideRealms = new Set<string>([attacker.realmId]);
+    const defenderSideRealms = new Set<string>([defender.realmId]);
 
+    const MAX_ALLIES_PER_SIDE = 3;
     const summonAllyRealm = (allyRealmId: string, isDefendingSide: boolean, allyReason: string) => {
       if (calledRealmSet.has(allyRealmId)) return;
+      const sideAllyCount = isDefendingSide ? defenderSideRealms.size - 1 : attackerSideRealms.size - 1;
+      if (sideAllyCount >= MAX_ALLIES_PER_SIDE) return;
+
+      const opposingSide = isDefendingSide ? attackerSideRealms : defenderSideRealms;
+      const ownLeaderRealmId = isDefendingSide ? defender.realmId : attacker.realmId;
+      // Never summon an ally who has ties/pacts/truces with any member of the opposing side or is hostile to own leader
+      if (opposingSide.has(allyRealmId)) return;
+      for (const oppId of opposingSide) {
+        if (RealmDiplomacyEngine.areRealmsAllied(allyRealmId, oppId, w)) return;
+        if (RealmDiplomacyEngine.isUnderTruce(allyRealmId, oppId, w)) return;
+      }
+      if (RealmDiplomacyEngine.areRealmsEnemies(allyRealmId, ownLeaderRealmId, w)) return;
+
       const allyRealm = w.realms.find((r) => r.id === allyRealmId);
-      const allyKing = w.characters.find((c) => c.id === allyRealm?.rulerId && c.isAlive);
+      const allyKing = w.characters.find((c) => c.id === allyRealm?.rulerId && c.isAlive !== false);
       if (!allyRealm || !allyKing) return;
+      // Do not drag bankrupt, broke, or already committed realms into another war
+      const isAllyBankrupt = Boolean(allyRealm.budget && allyRealm.budget.bankruptcyUntilYear > w.currentYear);
+      if (isAllyBankrupt || (allyRealm.treasury ?? 0) < 55) return;
+      if (ClaimAndWarEngine.isRealmInActiveWar(allyRealmId, w)) return;
+
+      // Alliance Type & Call-to-Arms Obligation Rules
+      const callingRealm = w.realms.find((r) => r.id === ownLeaderRealmId);
+      const pactType: AllianceType =
+        allyRealm.allianceTypesByRealm?.[ownLeaderRealmId] ||
+        callingRealm?.allianceTypesByRealm?.[allyRealmId] ||
+        'Full Military Alliance';
+      const bilatRel = RealmDiplomacyEngine.getRealmRelation(allyRealmId, ownLeaderRealmId, w);
+
+      if (pactType === 'Defensive Pact' && !isDefendingSide) return;
+      if (pactType === 'Mercantile League' && (!isDefendingSide || bilatRel < 10)) return;
+      if (!isDefendingSide) {
+        if (bilatRel < 20) return;
+        for (const oppId of opposingSide) {
+          if (RealmDiplomacyEngine.getRealmRelation(allyRealmId, oppId, w) >= 12) return;
+        }
+        const allyTraits = collectAllCharacterTraits(allyKing);
+        if (allyTraits.includes('Content') || allyTraits.includes('Craven')) return;
+      } else {
+        // Defensive Call Refusal Check: if bound by Defensive Pact / Full Alliance, refusing costs Oathbreaker penalties!
+        const allyTraits = collectAllCharacterTraits(allyKing);
+        const wouldBetrayDefense =
+          (pactType === 'Full Military Alliance' || pactType === 'Defensive Pact') &&
+          ((allyTraits.includes('Craven') && allyTraits.includes('Deceitful') && bilatRel < 5) || bilatRel < -25);
+        if (wouldBetrayDefense && allyReason === 'Allied') {
+          RealmDiplomacyEngine.breakAlliance(allyRealmId, ownLeaderRealmId, w, true);
+          return;
+        }
+      }
+
+      const allyStanding = calculateCharacterFeudalStanding(allyKing, w);
+      const allyMil = Math.round((allyStanding.menAtArms + allyStanding.demesneLevies * 0.55) * 0.72);
+      if (allyMil <= 200) return;
+
       calledRealmSet.add(allyRealmId);
+      if (isDefendingSide) {
+        defenderSideRealms.add(allyRealmId);
+        if (!warRec.defenderAlliedRealmIds) warRec.defenderAlliedRealmIds = [];
+        warRec.defenderAlliedRealmIds.push(allyRealmId);
+      } else {
+        attackerSideRealms.add(allyRealmId);
+        if (!warRec.attackerAlliedRealmIds) warRec.attackerAlliedRealmIds = [];
+        warRec.attackerAlliedRealmIds.push(allyRealmId);
+      }
       warRec.alliedRealmIds?.push(allyRealmId);
 
       const allyCmd = ArmyCommandEngine.pickDefaultCommander(allyKing, allyRealm.id, w);
@@ -3186,8 +4110,6 @@ export class ClaimAndWarEngine {
       const ax = allyCapBurg?.x ?? allyProv.capitalX;
       const ay = allyCapBurg?.y ?? allyProv.capitalY;
       const allyPath = computeArmyMarchPath(ax, ay, targetX, targetY, w);
-      const allyStanding = calculateCharacterFeudalStanding(allyKing, w);
-      const allyMil = Math.max(60, Math.round((allyStanding.menAtArms + allyStanding.demesneLevies * 0.55) * 0.72));
 
       w.armies!.push({
         id: generateUniqueId('army_ally'),
@@ -3227,11 +4149,17 @@ export class ClaimAndWarEngine {
 
     if (attacker.spouseId) {
       const spouse = w.characters.find((c) => c.id === attacker.spouseId && c.isAlive);
-      if (spouse && spouse.realmId !== attacker.realmId && !RealmDiplomacyEngine.areRealmsEnemies(spouse.realmId, attacker.realmId, w)) {
+      if (
+        spouse &&
+        spouse.realmId !== attacker.realmId &&
+        spouse.realmId !== defender.realmId &&
+        !RealmDiplomacyEngine.areRealmsEnemies(spouse.realmId, attacker.realmId, w) &&
+        !RealmDiplomacyEngine.areRealmsAllied(spouse.realmId, defender.realmId, w)
+      ) {
         const allyRealm = w.realms.find((r) => r.id === spouse.realmId);
         const allyKing = w.characters.find((c) => c.id === allyRealm?.rulerId && c.isAlive);
         const allyOpinion = allyKing ? (allyKing.opinions?.[attacker.id] ?? 15) : -100;
-        if (allyRealm && allyKing && allyKing.id !== attacker.id && allyOpinion >= -10 && Math.random() < 0.72) {
+        if (allyRealm && allyKing && allyKing.id !== attacker.id && allyOpinion >= 10 && Math.random() < 0.55) {
           summonAllyRealm(allyRealm.id, false, 'Marital Ally');
         }
       }
@@ -3251,6 +4179,32 @@ export class ClaimAndWarEngine {
         if (allyRealm && allyKing && allyKing.id !== defender.id && allyOpinion >= -10 && Math.random() < 0.72) {
           summonAllyRealm(allyRealm.id, true, 'Marital Ally');
         }
+      }
+    }
+
+    // 4b. Sovereignty Charter Guarantors & Sanctuary Sanctions
+    if (defenderRealm?.sovereigntyCharter && attacker.realmId !== defender.realmId) {
+      const charter = defenderRealm.sovereigntyCharter;
+      for (const gId of charter.guarantorRealmIds || []) {
+        if (
+          gId !== attacker.realmId &&
+          gId !== defender.realmId &&
+          !RealmDiplomacyEngine.areRealmsAllied(gId, attacker.realmId, w) &&
+          !RealmDiplomacyEngine.areRealmsEnemies(gId, defender.realmId, w)
+        ) {
+          summonAllyRealm(gId, true, 'Charter Guarantor');
+        }
+      }
+      if (charter.sacredSanctuary) {
+        attacker.piety = Math.max(0, (attacker.piety || 0) - 60);
+        for (const coFaithRealm of w.realms) {
+          if (coFaithRealm.id !== attacker.realmId && coFaithRealm.religion === defenderRealm.religion) {
+            RealmDiplomacyEngine.adjustRealmRelation(attacker.realmId, coFaithRealm.id, -20, w);
+          }
+        }
+      }
+      if (charter.tradeProtected) {
+        attacker.prestige = Math.max(0, (attacker.prestige || 0) - 45);
       }
     }
 
@@ -3308,8 +4262,15 @@ export class ClaimAndWarEngine {
   static declareBorderWar(
     attackerRealmId: string,
     defenderRealmId: string,
-    w: WorldState
+    w: WorldState,
+    options?: { allowTruceBreak?: boolean }
   ): { won: boolean; summary: string } {
+    if (isInitialPeaceGraceActive(w)) {
+      return {
+        won: false,
+        summary: 'Year 1 Peace Accord: Realms must complete one full year of realm-building before wars may begin.',
+      };
+    }
     if (attackerRealmId === defenderRealmId) {
       return { won: false, summary: 'A realm cannot declare border war upon itself.' };
     }
@@ -3317,13 +4278,16 @@ export class ClaimAndWarEngine {
       return { won: false, summary: 'Cannot declare border war against an Allied state! Break the alliance first.' };
     }
     const existingWar = ClaimAndWarEngine.findActiveWarBetweenRealms(attackerRealmId, defenderRealmId, w);
-    if (!existingWar && RealmDiplomacyEngine.isUnderTruce(attackerRealmId, defenderRealmId, w)) {
-      return { won: false, summary: 'Cannot declare border war while bound by a Peace Truce.' };
+    if (!existingWar && !options?.allowTruceBreak && RealmDiplomacyEngine.isUnderTruce(attackerRealmId, defenderRealmId, w)) {
+      return { won: false, summary: 'Cannot declare border war while bound by a Peace Truce (unless Trucebreaking).' };
     }
     const attackerRealm = w.realms.find((r) => r.id === attackerRealmId);
     const defenderRealm = w.realms.find((r) => r.id === defenderRealmId);
     const attacker = w.characters.find((c) => c.id === attackerRealm?.rulerId && c.isAlive);
     if (!attacker || !defenderRealm) return { won: false, summary: 'Sovereign leader unavailable.' };
+    if (!(w.burgs || []).some((b) => b.stateId === attackerRealmId)) {
+      return { won: false, summary: 'Courts in exile without settled lands cannot wage offensive border wars.' };
+    }
 
     const alreadyTargeted = new Set(existingWar?.targetHoldingIds || []);
 
@@ -3350,7 +4314,7 @@ export class ClaimAndWarEngine {
     if (!attacker.claims.some((cl) => cl.holdingId === targetHolding.id)) {
       attacker.claims.push(claim);
     }
-    return ClaimAndWarEngine.declareClaimantWar(attacker, claim, w);
+    return ClaimAndWarEngine.declareClaimantWar(attacker, claim, w, options);
   }
 
   static resolveWarPeace(
@@ -3374,6 +4338,7 @@ export class ClaimAndWarEngine {
     };
 
     const cbCount = Math.max(1, war.casusBellis?.length || allHoldingsToSettle.size || 1);
+    let defenderConquestCount = 0;
 
     // 1. Apply territorial & treasury terms across ALL Casus Bellis in this single war
     if (outcome === 'attacker_win' && attacker) {
@@ -3399,6 +4364,7 @@ export class ClaimAndWarEngine {
       for (const cb of war.casusBellis || []) {
         if (cb.claimantId === defender.id && cb.targetHoldingId) {
           transferHoldingToVictor(cb.targetHoldingId, defender);
+          defenderConquestCount++;
         }
       }
       const indemnity = Math.min(Math.max(0, attacker?.treasury || 0), 200 * cbCount);
@@ -3436,19 +4402,24 @@ export class ClaimAndWarEngine {
     sanitizeWarsArmiesAndOccupations(w);
     recomputeWarScores(w);
 
-    // 3. Enforce 5-year Peace Truce, +18 relation stabilization & Aggressive Expansion
+    // 3. Enforce 5-year Peace Truce, +18 relation stabilization, War Cooldown & Aggressive Expansion
     if (war.attackerRealmId && war.defenderRealmId && war.attackerRealmId !== war.defenderRealmId) {
       RealmDiplomacyEngine.setRealmTruce(war.attackerRealmId, war.defenderRealmId, 5, w);
       RealmDiplomacyEngine.adjustRealmRelation(war.attackerRealmId, war.defenderRealmId, 18, w);
+      const atkR = w.realms.find((r) => r.id === war.attackerRealmId);
+      const defR = w.realms.find((r) => r.id === war.defenderRealmId);
+      if (atkR) atkR.lastWarDeclaredYear = w.currentYear;
+      if (defR) defR.lastWarDeclaredYear = w.currentYear;
       if (outcome === 'attacker_win') {
         AggressiveExpansionEngine.recordConquestAE(war.attackerRealmId, war.defenderRealmId, 16 * cbCount, w);
-      } else if (outcome === 'defender_win') {
-        AggressiveExpansionEngine.recordConquestAE(war.defenderRealmId, war.attackerRealmId, 12 * cbCount, w);
+      } else if (outcome === 'defender_win' && defenderConquestCount > 0) {
+        AggressiveExpansionEngine.recordConquestAE(war.defenderRealmId, war.attackerRealmId, 12 * defenderConquestCount, w);
       }
     }
 
-    // 4. Reconcile hierarchy, detect any cut-off exclaves & record chronicle
+    // 4. Reconcile hierarchy, strip unlanded deposed nobles to Claimants, detect exclaves & record chronicle
     reconcileFeudalHierarchy(w);
+    demoteUnlandedNoblesToClaimants(w);
 
     const prevExclaveIds = new Set((w.provinces || []).filter((p) => p.isExclave).map((p) => p.id));
     const currentExclaveIds = computeExclaveProvinceIds(w);
@@ -3778,6 +4749,13 @@ export class ClaimAndWarEngine {
   }
 
   static advanceWarsMonthly(w: WorldState, monthsDelta: number = 1): void {
+    const delta = Math.max(1, monthsDelta);
+    if (w.recentBattles && w.recentBattles.length > 0) {
+      w.recentBattles = w.recentBattles
+        .map((b) => ({ ...b, ttlMonths: b.ttlMonths - delta }))
+        .filter((b) => b.ttlMonths > 0);
+    }
+
     sanitizeWarsArmiesAndOccupations(w);
     if (!w.activeWars || w.activeWars.length === 0) return;
     recomputeWarScores(w);
@@ -3811,16 +4789,22 @@ export class ClaimAndWarEngine {
           !(w.activeSieges || []).some((s) => s.besiegerArmyId === a.id)
       );
       const alreadyEnRoute = friendlyArmies.some(
-        (a) => a.orderType === 'liberate' || occupiedIds.has(a.targetHoldingId)
+        (a) =>
+          a.orderType === 'liberate' ||
+          a.orderType === 'relieve_siege' ||
+          occupiedIds.has(a.targetHoldingId)
       );
       if (alreadyEnRoute) return;
 
       // Retask an idle/parked friendly army first rather than leaving it parked
       const idleArmy = friendlyArmies.find((a) => {
         const tgt = w.holdings?.find((h) => h.id === a.targetHoldingId);
-        return a.progress >= 0.98 || !tgt || !tgt.occupiedByRealmId;
+        const tgtUnderSiege = Boolean(tgt && (w.activeSieges || []).some((s) => s.holdingId === tgt.id));
+        return a.progress >= 0.98 || !tgt || (!tgt.occupiedByRealmId && !tgtUnderSiege);
       });
       const targetH = occupiedHoldings[0];
+      const targetIsBesieged = Boolean((w.activeSieges || []).some((s) => s.holdingId === targetH.id));
+      const reliefOrderType: Army['orderType'] = targetIsBesieged ? 'relieve_siege' : 'liberate';
       const targetPos = getCoordsForHolding(targetH);
 
       if (idleArmy) {
@@ -3834,13 +4818,36 @@ export class ClaimAndWarEngine {
         idleArmy.totalMarchCost = path.totalMarchCost;
         idleArmy.speed = path.speed;
         idleArmy.targetHoldingId = targetH.id;
-        idleArmy.orderType = 'liberate';
+        idleArmy.orderType = reliefOrderType;
         idleArmy.progress = 0;
         return;
       }
 
-      // Otherwise muster a relief force to free the occupied province if no friendly army is fielded
-      if (friendlyArmies.length === 0) {
+      // Bounded Relief Host (max 1 per side per war, requires muster funds & non-bankrupt crown)
+      const sideWaves = isDefSide ? war.defenderWavesSpawned || 0 : war.attackerWavesSpawned || 0;
+      const isRealmBankrupt = Boolean(realm?.budget && realm.budget.bankruptcyUntilYear > w.currentYear);
+      const availGold = realm?.treasury ?? leader.treasury ?? 0;
+      const musterCost = 65;
+
+      if (
+        friendlyArmies.length === 0 &&
+        sideWaves < 1 &&
+        (war.monthsActive || 0) < 20 &&
+        !isRealmBankrupt &&
+        availGold >= musterCost
+      ) {
+        if (realm?.treasury !== undefined) {
+          realm.treasury = Math.max(0, Math.round((realm.treasury - musterCost) * 10) / 10);
+        } else {
+          leader.treasury = Math.max(0, Math.round(((leader.treasury || 0) - musterCost) * 10) / 10);
+        }
+        if (isDefSide) {
+          war.defenderWavesSpawned = sideWaves + 1;
+        } else {
+          war.attackerWavesSpawned = sideWaves + 1;
+        }
+        war.wavesSpawned = (war.wavesSpawned || 0) + 1;
+
         const capBurg = w.burgs?.find((b) => b.id === realm?.capitalBurgId || (b.stateId === friendlyRealmId && b.isCapital));
         const capHolding = capBurg
           ? w.holdings?.find((h) => h.id === `holding_${capBurg.id}` || h.id === capBurg.id)
@@ -3877,7 +4884,7 @@ export class ClaimAndWarEngine {
           speed: reliefPath.speed,
           color: realm?.color || (isDefSide ? '#2563eb' : '#dc2626'),
           isDefender: isDefSide,
-          orderType: 'liberate',
+          orderType: reliefOrderType,
           tactic: pickSmartBattleTactic(undefined, safeProv?.terrain || 'Plains', isDefSide, cmd),
         });
       }
@@ -3885,9 +4892,64 @@ export class ClaimAndWarEngine {
 
     const warsSnapshot = [...w.activeWars];
     for (const war of warsSnapshot) {
-      war.monthsActive = (war.monthsActive || 0) + Math.max(1, monthsDelta);
+      war.monthsActive = (war.monthsActive || 0) + delta;
 
-      // Actively dispatch liberation forces for any occupied defender/attacker holdings
+      // 0. Reconcile Realm Existence & Dead Rulers so mid-war succession never orphans a conflict
+      const atkRealm = w.realms.find((r) => r.id === war.attackerRealmId);
+      const defRealm = w.realms.find((r) => r.id === war.defenderRealmId);
+      if (!atkRealm || !defRealm) {
+        ClaimAndWarEngine.resolveWarPeace(
+          war.id,
+          !defRealm ? 'attacker_win' : !atkRealm ? 'defender_win' : 'white_peace',
+          w
+        );
+        continue;
+      }
+
+      const prevAtkLeaderId = war.attackerLeaderId;
+      const prevDefLeaderId = war.defenderLeaderId;
+      const atkLeaderLiving = w.characters.find((c) => c.id === war.attackerLeaderId && c.isAlive !== false);
+      const defLeaderLiving = w.characters.find((c) => c.id === war.defenderLeaderId && c.isAlive !== false);
+      if (!atkLeaderLiving && atkRealm.rulerId) {
+        const successor = w.characters.find((c) => c.id === atkRealm.rulerId && c.isAlive !== false);
+        if (successor) war.attackerLeaderId = successor.id;
+      }
+      if (!defLeaderLiving && defRealm.rulerId) {
+        const successor = w.characters.find((c) => c.id === defRealm.rulerId && c.isAlive !== false);
+        if (successor) war.defenderLeaderId = successor.id;
+      }
+      if (war.attackerLeaderId !== prevAtkLeaderId || war.defenderLeaderId !== prevDefLeaderId) {
+        for (const army of w.armies || []) {
+          if (army.warId !== war.id) continue;
+          if (!army.isDefender && army.attackerId === prevAtkLeaderId) army.attackerId = war.attackerLeaderId;
+          if (army.isDefender && army.attackerId === prevDefLeaderId) army.attackerId = war.defenderLeaderId;
+          if (!army.isDefender && army.defenderId === prevDefLeaderId) army.defenderId = war.defenderLeaderId;
+          if (army.isDefender && army.defenderId === prevAtkLeaderId) army.defenderId = war.attackerLeaderId;
+        }
+        for (const s of w.activeSieges || []) {
+          if (s.defenderLeaderId === prevDefLeaderId) s.defenderLeaderId = war.defenderLeaderId;
+        }
+      }
+
+      // Check if either realm has collapsed to 0 holdings (full conquest / annihilation)
+      const atkHoldingsCount = (w.holdings || []).filter((h) => {
+        const owner = w.characters.find((c) => c.id === h.ownerId);
+        return (owner?.realmId || w.counties?.find((ct) => ct.id === h.provinceId)?.realmId) === war.attackerRealmId;
+      }).length;
+      const defHoldingsCount = (w.holdings || []).filter((h) => {
+        const owner = w.characters.find((c) => c.id === h.ownerId);
+        return (owner?.realmId || w.counties?.find((ct) => ct.id === h.provinceId)?.realmId) === war.defenderRealmId;
+      }).length;
+      if (defHoldingsCount === 0) {
+        ClaimAndWarEngine.resolveWarPeace(war.id, 'attacker_win', w);
+        continue;
+      }
+      if (atkHoldingsCount === 0) {
+        ClaimAndWarEngine.resolveWarPeace(war.id, 'defender_win', w);
+        continue;
+      }
+
+      // 1. Actively dispatch siege relief & liberation forces (targeting active sieges + occupied holdings)
       const defOccupied = (w.holdings || []).filter((h) => {
         if (!h.occupiedByRealmId) return false;
         const owner = w.characters.find((c) => c.id === h.ownerId);
@@ -3900,20 +4962,52 @@ export class ClaimAndWarEngine {
         const oRealm = owner?.realmId || w.counties?.find((ct) => ct.id === h.provinceId)?.realmId;
         return oRealm === war.attackerRealmId && h.occupiedByRealmId !== war.attackerRealmId;
       });
+      const defBesieged = (w.activeSieges || [])
+        .map((s) => w.holdings?.find((h) => h.id === s.holdingId))
+        .filter((h): h is Holding => {
+          if (!h || h.occupiedByRealmId) return false;
+          const owner = w.characters.find((c) => c.id === h.ownerId);
+          const oRealm = owner?.realmId || w.counties?.find((ct) => ct.id === h.provinceId)?.realmId;
+          return oRealm === war.defenderRealmId;
+        });
+      const atkBesieged = (w.activeSieges || [])
+        .map((s) => w.holdings?.find((h) => h.id === s.holdingId))
+        .filter((h): h is Holding => {
+          if (!h || h.occupiedByRealmId) return false;
+          const owner = w.characters.find((c) => c.id === h.ownerId);
+          const oRealm = owner?.realmId || w.counties?.find((ct) => ct.id === h.provinceId)?.realmId;
+          return oRealm === war.attackerRealmId;
+        });
 
-      if (defOccupied.length > 0) {
-        dispatchOrRetaskLiberation(war, war.defenderRealmId, war.defenderLeaderId, war.attackerLeaderId, true, defOccupied);
+      const defReliefTargets = [...defBesieged, ...defOccupied];
+      const atkReliefTargets = [...atkBesieged, ...atkOccupied];
+
+      if (defReliefTargets.length > 0) {
+        dispatchOrRetaskLiberation(war, war.defenderRealmId, war.defenderLeaderId, war.attackerLeaderId, true, defReliefTargets);
       }
-      if (atkOccupied.length > 0) {
-        dispatchOrRetaskLiberation(war, war.attackerRealmId, war.attackerLeaderId, war.defenderLeaderId, false, atkOccupied);
+      if (atkReliefTargets.length > 0) {
+        dispatchOrRetaskLiberation(war, war.attackerRealmId, war.attackerLeaderId, war.defenderLeaderId, false, atkReliefTargets);
       }
+
+      // 2. Accumulate War Exhaustion (0..100) from duration, occupations, battles & bankruptcy
+      const atkBankrupt = Boolean(atkRealm.budget && atkRealm.budget.bankruptcyUntilYear > w.currentYear);
+      const defBankrupt = Boolean(defRealm.budget && defRealm.budget.bankruptcyUntilYear > w.currentYear);
+      const atkOccRatio = atkOccupied.length / Math.max(1, atkHoldingsCount);
+      const defOccRatio = defOccupied.length / Math.max(1, defHoldingsCount);
+
+      const atkExhGain = (2.4 + atkOccRatio * 8.0 + (atkBankrupt ? 4.5 : 0) + (war.battlesFought || 0) * 0.22) * delta;
+      const defExhGain = (2.2 + defOccRatio * 8.5 + (defBankrupt ? 4.5 : 0) + (war.battlesFought || 0) * 0.22) * delta;
+      war.attackerExhaustion = Math.min(100, Math.round(((war.attackerExhaustion || 0) + atkExhGain) * 10) / 10);
+      war.defenderExhaustion = Math.min(100, Math.round(((war.defenderExhaustion || 0) + defExhGain) * 10) / 10);
 
       const warArmies = (w.armies || []).filter((a) => a.warId === war.id && !a.isReturning);
-      const warSieges = (w.activeSieges || []).filter((s) =>
-        (war.targetHoldingIds || []).includes(s.holdingId) ||
-        warArmies.some((a) => s.besiegerArmyId === a.id)
+      const warSieges = (w.activeSieges || []).filter(
+        (s) =>
+          (war.targetHoldingIds || []).includes(s.holdingId) ||
+          warArmies.some((a) => s.besiegerArmyId === a.id)
       );
 
+      // 3. Decisive & Proactive AI Peace Convergence (eliminates endless wars)
       if (war.warScore >= 100) {
         ClaimAndWarEngine.resolveWarPeace(war.id, 'attacker_win', w);
         continue;
@@ -3923,39 +5017,54 @@ export class ClaimAndWarEngine {
         continue;
       }
 
-      if (war.monthsActive >= 32) {
+      const atkActiveField = warArmies.filter((a) => !a.isDefender);
+      const defActiveField = warArmies.filter((a) => a.isDefender);
+      if ((war.monthsActive || 0) >= 6 && war.warScore >= 62 && (war.defenderExhaustion >= 40 || defActiveField.length === 0)) {
+        ClaimAndWarEngine.resolveWarPeace(war.id, 'attacker_win', w);
+        continue;
+      }
+      if ((war.monthsActive || 0) >= 6 && war.warScore <= -62 && (war.attackerExhaustion >= 40 || atkActiveField.length === 0)) {
+        ClaimAndWarEngine.resolveWarPeace(war.id, 'defender_win', w);
+        continue;
+      }
+
+      if (
+        (war.monthsActive || 0) >= 24 ||
+        (war.attackerExhaustion >= 88 && war.defenderExhaustion >= 72) ||
+        (war.attackerExhaustion >= 95 && war.warScore < 20) ||
+        (war.defenderExhaustion >= 95 && war.warScore > -20)
+      ) {
         const outcome =
-          war.warScore >= 20 ? 'attacker_win' : war.warScore <= -20 ? 'defender_win' : 'white_peace';
+          war.warScore >= 18 ? 'attacker_win' : war.warScore <= -18 ? 'defender_win' : 'white_peace';
         ClaimAndWarEngine.resolveWarPeace(war.id, outcome, w);
         continue;
       }
 
       if (warArmies.length === 0 && warSieges.length === 0) {
-        if (war.warScore >= 55) {
+        if (war.warScore >= 48) {
           ClaimAndWarEngine.resolveWarPeace(war.id, 'attacker_win', w);
-        } else if (war.warScore <= -55) {
+        } else if (war.warScore <= -48) {
           ClaimAndWarEngine.resolveWarPeace(war.id, 'defender_win', w);
-        } else if (war.monthsActive >= 12 || (war.wavesSpawned || 0) >= 1) {
+        } else if ((war.monthsActive || 0) >= 10 || (war.attackerWavesSpawned || 0) >= 1 || (war.wavesSpawned || 0) >= 1) {
           const outcome =
-            war.warScore >= 25 ? 'attacker_win' : war.warScore <= -25 ? 'defender_win' : 'white_peace';
+            war.warScore >= 20 ? 'attacker_win' : war.warScore <= -20 ? 'defender_win' : 'white_peace';
           ClaimAndWarEngine.resolveWarPeace(war.id, outcome, w);
         } else {
           const atkLeader = w.characters.find((c) => c.id === war.attackerLeaderId && c.isAlive !== false);
           const defLeader = w.characters.find((c) => c.id === war.defenderLeaderId && c.isAlive !== false);
           const targetHId = war.targetHoldingIds?.[0];
           const targetH = w.holdings?.find((h) => h.id === targetHId);
-          const waveRealm = w.realms.find((r) => r.rulerId === atkLeader?.id || r.id === atkLeader?.realmId);
-          const waveTreasury = waveRealm?.treasury ?? atkLeader?.treasury ?? 0;
-          if (atkLeader && defLeader && targetH && waveTreasury >= 250) {
-            if (waveRealm?.treasury !== undefined) {
-              waveRealm.treasury = Math.max(0, Math.round((waveRealm.treasury - 200) * 10) / 10);
+          const waveTreasury = atkRealm.treasury ?? atkLeader?.treasury ?? 0;
+          if (atkLeader && defLeader && targetH && !atkBankrupt && waveTreasury >= 180) {
+            if (atkRealm.treasury !== undefined) {
+              atkRealm.treasury = Math.max(0, Math.round((atkRealm.treasury - 140) * 10) / 10);
             } else {
-              atkLeader.treasury = Math.max(0, (atkLeader.treasury || 0) - 200);
+              atkLeader.treasury = Math.max(0, (atkLeader.treasury || 0) - 140);
             }
+            war.attackerWavesSpawned = (war.attackerWavesSpawned || 0) + 1;
             war.wavesSpawned = (war.wavesSpawned || 0) + 1;
-            const atkRealm = w.realms.find((r) => r.id === atkLeader.realmId);
             const atkProv = w.provinces?.find((p) => p.id === atkLeader.provinceId || p.realmId === atkLeader.realmId);
-            const atkBurg = w.burgs?.find((b) => b.id === atkRealm?.capitalBurgId || b.ownerId === atkLeader.id);
+            const atkBurg = w.burgs?.find((b) => b.id === atkRealm.capitalBurgId || b.ownerId === atkLeader.id);
             const defBurg = w.burgs?.find((b) => `holding_${b.id}` === targetH.id || b.id === targetH.id);
             const defProv = w.provinces?.find((p) => p.id === targetH.provinceId);
             const startX = atkBurg?.x ?? atkProv?.capitalX ?? 400;
@@ -3986,13 +5095,13 @@ export class ClaimAndWarEngine {
               progress: 0,
               strength,
               speed: marchPath.speed,
-              color: atkRealm?.color || '#dc2626',
+              color: atkRealm.color || '#dc2626',
               isDefender: false,
               tactic: pickSmartBattleTactic(undefined, defProv?.terrain || 'Plains', false, waveCmd),
             });
           } else {
             const outcome =
-              war.warScore >= 25 ? 'attacker_win' : war.warScore <= -25 ? 'defender_win' : 'white_peace';
+              war.warScore >= 20 ? 'attacker_win' : war.warScore <= -20 ? 'defender_win' : 'white_peace';
             ClaimAndWarEngine.resolveWarPeace(war.id, outcome, w);
           }
         }
@@ -4019,7 +5128,7 @@ export class ClaimAndWarEngine {
     };
 
     for (let i = w.armies.length - 1; i >= 0; i--) {
-      const army = w.armies[i];
+      const army: Army | undefined = w.armies[i];
       if (!army) continue;
 
       // Lazily populate road/terrain/port waypoints if missing on legacy army
@@ -4039,9 +5148,9 @@ export class ClaimAndWarEngine {
       // Cap single-tick progress step so armies visibly march/sail rather than teleporting
       const maxTickAdvance = 0.22;
 
-      // 1. Returning armies march home along reversed land/road/sea route and disband
+      // 1. Returning armies march home faster along reversed route and disband cleanly
       if (army.isReturning) {
-        const retStep = Math.min(maxTickAdvance, (army.speed || 0.045) * stepMult);
+        const retStep = Math.min(0.32, Math.max(0.14, (army.speed || 0.05) * 1.65) * stepMult);
         army.progress = Math.min(1.0, army.progress + retStep);
         const retPos = getArmyPositionAtProgress(army);
         army.isEmbarked = retPos.isSea;
@@ -4096,7 +5205,21 @@ export class ClaimAndWarEngine {
           );
           const useCrownFisc = Boolean(sponsorRealm && sponsorRealm.treasury !== undefined);
           const sponsorGold = Math.max(0, useCrownFisc ? (sponsorRealm!.treasury || 0) : (sponsor?.treasury || 0));
-          if ((useCrownFisc ? sponsorRealm : sponsor) && sponsorGold >= charter.charterGold) {
+          const realmMonarch = sponsorRealm?.rulerId ? w.characters?.find((c) => c.id === sponsorRealm.rulerId && c.isAlive) : sponsor;
+          const realmCapacity = realmMonarch ? calculateCharacterFeudalStanding(realmMonarch, w).totalLevies : army.strength;
+          const shouldConsolidateAtPort =
+            !army.isPlayerControlled &&
+            !army.isSiegeDetachment &&
+            (army.consolidationMonths || 0) < 3 &&
+            ((useCrownFisc && sponsorGold < charter.charterGold + 120) ||
+              (army.strength < realmCapacity * 0.65 && (army.consolidationMonths || 0) < 3));
+
+          if (shouldConsolidateAtPort) {
+            army.stagedAtPortBurgId = army.embarkationPortId || 'port';
+            army.consolidationMonths = (army.consolidationMonths || 0) + stepMult;
+            army.awaitingShipFunds = true;
+            army.isEmbarked = false;
+          } else if ((useCrownFisc ? sponsorRealm : sponsor) && sponsorGold >= charter.charterGold) {
             if (useCrownFisc && sponsorRealm) {
               sponsorRealm.treasury = Math.round((sponsorGold - charter.charterGold) * 10) / 10;
             } else if (sponsor) {
@@ -4104,6 +5227,7 @@ export class ClaimAndWarEngine {
             }
             army.shipCharterPaid = true;
             army.awaitingShipFunds = false;
+            army.stagedAtPortBurgId = undefined;
             army.progress = candidateProgress;
             army.isEmbarked = true;
           } else if ((useCrownFisc ? sponsorRealm : sponsor) && !army.isPlayerControlled && sponsorGold >= charter.charterGold * 0.35) {
@@ -4115,10 +5239,21 @@ export class ClaimAndWarEngine {
             }
             army.shipCharterPaid = true;
             army.awaitingShipFunds = false;
+            army.stagedAtPortBurgId = undefined;
             army.progress = candidateProgress;
             army.isEmbarked = true;
+          } else if (!army.isPlayerControlled && (army.consolidationMonths || 0) >= 4) {
+            // Abort unaffordable overseas crossing after 4 months instead of parking at port forever
+            if (army.progress <= 0.15) {
+              w.armies.splice(i, 1);
+            } else {
+              routeArmyHome(army, 0.95);
+            }
+            continue;
           } else {
             // Halt visibly at the embarkation port awaiting ship charter funds
+            army.stagedAtPortBurgId = army.embarkationPortId || 'port';
+            army.consolidationMonths = (army.consolidationMonths || 0) + stepMult;
             army.awaitingShipFunds = true;
             army.isEmbarked = false;
           }
@@ -4157,7 +5292,10 @@ export class ClaimAndWarEngine {
 
       if (army.strength > supplyLimit) {
         const excess = army.strength - supplyLimit;
-        const casualties = Math.round(excess * 0.06);
+        const stepCmd = w.characters.find((c) => c.id === army.commanderId && c.isAlive !== false);
+        const stepHealth = getHealthCombatEffects(stepCmd);
+        const fatigueMult = stepHealth.doubleFatigue ? 1.5 : 1.0;
+        const casualties = Math.round(excess * 0.06 * fatigueMult);
         const prevStrength = Math.max(1, army.strength);
         army.strength = Math.max(20, army.strength - casualties);
         const ratio = army.strength / prevStrength;
@@ -4165,29 +5303,344 @@ export class ClaimAndWarEngine {
         if (army.regiments) {
           for (const reg of army.regiments) {
             reg.count = Math.max(1, Math.round(reg.count * ratio));
-            reg.morale = Math.max(10, reg.morale - 6);
+            reg.morale = Math.max(10, reg.morale - Math.round(6 * fatigueMult));
           }
+        }
+        if (stepCmd && stepHealth.doubleFatigue && w.currentSeason === 'Winter' && Math.random() < stepHealth.weatherCollapseRisk) {
+          stepCmd.stress = Math.min(300, (stepCmd.stress || 0) + 30);
         }
       }
 
-      // 2B. Dynamic Army-vs-Army Pitched Interception Clash with Strategy & Randomness
-      const opposing = w.armies.find((other) => {
-        if (!other || other.id === army.id || other.isReturning) return false;
+      if (army.isEvading && army.progress >= 0.85) {
+        army.isEvading = false;
+        army.orderType = 'auto';
+      }
+
+      // 2B. Dynamic Land & Naval Interception (Strength Ratio Check, Evasion vs Last Stand, Siege Sally-Forth & Naval Combat)
+      const opposing: Army | undefined = army.isEvading
+        ? undefined
+        : w.armies.find((other) => {
+        if (!other || other.id === army.id || other.isReturning || other.isEvading) return false;
+        if (army.warId && other.warId && army.warId !== other.warId) return false;
         const sameWar =
           (army.warId && other.warId === army.warId) ||
-          (army.targetHoldingId && army.targetHoldingId === other.targetHoldingId);
+          (!army.warId && !other.warId && army.targetHoldingId && army.targetHoldingId === other.targetHoldingId);
         if (!sameWar) return false;
         if (Boolean(army.isDefender) === Boolean(other.isDefender)) return false;
+        if (army.realmId && other.realmId) {
+          if (army.realmId === other.realmId) return false;
+          if (RealmDiplomacyEngine.areRealmsAllied(army.realmId, other.realmId, w)) return false;
+          const warMeta = army.warId ? (w.activeWars || []).find((wr) => wr.id === army.warId) : undefined;
+          if (warMeta) {
+            const atkTeam = new Set([warMeta.attackerRealmId, ...(warMeta.attackerAlliedRealmIds || [])]);
+            const defTeam = new Set([warMeta.defenderRealmId, ...(warMeta.defenderAlliedRealmIds || [])]);
+            if ((atkTeam.has(army.realmId) && atkTeam.has(other.realmId)) || (defTeam.has(army.realmId) && defTeam.has(other.realmId))) {
+              return false;
+            }
+          }
+        }
         const oPos = getArmyPositionAtProgress(other);
         const dist = Math.hypot(oPos.x - currentX, oPos.y - currentY);
-        return dist < 40 || (army.progress >= 0.92 && other.progress >= 0.92);
+        const seaIntersect = (pos.isSea || army.isEmbarked) && (oPos.isSea || other.isEmbarked);
+        if (seaIntersect) {
+          return dist < 56;
+        }
+        return (
+          dist < 44 ||
+          (army.progress >= 0.92 &&
+            other.progress >= 0.92 &&
+            !pos.isSea &&
+            !oPos.isSea &&
+            (army.targetHoldingId === other.targetHoldingId || dist < 65))
+        );
       });
 
       if (opposing) {
-        const atkSide = army.isDefender ? opposing : army;
-        const defSide = army.isDefender ? army : opposing;
-        const atkCmd = w.characters.find((c) => c.id === atkSide.commanderId && c.isAlive);
-        const defCmd = w.characters.find((c) => c.id === defSide.commanderId && c.isAlive);
+        const oPos = getArmyPositionAtProgress(opposing);
+        const isNavalBattle = Boolean((pos.isSea || army.isEmbarked) && (oPos.isSea || opposing.isEmbarked));
+
+        const atkSide: Army = army.isDefender ? opposing : army;
+        const defSide: Army = army.isDefender ? army : opposing;
+        const nominalAtkCmd = w.characters.find((c) => c.id === atkSide.commanderId && c.isAlive);
+        const nominalDefCmd = w.characters.find((c) => c.id === defSide.commanderId && c.isAlive);
+        const { effectiveCommander: atkCmd } = getActiveArmyCommander(nominalAtkCmd, atkSide.realmId, w);
+        const { effectiveCommander: defCmd } = getActiveArmyCommander(nominalDefCmd, defSide.realmId, w);
+
+        // Check if this clash is a Siege Relief Attack where the besieged garrison sallies forward!
+        const atkBesiege = !isNavalBattle
+          ? (w.activeSieges || []).find((s) => s.besiegerArmyId === atkSide.id && s.garrisonCount > 20)
+          : undefined;
+        const defBesiege =
+          !atkBesiege && !isNavalBattle
+            ? (w.activeSieges || []).find((s) => s.besiegerArmyId === defSide.id && s.garrisonCount > 20)
+            : undefined;
+        const activeSiege = atkBesiege || defBesiege;
+        const sallyToDefSide = Boolean(atkBesiege);
+        const sallyStrength = activeSiege ? Math.round(activeSiege.garrisonCount * 0.85) : 0;
+        const garrisonSallied = sallyStrength > 0;
+        const atkSally = !sallyToDefSide ? sallyStrength : 0;
+        const defSally = sallyToDefSide ? sallyStrength : 0;
+
+        // Calculate friendly combined nearby armies (within 65px) before deciding whether to fight or evade
+        const sumNearbyStrength = (sideArmy: Army, isDef: boolean): number =>
+          (w.armies || [])
+            .filter(
+              (a) =>
+                !a.isReturning &&
+                a.warId === sideArmy.warId &&
+                Boolean(a.isDefender) === isDef &&
+                Math.hypot(
+                  getArmyPositionAtProgress(a).x - getArmyPositionAtProgress(sideArmy).x,
+                  getArmyPositionAtProgress(a).y - getArmyPositionAtProgress(sideArmy).y
+                ) <= 65
+            )
+            .reduce((sum, a) => sum + (a.strength || 0), 0);
+
+        const atkCombined = sumNearbyStrength(atkSide, false) + atkSally;
+        const defCombined = sumNearbyStrength(defSide, true) + defSally;
+
+        // Logical Engagement Check: Outnumbered smaller army (< ~53% of enemy host, e.g. 500 vs 2000) evades UNLESS Last Stand / Desperate!
+        const weakSide = atkCombined <= defCombined ? atkSide : defSide;
+        const weakStrength = Math.min(atkCombined, defCombined);
+        const strongStrength = Math.max(atkCombined, defCombined);
+        const isSeriouslyOutnumbered = weakStrength * 1.85 < strongStrength;
+
+        let isLastStand = false;
+        let shouldEvade = false;
+        if (isSeriouslyOutnumbered) {
+          const weakRealmId = weakSide.realmId;
+          const weakHoldings = (w.holdings || []).filter((h) => {
+            const hOwner = w.characters.find((c) => c.id === h.ownerId);
+            return hOwner?.realmId === weakRealmId && (!h.occupiedByRealmId || h.occupiedByRealmId === weakRealmId);
+          });
+          const weakRealmObj = w.realms.find((r) => r.id === weakRealmId);
+          const weakCapId = weakRealmObj?.capitalBurgId;
+          const targetBurgMatch = w.burgs?.find(
+            (b) => b.id === weakSide.targetHoldingId || `holding_${b.id}` === weakSide.targetHoldingId
+          );
+          const defendingCapital = Boolean(weakSide.isDefender && weakCapId && targetBurgMatch?.id === weakCapId);
+          const lastBastionDesperate = weakHoldings.length <= 1 || (weakSide.isDefender && weakSide.progress >= 0.94 && weakHoldings.length <= 1);
+          const isBesiegedLastStand = Boolean(
+            activeSiege && activeSiege.besiegerArmyId === weakSide.id && activeSiege.monthsActive >= 4
+          );
+
+          if (defendingCapital || lastBastionDesperate || isBesiegedLastStand) {
+            isLastStand = true;
+          } else {
+            shouldEvade = true;
+          }
+        }
+
+        if (shouldEvade && !isNavalBattle) {
+          // Smaller force refuses suicidal battle and retreats cleanly to an allied host or safest friendly stronghold
+          const strongSide = weakSide === atkSide ? defSide : atkSide;
+          const strongCur = getArmyPositionAtProgress(strongSide);
+          const weakCur = getArmyPositionAtProgress(weakSide);
+          const weakRealmId = weakSide.realmId;
+          const alliedHost = (w.armies || []).find(
+            (a) =>
+              a.id !== weakSide.id &&
+              !a.isReturning &&
+              !a.isEvading &&
+              a.warId === weakSide.warId &&
+              Boolean(a.isDefender) === Boolean(weakSide.isDefender) &&
+              a.strength > weakSide.strength
+          );
+          const friendlyUnoccupiedBurgs = (w.burgs || []).filter(
+            (b) =>
+              b.stateId === weakRealmId &&
+              !w.holdings?.some(
+                (h) =>
+                  (h.id === `holding_${b.id}` || h.id === b.id) &&
+                  h.occupiedByRealmId &&
+                  h.occupiedByRealmId !== weakRealmId
+              )
+          );
+          friendlyUnoccupiedBurgs.sort(
+            (a, b) =>
+              Math.hypot(b.x - strongCur.x, b.y - strongCur.y) -
+              Math.hypot(a.x - strongCur.x, a.y - strongCur.y)
+          );
+          const fallbackBurg = friendlyUnoccupiedBurgs[0];
+          const fallbackHolding = fallbackBurg
+            ? w.holdings?.find((h) => h.id === `holding_${fallbackBurg.id}` || h.id === fallbackBurg.id)
+            : undefined;
+          const destX = alliedHost ? getArmyPositionAtProgress(alliedHost).x : fallbackBurg?.x ?? weakSide.startX;
+          const destY = alliedHost ? getArmyPositionAtProgress(alliedHost).y : fallbackBurg?.y ?? weakSide.startY;
+          const evadePath = computeArmyMarchPath(weakCur.x, weakCur.y, destX, destY, w);
+          weakSide.startX = weakCur.x;
+          weakSide.startY = weakCur.y;
+          weakSide.targetX = destX;
+          weakSide.targetY = destY;
+          weakSide.waypoints = evadePath.waypoints;
+          weakSide.totalMarchCost = evadePath.totalMarchCost;
+          weakSide.speed = Math.max(0.08, (evadePath.speed || 0.05) * 1.35);
+          weakSide.progress = 0.25;
+          weakSide.orderType = 'evade';
+          weakSide.isEvading = true;
+          if (fallbackHolding) weakSide.targetHoldingId = fallbackHolding.id;
+          if (weakSide.id === army.id) {
+            continue;
+          }
+        } else {
+
+        const clashWar = (w.activeWars || []).find(
+          (war) =>
+            war.id === atkSide.warId ||
+            (war.attackerLeaderId === atkSide.attackerId && war.defenderLeaderId === atkSide.defenderId)
+        );
+        const atkClashRealmId = atkSide.realmId || atkCmd?.realmId;
+        const defClashRealmId = defSide.realmId || defCmd?.realmId;
+        const atkMarkerRealm = w.realms.find((r) => r.id === atkSide.realmId);
+        const defMarkerRealm = w.realms.find((r) => r.id === defSide.realmId);
+
+        if (isNavalBattle) {
+          // ACTIVE NAVAL BATTLE RESOLUTION ON WATER
+          const atkPortBonus = (w.burgs || []).some(
+            (b) => b.stateId === atkSide.realmId && b.buildings?.some((bld) => bld.includes('shipyard') || bld.includes('harbor'))
+          ) ? 1.12 : 1.0;
+          const defPortBonus = (w.burgs || []).some(
+            (b) => b.stateId === defSide.realmId && b.buildings?.some((bld) => bld.includes('shipyard') || bld.includes('harbor'))
+          ) ? 1.12 : 1.0;
+          const atkSeamanship = 1 + ((atkCmd?.baseMartial || 10) * 0.015 + (atkCmd?.baseStewardship || 10) * 0.01);
+          const defSeamanship = 1 + ((defCmd?.baseMartial || 10) * 0.015 + (defCmd?.baseStewardship || 10) * 0.01);
+          const activeWeatherLabel = w.activeWeather?.title || w.activeWeather?.type || 'Clear & Fair';
+          const tempestMod =
+            w.activeWeather?.frozenSeaLanes || /Gale|Tempest|Storm|Blizzard|Ice/i.test(activeWeatherLabel)
+              ? 1.18
+              : 1.0;
+
+          const atkDice = (Math.floor(Math.random() * 10) + Math.floor(Math.random() * 10) + 2) / 20; // 0.1..1.0
+          const defDice = (Math.floor(Math.random() * 10) + Math.floor(Math.random() * 10) + 2) / 20;
+          const atkNavalScore = atkSide.strength * atkPortBonus * atkSeamanship * (0.82 + atkDice * 0.36);
+          const defNavalScore = defSide.strength * defPortBonus * defSeamanship * (0.82 + defDice * 0.36);
+          const atkWonNaval = atkNavalScore >= defNavalScore;
+
+          const winner = atkWonNaval ? atkSide : defSide;
+          const loser = atkWonNaval ? defSide : atkSide;
+          const winnerCmd = atkWonNaval ? atkCmd : defCmd;
+          const loserCmd = atkWonNaval ? defCmd : atkCmd;
+
+          // Sunken transports inflict heavier drowning attrition on the defeated fleet
+          const atkLossRate = Math.min(0.65, (atkWonNaval ? 0.14 : 0.38) * tempestMod);
+          const defLossRate = Math.min(0.65, (atkWonNaval ? 0.38 : 0.14) * tempestMod);
+          const atkCas = Math.min(atkSide.strength, Math.max(15, Math.round(atkSide.strength * atkLossRate)));
+          const defCas = Math.min(defSide.strength, Math.max(15, Math.round(defSide.strength * defLossRate)));
+          const winnerKeep = Math.max(0.45, 1 - (atkWonNaval ? atkCas : defCas) / Math.max(1, winner.strength));
+          const loserKeep = Math.max(0.20, 1 - (atkWonNaval ? defCas : atkCas) / Math.max(1, loser.strength));
+
+          winner.strength = Math.max(30, Math.round(winner.strength * winnerKeep));
+          if (winner.regiments) {
+            for (const reg of winner.regiments) reg.count = Math.max(1, Math.round(reg.count * winnerKeep));
+          }
+          if (loser.shipsChartered) {
+            loser.shipsChartered = Math.max(1, Math.round(loser.shipsChartered * 0.5));
+          }
+
+          const seaTitle = `Naval Battle in the ${nearestProv?.name || 'Open'} Waters`;
+          const navalSummary = `${winner.commanderName || 'Victor Fleet'} sank enemy transports and defeated ${loser.commanderName || 'Opposing Fleet'} at sea (${atkCas} vs ${defCas} lost${tempestMod > 1 ? ` amid ${activeWeatherLabel}` : ''}).`;
+          const navalReport = {
+            id: generateUniqueId('report_naval'),
+            year: w.currentYear,
+            attackerWon: atkWonNaval,
+            terrain: 'Coast' as TerrainType,
+            attackerCasualties: atkCas,
+            defenderCasualties: defCas,
+            attackerRemainingStrength: atkWonNaval ? winner.strength : Math.round(atkSide.strength * loserKeep),
+            defenderRemainingStrength: atkWonNaval ? Math.round(defSide.strength * loserKeep) : winner.strength,
+            tacticalSummary: navalSummary,
+            narrativeSummary: navalSummary,
+          };
+          winner.lastBattleReport = navalReport;
+          loser.lastBattleReport = navalReport;
+
+          if (clashWar) {
+            clashWar.battlesFought += 1;
+            clashWar.battleWarScore = Math.max(-65, Math.min(65, (clashWar.battleWarScore ?? 0) + (atkWonNaval ? 18 : -18)));
+            const navalRec: WarBattleRecord = {
+              id: navalReport.id,
+              year: w.currentYear,
+              holdingName: `${nearestProv?.name || 'Open'} Sea`,
+              x: currentX,
+              y: currentY,
+              terrain: 'High Seas',
+              weatherCondition: activeWeatherLabel,
+              attackerCommanderId: atkCmd?.id,
+              attackerCommanderName: atkCmd?.name || atkSide.commanderName || 'Admiral',
+              defenderCommanderId: defCmd?.id,
+              defenderCommanderName: defCmd?.name || defSide.commanderName || 'Admiral',
+              attackerWon: atkWonNaval,
+              attackerTactic: atkSide.tactic || 'Standard Line',
+              defenderTactic: defSide.tactic || 'Standard Line',
+              attackerCasualties: atkCas,
+              defenderCasualties: defCas,
+              tacticalSummary: navalSummary,
+              isNavalBattle: true,
+            };
+            clashWar.battleLog = [navalRec, ...(clashWar.battleLog || [])].slice(0, 24);
+            recomputeWarScores(w);
+          }
+
+          w.recentBattles = [
+            {
+              id: navalReport.id,
+              warId: clashWar?.id || army.warId || '',
+              x: currentX,
+              y: currentY,
+              holdingName: `${nearestProv?.name || 'Open'} Sea`,
+              attackerRealmId: atkMarkerRealm?.id,
+              defenderRealmId: defMarkerRealm?.id,
+              attackerColor: atkMarkerRealm?.color || atkSide.color,
+              defenderColor: defMarkerRealm?.color || defSide.color,
+              attackerCommanderName: atkCmd?.name || atkSide.commanderName || 'Admiral',
+              defenderCommanderName: defCmd?.name || defSide.commanderName || 'Admiral',
+              attackerWon: atkWonNaval,
+              attackerCasualties: atkCas,
+              defenderCasualties: defCas,
+              winnerColor: (atkWonNaval ? atkMarkerRealm?.color : defMarkerRealm?.color) || winner.color || '#0284c7',
+              ttlMonths: 3,
+              year: w.currentYear,
+              isNavalBattle: true,
+            },
+            ...(w.recentBattles || []),
+          ].slice(0, 12);
+
+          if (!w.history) w.history = [];
+          const totalSeaCas = atkCas + defCas;
+          if (army.warId) {
+            upsertWarChronicle(w, army.warId, (rec) => {
+              rec.battlesFought += 1;
+              rec.totalCasualties += totalSeaCas;
+              rec.chapters.push({
+                year: w.currentYear,
+                title: seaTitle,
+                summary: `${navalSummary} (${totalSeaCas.toLocaleString()} lost at sea).`,
+              });
+            });
+          }
+          w.history.unshift({
+            id: generateUniqueId('hist_naval'),
+            year: w.currentYear,
+            title: seaTitle,
+            category: 'Battle',
+            description: navalSummary,
+            primaryActorId: winnerCmd?.id || winner.commanderId,
+            secondaryActorId: loserCmd?.id || loser.commanderId,
+            realmId: atkCmd?.realmId,
+            meta: {
+              attackerLosses: atkCas,
+              defenderLosses: defCas,
+              civilianLosses: 0,
+              totalCasualties: totalSeaCas,
+            },
+          });
+
+          routeArmyHome(loser, loserKeep);
+          if (army.id === loser.id) {
+            continue;
+          }
+          continue;
+        }
 
         const battleTerrain: TerrainType =
           pos.terrainLabel === 'Mountains'
@@ -4196,28 +5649,71 @@ export class ClaimAndWarEngine {
             ? 'Forest'
             : nearestProv?.terrain || 'Plains';
 
-        const atkTactic = pickSmartBattleTactic(atkSide, battleTerrain, false, atkCmd);
-        const defTactic = pickSmartBattleTactic(defSide, battleTerrain, true, defCmd);
-        const strat = evaluateBattleStrategy({
+        const defPrevTactic = defClashRealmId ? clashWar?.lastTacticByRealm?.[defClashRealmId] : undefined;
+        const atkPrevTactic = atkClashRealmId ? clashWar?.lastTacticByRealm?.[atkClashRealmId] : undefined;
+
+        const atkTactic = pickSmartBattleTactic(atkSide, battleTerrain, false, atkCmd, defPrevTactic, defSide.strength + sallyStrength);
+        const defTactic = pickSmartBattleTactic(defSide, battleTerrain, true, defCmd, atkPrevTactic, atkSide.strength);
+        atkSide.tactic = atkTactic;
+        atkSide.previousTactic = atkTactic;
+        defSide.tactic = defTactic;
+        defSide.previousTactic = defTactic;
+        if (clashWar) {
+          if (!clashWar.lastTacticByRealm) clashWar.lastTacticByRealm = {};
+          if (atkClashRealmId) clashWar.lastTacticByRealm[atkClashRealmId] = atkTactic;
+          if (defClashRealmId) clashWar.lastTacticByRealm[defClashRealmId] = defTactic;
+        }
+
+        // Apply desperate Last Stand resilience (+15% effective stand) and Siege Garrison Sally-Forth (+sallyStrength)
+        const effAtkInput = Math.round(Math.max(40, atkSide.strength + atkSally) * (isLastStand && weakSide === atkSide ? 1.15 : 1));
+        const effDefInput = Math.round(Math.max(40, defSide.strength + defSally) * (isLastStand && weakSide === defSide ? 1.15 : 1));
+
+        const resolved = resolveBattleRoundWithDice({
+          attackerArmy: atkSide,
+          defenderArmy: defSide,
+          attackerStrength: effAtkInput,
+          defenderStrength: effDefInput,
           attackerTactic: atkTactic,
           defenderTactic: defTactic,
           terrain: battleTerrain,
           attackerCommander: atkCmd,
           defenderCommander: defCmd,
+          world: w,
+          roundNumber: (clashWar?.battlesFought || 0) + 1,
+          waypointTerrainLabel: pos.terrainLabel,
+          hasRiverCell: pos.terrainLabel === 'River Ford',
         });
 
-        const atkPower = atkSide.strength * strat.atkMultiplier;
-        const defPower = defSide.strength * strat.defMultiplier * (battleTerrain === 'Mountains' ? 1.12 : 1.03);
-        const atkWonClash = atkPower >= defPower;
+        const { attackerWon: atkWonClash, roundReport } = resolved;
 
-        // Pitched field battle directly devastates the nearest settlement
-        const battleBurg = (w.burgs || []).reduce<{ b: (typeof w.burgs)[number] | null; d: number }>(
-          (best, b) => {
-            const dist = Math.hypot(b.x - currentX, b.y - currentY);
-            return dist < best.d ? { b, d: dist } : best;
-          },
-          { b: null, d: 120 }
-        ).b;
+        // If garrison sallied out during relief battle, partition casualties proportionally between field relief host & sallying garrison
+        const totalGarrisonedSide = Math.max(1, (sallyToDefSide ? defSide.strength : atkSide.strength) + sallyStrength);
+        const garrisonShare = garrisonSallied ? sallyStrength / totalGarrisonedSide : 0;
+        const garrisonCas = garrisonSallied
+          ? Math.round((sallyToDefSide ? resolved.defCasualties : resolved.atkCasualties) * garrisonShare)
+          : 0;
+        const fieldAtkCas = sallyToDefSide ? resolved.atkCasualties : Math.max(0, resolved.atkCasualties - garrisonCas);
+        const fieldDefCas = sallyToDefSide ? Math.max(0, resolved.defCasualties - garrisonCas) : resolved.defCasualties;
+
+        if (activeSiege && garrisonSallied) {
+          activeSiege.garrisonCount = Math.max(15, activeSiege.garrisonCount - garrisonCas);
+          const siegedBurg = w.burgs?.find((b) => b.id === activeSiege.holdingId || `holding_${b.id}` === activeSiege.holdingId);
+          if (siegedBurg) siegedBurg.garrisonCount = activeSiege.garrisonCount;
+        }
+
+        // Prefer the besieged settlement during a relief battle; otherwise devastate nearest burg
+        const siegedBurgMatch = activeSiege
+          ? w.burgs?.find((b) => b.id === activeSiege.holdingId || `holding_${b.id}` === activeSiege.holdingId)
+          : undefined;
+        const battleBurg =
+          siegedBurgMatch ||
+          (w.burgs || []).reduce<{ b: (typeof w.burgs)[number] | null; d: number }>(
+            (best, b) => {
+              const dist = Math.hypot(b.x - currentX, b.y - currentY);
+              return dist < best.d ? { b, d: dist } : best;
+            },
+            { b: null, d: 120 }
+          ).b;
         if (battleBurg) {
           applyWarDevastationToBurg(battleBurg, 'field_battle', w);
         }
@@ -4226,13 +5722,16 @@ export class ClaimAndWarEngine {
         const loser = atkWonClash ? defSide : atkSide;
         const winnerCmd = atkWonClash ? atkCmd : defCmd;
         const loserCmd = atkWonClash ? defCmd : atkCmd;
-        const winnerCasMod = atkWonClash ? strat.atkCasualtyMod : strat.defCasualtyMod;
-        const loserCasMod = atkWonClash ? strat.defCasualtyMod : strat.atkCasualtyMod;
-        const winnerKeep = Math.max(0.55, 1.0 - (0.10 + Math.random() * 0.10) * winnerCasMod);
-        const loserKeep = Math.max(0.35, 1.0 - (0.30 + Math.random() * 0.18) * loserCasMod);
-
-        const atkCas = Math.round(atkSide.strength * (1 - (atkWonClash ? winnerKeep : loserKeep)));
-        const defCas = Math.round(defSide.strength * (1 - (atkWonClash ? loserKeep : winnerKeep)));
+        const atkCas = Math.min(atkSide.strength, fieldAtkCas);
+        const defCas = Math.min(defSide.strength, fieldDefCas);
+        const winnerKeep = Math.max(
+          0.45,
+          1 - (atkWonClash ? atkCas : defCas) / Math.max(1, winner.strength)
+        );
+        const loserKeep = Math.max(
+          0.25,
+          1 - (atkWonClash ? defCas : atkCas) / Math.max(1, loser.strength)
+        );
 
         winner.strength = Math.max(35, Math.round(winner.strength * winnerKeep));
         if (winner.regiments) {
@@ -4240,6 +5739,31 @@ export class ClaimAndWarEngine {
             reg.count = Math.max(1, Math.round(reg.count * winnerKeep));
           }
         }
+
+        const traitNotes = [
+          ...resolvePostBattleCharacterEvolution({
+            commander: atkCmd,
+            enemyRealmId: defClashRealmId,
+            won: atkWonClash,
+            isDefending: false,
+            ownLossRatio: atkCas / Math.max(1, atkSide.strength),
+            enemyCasualties: defCas + (sallyToDefSide ? garrisonCas : 0),
+            terrainKey: roundReport.environment.terrainKey,
+            battleName: nearestProv?.name || 'the Frontier',
+            world: w,
+          }),
+          ...resolvePostBattleCharacterEvolution({
+            commander: defCmd,
+            enemyRealmId: atkClashRealmId,
+            won: !atkWonClash,
+            isDefending: true,
+            ownLossRatio: defCas / Math.max(1, defSide.strength),
+            enemyCasualties: atkCas + (!sallyToDefSide ? garrisonCas : 0),
+            terrainKey: roundReport.environment.terrainKey,
+            battleName: nearestProv?.name || 'the Frontier',
+            world: w,
+          }),
+        ];
 
         // Compute discipline for both armies and apply battle conduct + civilian & levy population losses
         computeArmyDiscipline(atkSide, atkCmd, w);
@@ -4251,37 +5775,67 @@ export class ClaimAndWarEngine {
               defenderLeader: loserCmd,
               burg: battleBurg,
               context: 'field_battle',
-              militaryCasualties: atkCas + defCas,
+              militaryCasualties: atkCas + defCas + garrisonCas,
               w,
             })
           : null;
+
+        const specialBattleTags = [
+          garrisonSallied && activeSiege ? `Garrison of ${activeSiege.holdingName} sallied forth (${sallyStrength} men)` : '',
+          isLastStand ? 'Desperate Last Stand' : '',
+        ]
+          .filter(Boolean)
+          .join(' · ');
+
+        const atkLabel = atkCmd?.name || atkSide.commanderName || 'Attacker';
+        const defLabel = defCmd?.name || defSide.commanderName || 'Defender';
+        const clashSideTag = atkWonClash ? 'Attacker Victory' : 'Defender Victory';
 
         const clashReport = {
           id: generateUniqueId('report_clash'),
           year: w.currentYear,
           attackerWon: atkWonClash,
           terrain: battleTerrain,
-          attackerCasualties: atkCas,
-          defenderCasualties: defCas,
-          attackerRemainingStrength: Math.max(0, atkSide.strength - (atkWonClash ? 0 : atkCas)),
-          defenderRemainingStrength: Math.max(0, defSide.strength - (atkWonClash ? defCas : 0)),
+          attackerCasualties: atkCas + (!sallyToDefSide ? garrisonCas : 0),
+          defenderCasualties: defCas + (sallyToDefSide ? garrisonCas : 0),
+          attackerRemainingStrength: Math.max(0, Math.round(atkSide.strength * (!atkWonClash ? loserKeep : 1))),
+          defenderRemainingStrength: Math.max(0, Math.round(defSide.strength * (atkWonClash ? loserKeep : 1))),
+          duelResult: roundReport.duelReport
+            ? {
+                commanderWon: roundReport.duelReport.winnerSide === 'attacker',
+                attackerProwess: roundReport.duelReport.attackerProwess,
+                defenderProwess: roundReport.duelReport.defenderProwess,
+                outcomeDescription: roundReport.duelReport.summary,
+                fatalityOrInjury: roundReport.duelReport.outcome,
+              }
+            : undefined,
           attackerTactic: atkTactic,
           defenderTactic: defTactic,
-          weatherCondition: strat.weatherCondition,
-          tacticalSummary: strat.tacticalSummary,
-          diceSwingPct: strat.diceSwingPct,
+          weatherCondition: roundReport.environment.weatherLabel,
+          weatherType: roundReport.environment.weather,
+          windDirection: roundReport.environment.wind,
+          frontageCap: roundReport.environment.frontageCap,
+          tacticalSummary: resolved.tacticalSummary,
+          diceSwingPct: roundReport.shockMargin * 3,
           civilianCasualties: battleConduct?.civilianCasualties || 0,
           levyPopulationLoss: battleConduct?.levyPopulationLoss || 0,
           conductOutcome: battleConduct?.conductTier,
           plunderedGold: battleConduct?.plunderedGold || 0,
           conductSummary: battleConduct?.summary,
-          narrativeSummary: `${winner.commanderName || 'Victor'} (${atkWonClash ? atkTactic : defTactic}) defeated ${loser.commanderName || 'Opposing Force'} (${atkWonClash ? defTactic : atkTactic}) on ${battleTerrain} terrain. ${strat.tacticalSummary}.${battleConduct ? ` ${battleConduct.summary}` : ''}`,
+          retreatHazardNotes: roundReport.retreatHazards.length > 0 ? roundReport.retreatHazards : undefined,
+          roundReport,
+          narrativeSummary: `${winner.commanderName || 'Victor'} (${atkWonClash ? atkTactic : defTactic}) defeated ${loser.commanderName || 'Opposing Force'} (${atkWonClash ? defTactic : atkTactic}) on ${battleTerrain}${specialBattleTags ? ` [${specialBattleTags}]` : ''}. ${clashSideTag}: Atk (${atkLabel}) vs Def (${defLabel}) · ${roundReport.shockRollSummary}.${battleConduct ? ` ${battleConduct.summary}` : ''}`,
         };
         winner.lastBattleReport = clashReport;
         loser.lastBattleReport = clashReport;
 
-        if (!atkWonClash && w.activeSieges) {
-          w.activeSieges = w.activeSieges.filter((s) => s.besiegerArmyId !== atkSide.id);
+        if (w.activeSieges && activeSiege) {
+          const besiegerLost =
+            (activeSiege.besiegerArmyId === atkSide.id && !atkWonClash) ||
+            (activeSiege.besiegerArmyId === defSide.id && atkWonClash);
+          if (besiegerLost) {
+            w.activeSieges = w.activeSieges.filter((s) => s.besiegerArmyId !== activeSiege.besiegerArmyId);
+          }
         }
 
         const activeWar = (w.activeWars || []).find(
@@ -4292,30 +5846,79 @@ export class ClaimAndWarEngine {
         if (activeWar) {
           activeWar.battlesFought += 1;
           activeWar.battleWarScore = Math.max(
-            -60,
-            Math.min(60, (activeWar.battleWarScore ?? 0) + (atkWonClash ? 14 : -14))
+            -65,
+            Math.min(65, (activeWar.battleWarScore ?? 0) + (atkWonClash ? 18 : -18))
           );
+          const clashRec: WarBattleRecord = {
+            id: clashReport.id,
+            year: w.currentYear,
+            holdingName: activeSiege?.holdingName || nearestProv?.name || 'Frontier Field',
+            x: currentX,
+            y: currentY,
+            terrain: battleTerrain,
+            weatherCondition: roundReport.environment.weatherLabel,
+            weatherType: roundReport.environment.weather,
+            windDirection: roundReport.environment.wind,
+            frontageCap: roundReport.environment.frontageCap,
+            attackerCommanderId: atkCmd?.id,
+            attackerCommanderName: atkCmd?.name || atkSide.commanderName || 'Vanguard',
+            defenderCommanderId: defCmd?.id,
+            defenderCommanderName: defCmd?.name || defSide.commanderName || 'Defender',
+            attackerWon: atkWonClash,
+            attackerTactic: atkTactic,
+            defenderTactic: defTactic,
+            attackerCasualties: atkCas,
+            defenderCasualties: defCas + garrisonCas,
+            tacticalSummary: resolved.tacticalSummary,
+            duelSummary: roundReport.duelReport?.summary,
+            traitNotes: traitNotes.length > 0 ? traitNotes : undefined,
+            roundReport,
+            isLastStand,
+            garrisonSallied,
+          };
+          activeWar.battleLog = [clashRec, ...(activeWar.battleLog || [])].slice(0, 24);
           recomputeWarScores(w);
         }
 
-        if (atkCmd && defCmd && Math.random() < 0.22) {
-          const slainLoser = atkWonClash ? defCmd : atkCmd;
-          const clashVictor = atkWonClash ? atkCmd : defCmd;
-          if ((clashVictor.baseProwess || 10) + Math.random() * 8 > (slainLoser.baseProwess || 10) + Math.random() * 10) {
-            const battleDeath = pickContextualDeathCause(slainLoser, 'war');
-            killCharacter(slainLoser, battleDeath.cause, w, battleDeath.category);
-          }
-        }
+        const marker: RecentBattleMarker = {
+          id: clashReport.id,
+          warId: activeWar?.id || army.warId || '',
+          x: currentX,
+          y: currentY,
+          holdingName: activeSiege?.holdingName || battleBurg?.name || nearestProv?.name || 'Frontier Field',
+          attackerRealmId: atkMarkerRealm?.id,
+          defenderRealmId: defMarkerRealm?.id,
+          attackerColor: atkMarkerRealm?.color || atkSide.color,
+          defenderColor: defMarkerRealm?.color || defSide.color,
+          attackerCommanderName: atkCmd?.name || atkSide.commanderName || 'Vanguard',
+          defenderCommanderName: defCmd?.name || defSide.commanderName || 'Defender',
+          attackerWon: atkWonClash,
+          attackerCasualties: atkCas,
+          defenderCasualties: defCas + garrisonCas,
+          shockTierLabel: roundReport.shockTierLabel,
+          duelSummary: roundReport.duelReport?.summary,
+          winnerColor: (atkWonClash ? atkMarkerRealm?.color : defMarkerRealm?.color) || winner.color || '#f59e0b',
+          ttlMonths: 3,
+          year: w.currentYear,
+          isLastStand,
+          garrisonSallied,
+        };
+        w.recentBattles = [marker, ...(w.recentBattles || [])].slice(0, 12);
 
         if (!w.history) w.history = [];
         const battleCasualties = Math.round((clashReport.attackerCasualties || 0) + (clashReport.defenderCasualties || 0));
+        const battleTitle = garrisonSallied && activeSiege
+          ? `Relief Battle & Garrison Sally at ${activeSiege.holdingName}`
+          : isLastStand
+          ? `Heroic Last Stand near ${nearestProv?.name || 'the Frontier'}`
+          : `Field Battle near ${nearestProv?.name || 'the Frontier'}`;
         if (army.warId) {
           upsertWarChronicle(w, army.warId, (rec) => {
             rec.battlesFought += 1;
             rec.totalCasualties += battleCasualties;
             rec.chapters.push({
               year: w.currentYear,
-              title: `Field Battle near ${nearestProv?.name || 'the Frontier'}`,
+              title: battleTitle,
               summary: `${clashReport.narrativeSummary} (${battleCasualties.toLocaleString()} casualties).`,
             });
           });
@@ -4323,17 +5926,24 @@ export class ClaimAndWarEngine {
         w.history.unshift({
           id: generateUniqueId('hist_clash'),
           year: w.currentYear,
-          title: `Field Battle near ${nearestProv?.name || 'the Frontier'}`,
+          title: battleTitle,
           category: 'Battle',
           description: clashReport.narrativeSummary,
           primaryActorId: winner.commanderId,
           secondaryActorId: loser.commanderId,
           realmId: atkCmd?.realmId,
+          meta: {
+            attackerLosses: clashReport.attackerCasualties,
+            defenderLosses: clashReport.defenderCasualties,
+            civilianLosses: clashReport.civilianCasualties,
+            totalCasualties: battleCasualties + clashReport.civilianCasualties,
+          },
         });
 
         routeArmyHome(loser, loserKeep);
         if (army.id === loser.id) {
           continue;
+        }
         }
       }
 
@@ -4446,18 +6056,29 @@ export class ClaimAndWarEngine {
           }
         }
 
-        if (bestBlocking) {
+        if (bestBlocking && army.targetHoldingId !== bestBlocking.holding.id) {
+          const alreadyBesiegingSameHolding =
+            (w.activeSieges || []).some((s) => s.holdingId === bestBlocking!.holding.id) ||
+            (w.armies || []).some(
+              (other) =>
+                other.id !== army.id &&
+                !other.isReturning &&
+                other.targetHoldingId === bestBlocking!.holding.id &&
+                (other.parentArmyId === army.id || (other.isSiegeDetachment && other.realmId === invadingRealmId))
+            );
           const minMainHostAfterSplit = Math.max(260, Math.round(bestBlocking.requiredForce * 0.65));
+          const desiredDetach = Math.max(bestBlocking.requiredForce, Math.round(bestBlocking.garrison * 1.55));
           const canDetachProportionalForce =
+            !alreadyBesiegingSameHolding &&
             !army.isSiegeDetachment &&
-            army.strength >= bestBlocking.requiredForce + minMainHostAfterSplit;
+            army.strength >= desiredDetach + minMainHostAfterSplit;
 
           if (canDetachProportionalForce) {
             // Split off a proportional-or-greater Siege Corps to pin & besiege the stronghold
             // while the main field army presses on toward its objective
             const detachStrength = Math.min(
               Math.round(army.strength * 0.48),
-              Math.max(bestBlocking.requiredForce, Math.round(bestBlocking.garrison * 1.55))
+              Math.max(bestBlocking.requiredForce, desiredDetach)
             );
             const detachRatio = Math.max(0.15, Math.min(0.48, detachStrength / Math.max(1, army.strength)));
             const keepRatio = 1 - detachRatio;
@@ -4519,12 +6140,15 @@ export class ClaimAndWarEngine {
             }
 
             if (army.warId) {
+              const detachTitle = `Siege Corps Detached at ${bestBlocking!.holding.name}`;
               upsertWarChronicle(w, army.warId, (rec) => {
-                rec.chapters.push({
-                  year: w.currentYear,
-                  title: `Siege Corps Detached at ${bestBlocking!.holding.name}`,
-                  summary: `${army.commanderName || 'The invading host'} detached ${detachStrength.toLocaleString()} troops to invest the ${bestBlocking!.reason} of ${bestBlocking!.holding.name} (garrison ~${bestBlocking!.garrison.toLocaleString()}) while the main army continued its advance.`,
-                });
+                if (!rec.chapters.some((c) => c.title === detachTitle && Math.abs(c.year - w.currentYear) <= 1)) {
+                  rec.chapters.push({
+                    year: w.currentYear,
+                    title: detachTitle,
+                    summary: `${army.commanderName || 'The invading host'} detached ${detachStrength.toLocaleString()} troops to invest the ${bestBlocking!.reason} of ${bestBlocking!.holding.name} (garrison ~${bestBlocking!.garrison.toLocaleString()}) while the main army continued its advance.`,
+                  });
+                }
               });
             }
           } else {
@@ -4548,12 +6172,15 @@ export class ClaimAndWarEngine {
             army.interceptedByCastleName = bestBlocking.holding.name;
 
             if (army.warId) {
+              const haltTitle = `Advance Halted at ${bestBlocking!.holding.name}`;
               upsertWarChronicle(w, army.warId, (rec) => {
-                rec.chapters.push({
-                  year: w.currentYear,
-                  title: `Advance Halted at ${bestBlocking!.holding.name}`,
-                  summary: `${army.commanderName || 'The invading host'} was blocked by the ${bestBlocking!.reason} of ${bestBlocking!.holding.name} (garrison ~${bestBlocking!.garrison.toLocaleString()}) and forced to lay siege with its full strength before passing.`,
-                });
+                if (!rec.chapters.some((c) => c.title === haltTitle && Math.abs(c.year - w.currentYear) <= 1)) {
+                  rec.chapters.push({
+                    year: w.currentYear,
+                    title: haltTitle,
+                    summary: `${army.commanderName || 'The invading host'} was blocked by the ${bestBlocking!.reason} of ${bestBlocking!.holding.name} (garrison ~${bestBlocking!.garrison.toLocaleString()}) and forced to lay siege with its full strength before passing.`,
+                  });
+                }
               });
             }
           }
@@ -4588,7 +6215,11 @@ export class ClaimAndWarEngine {
         const isFriendlyToHolding =
           army.isDefender ||
           army.orderType === 'liberate' ||
-          Boolean(armyRealmId && ownerRealmId && armyRealmId === ownerRealmId);
+          Boolean(
+            armyRealmId &&
+              ownerRealmId &&
+              (armyRealmId === ownerRealmId || RealmDiplomacyEngine.areRealmsAllied(armyRealmId, ownerRealmId, w))
+          );
 
         if (isFriendlyToHolding) {
           // Liberate own/allied holding if enemy-occupied & recalculate dynamic warscore
@@ -5180,23 +6811,63 @@ export class JusticeEngine {
     crime: CrimeType,
     w: WorldState
   ): { convicted: boolean; punishment?: PunishmentType; summary: string } {
-    if (!accused.crimes) accused.crimes = [];
-    accused.crimes.push({
-      crimeType: crime,
-      perpetratorId: accused.id,
-      victimId: accuser.id,
-      evidenceStrength: 0.85,
-      monthRecorded: w.month || 0,
-      discoveredById: accuser.id,
-    });
+    const crimeAliasMap: Record<string, string> = {
+      Treason: 'high_treason',
+      Murder: 'premeditated_murder',
+      Kingsblood: 'kinslaying',
+      Adultery: 'adultery_court_scandal',
+      Heresy: 'heresy_apostasy',
+      Embezzlement: 'crown_embezzlement',
+      'Tax Evasion': 'tax_evasion',
+      'Refuse Levy': 'refusing_summons',
+      'Plot Against Liege': 'high_treason',
+    };
+    const crimeDef = getCrimeDefinition(crimeAliasMap[crime] || crime);
+    const createdRec: CrimeRecord = crimeDef
+      ? {
+          ...createCrimeRecord({
+            def: crimeDef,
+            accused,
+            evidenceStrength: 'Proven',
+            world: w,
+            victim: accuser,
+          }),
+          crimeType: crime,
+          perpetratorId: accused.id,
+          monthRecorded: w.month || 0,
+          discoveredById: accuser.id,
+        }
+      : {
+          id: generateUniqueId('crime'),
+          crimeId: crime.toLowerCase().replace(/[^a-z0-9]+/g, '_'),
+          label: crime,
+          gravity: crime === 'Treason' || crime === 'Kingsblood' || crime === 'Murder' ? 10 : 6,
+          isCapital: crime === 'Treason' || crime === 'Kingsblood' || crime === 'Murder',
+          isKinslaying: crime === 'Kingsblood',
+          offenderTier: 'gentry',
+          evidenceStrength: 'Proven',
+          victimId: accuser.id,
+          year: w.currentYear,
+          resolved: false,
+          courtType: 'Royal',
+          crimeType: crime,
+          perpetratorId: accused.id,
+          monthRecorded: w.month || 0,
+          discoveredById: accuser.id,
+        };
 
-    const judgeId = w.monarchId || w.characters[0]?.id;
+    if (!accused.crimes) accused.crimes = [];
+    accused.crimes.push(createdRec);
+
+    const realm = (w.realms || []).find((r) => r.id === accused.realmId);
+    const judgeId = realm?.rulerId || w.monarchId || w.characters[0]?.id;
     if (w.favors) {
       const debtIdx = w.favors.findIndex(
         (f) => f.creditorId === accused.id && f.debtorId === judgeId
       );
       if (debtIdx >= 0) {
         w.favors.splice(debtIdx, 1);
+        createdRec.resolved = true;
         accused.isImprisoned = false;
         if (accused.v17Traits) accused.v17Traits = accused.v17Traits.filter((t) => t !== 'Imprisoned');
         accused.loyalty = Math.max(accused.loyalty ?? 58, 58);
@@ -5206,11 +6877,12 @@ export class JusticeEngine {
             .filter((f) => f.members.length > 0);
         }
         const summary = `PARDON: ${accused.name} cashed in an ancient debt over the Crown, forcing all charges of ${crime} to be dismissed!`;
+        if (!w.history) w.history = [];
         w.history.unshift({
           id: generateUniqueId('hist_pardon'),
           year: w.currentYear,
           title: `Royal Pardon: ${accused.name}`,
-          category: 'Dynastic Drama',
+          category: 'Justice & Trials',
           description: summary,
           primaryActorId: accused.id,
           realmId: accused.realmId,
@@ -5219,64 +6891,53 @@ export class JusticeEngine {
       }
     }
 
-    const accusedGravitas = computeTotalGravitas(
-      accused.organicGravitas || {
-        militaryAutonomy: 90,
-        economicExtraction: 45,
-        populistLoyalty: 70,
-        lineagePrestige: 90,
-        sovereignDebtHeld: 0,
-      }
-    );
-    let gravitasShield = Math.min(0.42, (accusedGravitas / 1000.0) * 0.42);
-    if (w.realmLaws?.justice === 'Noble Immunity') gravitasShield = Math.min(0.58, gravitasShield * 1.35);
-
-    let odds = 0.72 - gravitasShield;
-    if (w.realmLaws?.justice === 'Draconian') odds += 0.20;
-    odds = Math.max(0.18, Math.min(0.95, odds));
-
-    if (Math.random() < odds) {
-      let punishment: PunishmentType = 'Dungeon';
-      if (crime === 'Treason' || crime === 'Kingsblood' || crime === 'Murder') {
-        punishment = 'Execution';
-      } else if (crime === 'Heresy' || crime === 'Adultery') {
-        punishment = 'Monastery';
-      } else if (crime === 'Embezzlement' || crime === 'Tax Evasion') {
-        punishment = 'Fine';
-      } else if (crime === 'Refuse Levy' || crime === 'Plot Against Liege') {
-        punishment = 'Revocation';
-      }
-
-      JusticeEngine.applySentence(accused, punishment, w);
-      const summary = `CONVICTED: ${accused.name} was found guilty of ${crime} and sentenced to ${punishment}!`;
-
-      w.history.unshift({
-        id: generateUniqueId('hist_conviction'),
-        year: w.currentYear,
-        title: `Royal Judgement: ${accused.name}`,
-        category: 'Dynastic Drama',
-        description: summary,
-        primaryActorId: accused.id,
-        realmId: accused.realmId,
-      });
-
-      return { convicted: true, punishment, summary };
-    } else {
-      const summary = `ACQUITTAL: ${accused.name} leveraged noble immunity and court influence to escape all charges of ${crime}.`;
-      accused.paranoia = Math.min(100, (accused.paranoia || 10) + 20);
-
-      w.history.unshift({
-        id: generateUniqueId('hist_acquit'),
-        year: w.currentYear,
-        title: `Trial Acquittal: ${accused.name}`,
-        category: 'Dynastic Drama',
-        description: summary,
-        primaryActorId: accused.id,
-        realmId: accused.realmId,
-      });
-
-      return { convicted: false, summary };
+    const court = createdRec.courtType || routeCrimeToCourt(accuser, accused, createdRec.crimeId || crime, w);
+    const livingRealmChars = (w.characters || []).filter((c) => c.isAlive && c.realmId === accused.realmId);
+    const monarch = livingRealmChars.find((c) => c.id === realm?.rulerId) || livingRealmChars.find((c) => c.id === w.monarchId);
+    let judge: Character | undefined;
+    if (accuser.id !== accused.id && (accuser.id === monarch?.id || accuser.titleTier === 'Duke')) {
+      judge = accuser;
+    } else if (court === 'Ecclesiastical') {
+      judge = livingRealmChars.find((c) => (c.role === 'High Inquisitor' || c.role === 'Court Chaplain') && c.id !== accused.id);
+    } else if (court === 'Military') {
+      judge = livingRealmChars.find((c) => c.role === 'Marshal' && c.id !== accused.id);
     }
+    if (!judge || judge.id === accused.id) {
+      judge = monarch && monarch.id !== accused.id ? monarch : accuser;
+    }
+
+    const trialRes = adjudicateTrialWithTraitsAndDice({
+      judge,
+      accused,
+      crimeIdOrLabel: createdRec.crimeId || createdRec.label,
+      crimeRecord: createdRec,
+      evidenceStrength: createdRec.evidenceStrength,
+      world: w,
+      onKillCharacter: killCharacter,
+    });
+
+    if (!trialRes.success || !trialRes.sentence || trialRes.sentence === 'Acquittal') {
+      return { convicted: false, summary: trialRes.summary };
+    }
+
+    const sentenceMap: Record<string, PunishmentType> = {
+      Execution: 'Execution',
+      Imprisonment: 'Dungeon',
+      'House Arrest': 'Dungeon',
+      'Penal Labor': 'Dungeon',
+      'Demand Hostage': 'Dungeon',
+      Banishment: 'Banishment',
+      'Penal Conscription': 'Banishment',
+      'Monastic Confinement': 'Monastery',
+      'Title Revocation': 'Revocation',
+      'Stocks / Strip Title': 'Revocation',
+      'Wergild / Fine': 'Fine',
+      'Fine & Confiscation': 'Fine',
+      'Public Penance': 'Fine',
+      'Royal Pardon Sale': 'Fine',
+    };
+    const punishment = sentenceMap[trialRes.sentence] || 'Dungeon';
+    return { convicted: true, punishment, summary: trialRes.summary };
   }
 
   static applySentence(accused: Character, p: PunishmentType, w: WorldState): void {
@@ -5290,16 +6951,33 @@ export class JusticeEngine {
       accused.v17Traits = traits;
       accused.stress = Math.min(300, accused.stress + 60);
     } else if (p === 'Revocation') {
-      const newOwner = w.monarchId || accused.liegeId || '';
+      const newOwnerId = w.monarchId || accused.liegeId || '';
+      const newOwner = w.characters.find((c) => c.id === newOwnerId && c.isAlive !== false);
       if (w.holdings) {
         for (const h of w.holdings) {
           if (h.ownerId === accused.id) {
-            h.ownerId = newOwner;
+            h.ownerId = newOwnerId;
             const matchingBurg = w.burgs?.find(b => b.id === h.id || `holding_${b.id}` === h.id);
-            if (matchingBurg) matchingBurg.ownerId = newOwner;
+            if (matchingBurg) {
+              matchingBurg.ownerId = newOwnerId;
+              if (newOwner?.title) matchingBurg.rulerTitle = newOwner.title;
+            }
           }
         }
       }
+      for (const ct of w.counties || []) {
+        if (ct.rulerId === accused.id) ct.rulerId = newOwnerId;
+      }
+      accused.heldHoldingIds = [];
+      accused.vassalIds = [];
+      accused.menAtArms = 0;
+      const safeAccHouse = sanitizeHouseName(accused.houseName);
+      accused.role = safeAccHouse ? 'Court Noble' : 'Hedge Knight';
+      accused.titleTier = 'Commoner';
+      accused.title = safeAccHouse ? `Dispossessed Scion of House ${safeAccHouse}` : 'Stripped Subject';
+      accused.hasPersonalBanner = false;
+      recalculateFeudalDemesne(w);
+      if (newOwner) autoEnfeoffExcessHoldings(newOwner, w);
     } else if (p === 'Banishment') {
       accused.isBanished = true;
       if (accused.courtPosition) accused.courtPosition.orbit = 'NONE';
@@ -5327,12 +7005,20 @@ export class JusticeEngine {
 // ============================================
 
 export class AutonomousAIBrain {
-  static act(c: Character, w: WorldState): void {
+  static act(
+    c: Character,
+    w: WorldState,
+    sharedIdx?: WorldTickIndex,
+    houseCache?: Map<string, ReturnType<typeof computeHouseProfile>>,
+    precomputedExclaveProvsByCharId?: Map<string, Province[]>,
+    precomputedExclaveByProvId?: Map<string, Province>
+  ): void {
+    const idx = sharedIdx || buildWorldIndex(w);
     const isObserverMode = w.playerRealmId === null;
     const playerRealm = isObserverMode
       ? undefined
       : w.playerRealmId
-      ? w.realms?.find((r) => r.id === w.playerRealmId)
+      ? idx.realmById.get(w.playerRealmId)
       : w.realms?.[0];
     const playerMonarchId = isObserverMode ? undefined : playerRealm?.rulerId || w.monarchId;
 
@@ -5343,15 +7029,30 @@ export class AutonomousAIBrain {
     const gravitasWeight = computeAIStrategyWeight(cTraits, 'SOVEREIGN_GRAVITAS');
     const rebellionWeight = computeAIStrategyWeight(cTraits, 'FACTION_REBELLION');
 
-    const primaryRealm = w.realms?.find((r) => r.id === c.realmId);
+    const primaryRealm = idx.realmById.get(c.realmId);
     const isRealmMonarch = Boolean(primaryRealm && primaryRealm.rulerId === c.id);
     const isPlayerRealmVassal = Boolean(playerRealm && c.realmId === playerRealm.id && !isRealmMonarch);
 
-    const heldExclaveProvs = (w.provinces || []).filter(
-      (p) =>
-        p.isExclave &&
-        (p.id === c.provinceId || (w.holdings || []).some((h) => h.ownerId === c.id && h.provinceId === p.id))
-    );
+    let heldExclaveProvs: Province[] = [];
+    if (!isRealmMonarch) {
+      if (precomputedExclaveProvsByCharId && precomputedExclaveByProvId) {
+        const directProv = c.provinceId ? precomputedExclaveByProvId.get(c.provinceId) : undefined;
+        const ownedProvs = precomputedExclaveProvsByCharId.get(c.id);
+        if (directProv && ownedProvs) {
+          heldExclaveProvs = ownedProvs.includes(directProv) ? ownedProvs : [directProv, ...ownedProvs];
+        } else if (directProv) {
+          heldExclaveProvs = [directProv];
+        } else if (ownedProvs) {
+          heldExclaveProvs = ownedProvs;
+        }
+      } else {
+        heldExclaveProvs = (w.provinces || []).filter(
+          (p) =>
+            p.isExclave &&
+            (p.id === c.provinceId || (w.holdings || []).some((h) => h.ownerId === c.id && h.provinceId === p.id))
+        );
+      }
+    }
     const isInExclave = !isRealmMonarch && heldExclaveProvs.length > 0;
 
     // 1. Self-Ransom from Dungeons (blocked during Civil War or active rebel war)
@@ -5361,19 +7062,19 @@ export class AutonomousAIBrain {
       );
       if (w.realmState !== 'Civil War' && !inRebelWar) {
         const ransomCost = c.titleTier === 'King' || c.titleTier === 'Emperor' ? 420 : c.titleTier === 'Duke' ? 240 : 120;
-        const cRealm = w.realms?.find((r) => r.rulerId === c.id);
+        const cRealm = idx.realmByRulerId.get(c.id);
         const canUseCrown = Boolean(cRealm && (cRealm.treasury ?? 0) >= ransomCost);
         if (canUseCrown || (c.treasury || 0) >= ransomCost) {
           const captorId = c.liegeId || w.monarchId;
-          const captor = w.characters.find((x) => x.id === captorId);
+          const captor = captorId ? idx.charById.get(captorId) : undefined;
           if (captor && captor.id !== c.id) {
             if (canUseCrown && cRealm) {
               cRealm.treasury = Math.round(((cRealm.treasury ?? 0) - ransomCost) * 10) / 10;
               recordRealmBudgetExtra(cRealm, w, 'ransomsPaid', ransomCost);
               // Collect emergency Feudal Ransom Aid from solvent vassals for a captive monarch
               let aidCollected = 0;
-              for (const v of w.characters) {
-                if (v.isAlive && v.realmId === cRealm.id && v.id !== c.id && (v.treasury || 0) >= 40) {
+              for (const v of idx.livingByRealm.get(cRealm.id) || []) {
+                if (v.id !== c.id && (v.treasury || 0) >= 40) {
                   const vShare = Math.min(18, Math.round((v.treasury || 0) * 0.05));
                   if (vShare >= 2) {
                     v.treasury = Math.round(((v.treasury || 0) - vShare) * 10) / 10;
@@ -5415,8 +7116,8 @@ export class AutonomousAIBrain {
     // Dynamic loyalty drift for vassals (responds to character interactions, traits, affinity, house prestige & exclave separation)
     const effectiveLiegeId = c.liegeId || (!isRealmMonarch ? primaryRealm?.rulerId : undefined);
     if (effectiveLiegeId && !isRealmMonarch) {
-      const liege = w.characters.find((x) => x.id === effectiveLiegeId);
-      const targetLoyalty = computeDynamicLoyaltyTarget(c, w, { isInExclave });
+      const liege = idx.charById.get(effectiveLiegeId);
+      const targetLoyalty = computeDynamicLoyaltyTarget(c, w, { isInExclave, idx, houseCache });
       if (isInExclave && liege) {
         if (!c.opinions) c.opinions = {};
         if ((c.opinions[liege.id] ?? 0) > -45) {
@@ -5426,21 +7127,38 @@ export class AutonomousAIBrain {
       c.loyalty = Math.max(5, Math.min(100, Math.round((c.loyalty ?? targetLoyalty) * 0.72 + targetLoyalty * 0.28)));
     }
 
+    // Status trait prestige/piety/unrest & trait-aware stress pacing
+    const stMech = getStatusTraitMechanics(c.statusTrait);
+    if (stMech.annualPrestigeBonus !== 0) {
+      c.prestige = Math.max(0, Math.round(((c.prestige || 0) + stMech.annualPrestigeBonus / 12) * 10) / 10);
+    }
+    if (stMech.annualPietyBonus !== 0) {
+      c.piety = Math.max(0, Math.round(((c.piety || 0) + stMech.annualPietyBonus / 12) * 10) / 10);
+    }
+    const stressStep = getCharacterTraitAwareStressRelief(c) / 12;
+    if (stressStep !== 0) {
+      c.stress = Math.max(0, Math.min(300, Math.round(((c.stress || 0) + stressStep) * 10) / 10));
+    }
+    if (stMech.unrestDelta !== 0) {
+      const ownedBurgs = idx.burgsByOwner.get(c.id) || [];
+      for (const ob of ownedBurgs) {
+        ob.unrest = Math.max(0, Math.min(100, Math.round(((ob.unrest || 0) + stMech.unrestDelta / 12) * 10) / 10));
+      }
+    }
+
     // 2. Emergency Bastard Legitimization
-    const kids = (c.children || []).map((id) => w.characters.find((k) => k.id === id)).filter(Boolean) as Character[];
+    const kids = (c.children || []).map((id) => idx.charById.get(id)).filter(Boolean) as Character[];
     const legitKids = kids.filter((k) => !(k.v17Traits || []).includes('Bastard') && !k.isMonk && k.isAlive);
     if (legitKids.length === 0 && c.age > 45) {
       const bastards = kids.filter((k) => (k.v17Traits || []).includes('Bastard') && k.isAlive);
       if (bastards.length > 0) {
         const chosen = bastards[0];
-        chosen.v17Traits = (chosen.v17Traits || []).filter((t) => t !== 'Bastard');
-        chosen.v17Traits.push('Legitimized_Bastard');
-        const legitRealm = w.realms?.find((r) => r.id === c.realmId);
-        if (legitRealm && legitRealm.rulerId === c.id) {
-          const sovRank = getRealmSovereignRank(legitRealm, c.gender);
+        grantCharacterTrait(chosen, 'Legitimized_Bastard', 'v17Traits', { replaceConflicts: true });
+        if (primaryRealm && primaryRealm.rulerId === c.id) {
+          const sovRank = getRealmSovereignRank(primaryRealm, c.gender);
           const sovTier = c.titleTier || sovRank.titleTier;
           chosen.role = sovRank.isRoyalOrHigher ? 'Crown Heir' : 'Heir';
-          const hStyle = getHeirStyleForRealm(legitRealm, sovTier, chosen.gender || 'male');
+          const hStyle = getHeirStyleForRealm(primaryRealm, sovTier, chosen.gender || 'male');
           chosen.titleTier = hStyle.titleTier;
           chosen.title = hStyle.title;
         } else {
@@ -5462,9 +7180,10 @@ export class AutonomousAIBrain {
 
     // 3. Proactive Guardianship & Fostering (Kids 6-16)
     for (const kidId of c.children || []) {
-      const kid = w.characters.find((k) => k.id === kidId);
-      if (kid && kid.age >= 6 && kid.age < 16 && !kid.guardianId) {
-        const potentialGuardians = w.characters.filter(
+      const kid = idx.charById.get(kidId);
+      if (kid && kid.isAlive !== false && kid.age >= 6 && kid.age < 16 && !kid.guardianId) {
+        const realmPool = idx.livingByRealm.get(c.realmId) || idx.livingChars;
+        const potentialGuardians = realmPool.filter(
           (x) => x.age >= 25 && !x.isImprisoned && !x.isMonk && x.id !== kid.id
         );
         if (potentialGuardians.length > 0) {
@@ -5474,13 +7193,14 @@ export class AutonomousAIBrain {
       }
     }
 
-    // 4. Intrigue Schemes (Gated by moral personality & trait weights instead of raw flat rolls)
+    // 4. Intrigue Schemes (Gated by moral personality, AI archetype & trait weights)
+    const arch = getArchetypeBehavioralProfile(c.aiArchetype);
     const intrigueStat = getCharacterV17Stat(c, 'INTRIGUE', w);
     const hasMurderScruples =
       (cTraits.includes('Compassionate') || cTraits.includes('Honest') || cTraits.includes('Forgiving') || cTraits.includes('Just')) &&
       !(cTraits.includes('Vengeful') || cTraits.includes('Sadistic') || cTraits.includes('Deceitful') || cTraits.includes('Callous'));
     const hasSchemerNature =
-      c.aiArchetype === 'Ruthless Schemer' ||
+      arch.schemeDesireMult >= 1.3 ||
       cTraits.includes('Deceitful') ||
       cTraits.includes('Sadistic') ||
       cTraits.includes('Callous') ||
@@ -5488,21 +7208,37 @@ export class AutonomousAIBrain {
       cTraits.includes('Master Schemer') ||
       cTraits.includes('Elusive Shadow');
 
-    const murderChance = hasMurderScruples
-      ? 0
-      : Math.min(0.08, 0.015 * gravitasWeight * disp.amb_mult * (hasSchemerNature ? 2.1 : 0.45));
+    const murderOnCooldown =
+      (c.lastMurderPlotYear !== undefined && w.currentYear - c.lastMurderPlotYear < 8) ||
+      (w.lastGlobalAssassinationYear !== undefined && w.currentYear - w.lastGlobalAssassinationYear < 2);
+    const murderChance =
+      hasMurderScruples || murderOnCooldown
+        ? 0
+        : Math.min(0.012, 0.0022 * gravitasWeight * disp.amb_mult * arch.schemeDesireMult * (hasSchemerNature ? 1.5 : 0.45));
 
-    if (!c.activeScheme && (intrigueStat >= 11 || (c.ambitionScore || 0) > 60 || hasSchemerNature)) {
-      const rivalTarget = w.characters.find(
-        (x) => x.isAlive && x.id !== c.id && (x.id === c.rivalId || (c.opinions?.[x.id] ?? 0) < -35)
-      );
-      if (rivalTarget && !hasMurderScruples && Math.random() < murderChance) {
+    if (!c.activeScheme && (intrigueStat >= 12 || (c.ambitionScore || 0) > 68 || hasSchemerNature)) {
+      let rivalTarget: Character | undefined =
+        c.rivalId ? idx.charById.get(c.rivalId) : undefined;
+      if (rivalTarget && !rivalTarget.isAlive) rivalTarget = undefined;
+      if (!rivalTarget && c.opinions) {
+        for (const [peerId, op] of Object.entries(c.opinions)) {
+          if (op < -55 && peerId !== c.id) {
+            const p = idx.charById.get(peerId);
+            if (p && p.isAlive) {
+              rivalTarget = p;
+              break;
+            }
+          }
+        }
+      }
+      if (rivalTarget && !hasMurderScruples && !murderOnCooldown && Math.random() < murderChance) {
+        c.lastMurderPlotYear = w.currentYear;
         c.activeScheme = {
           type: 'Murder',
           targetId: rivalTarget.id,
           targetName: rivalTarget.name,
           motive: 'Blood Feud & Court Ambition',
-          progress: 12,
+          progress: 4,
         };
       } else if (
         isRealmMonarch &&
@@ -5510,16 +7246,17 @@ export class AutonomousAIBrain {
         w.holdings.length > 0 &&
         !cTraits.includes('Content') &&
         !cTraits.includes('Honest') &&
-        Math.random() < 0.018 * gravitasWeight * disp.amb_mult
+        Math.random() < Math.min(0.035, 0.018 * gravitasWeight * disp.amb_mult * arch.schemeDesireMult)
       ) {
-        const targetH = w.holdings.find((h) => h.ownerId && h.ownerId !== c.id);
-        const ownerChar = targetH?.ownerId ? w.characters.find((x) => x.id === targetH.ownerId) : undefined;
+        const logicalTargets = getLogicalClaimTargets(c, w, idx);
+        const targetH = logicalTargets[0];
+        const ownerChar = targetH?.ownerId ? idx.charById.get(targetH.ownerId) : undefined;
         if (targetH?.ownerId) {
           c.activeScheme = {
             type: 'Fabricate Claim',
             targetId: targetH.ownerId,
             targetName: ownerChar?.name || targetH.name,
-            motive: `Rightful Title over ${targetH.name}`,
+            motive: `Strategic Claim over ${targetH.name}`,
             progress: 15,
           };
         }
@@ -5536,8 +7273,8 @@ export class AutonomousAIBrain {
     const embezzlementChance = Math.max(0.008, 0.06 * (1 - antiCorruptionShield));
 
     if (cTraits.includes('Greedy') && c.courtPosition?.orbit !== 'NONE' && Math.random() < embezzlementChance) {
-      const monarch = w.characters.find((x) => x.id === w.monarchId);
-      const embezzledRealm = monarch ? w.realms.find((r) => r.rulerId === monarch.id || r.id === monarch.realmId) : undefined;
+      const monarch = w.monarchId ? idx.charById.get(w.monarchId) : undefined;
+      const embezzledRealm = monarch ? (idx.realmByRulerId.get(monarch.id) || idx.realmById.get(monarch.realmId)) : undefined;
       const crownVault = embezzledRealm?.treasury ?? monarch?.treasury ?? 0;
       if (monarch && crownVault > 400) {
         const stolen = Math.min(Math.round(crownVault * 0.05), 320);
@@ -5571,10 +7308,15 @@ export class AutonomousAIBrain {
     if (fiscal && effectiveTreasury < 65) {
       const isMonarch = c.id === w.monarchId;
       const isLandedRuler = isRealmMonarch || c.titleTier === 'Duke' || c.titleTier === 'Count';
+      const isCrownBankrupt = Boolean(primaryRealm?.budget && primaryRealm.budget.bankruptcyUntilYear > w.currentYear);
+      const lastLoanMo = isRealmMonarch
+        ? primaryRealm?.budget?.lastLoanMonth ?? c.lastLoanMonth
+        : c.lastLoanMonth;
+      const loanCooldownOk = lastLoanMo === undefined || (w.month || 0) - lastLoanMo >= 12;
       let crisisResolved = false;
 
       // 0. SOVEREIGN DOMESTIC CREDIT POOL FIRST (for Monarchs facing Crown Fisc deficit)
-      if (isRealmMonarch && primaryRealm && effectiveTreasury < 45) {
+      if (isRealmMonarch && primaryRealm && effectiveTreasury < 45 && !isCrownBankrupt && loanCooldownOk) {
         const domRes = takeDomesticRealmLoan(primaryRealm.id, w);
         if (domRes.success) {
           crisisResolved = true;
@@ -5584,6 +7326,8 @@ export class AutonomousAIBrain {
       // 1. ATTEMPT TO SECURE A BANK LOAN (Only landed rulers in actual deficit crisis)
       if (
         !crisisResolved &&
+        !isCrownBankrupt &&
+        loanCooldownOk &&
         isLandedRuler &&
         effectiveTreasury < 45 &&
         fiscal.netMonthlyCashflow < 0 &&
@@ -5645,29 +7389,41 @@ export class AutonomousAIBrain {
         }
       }
 
-      // 3. AUSTERITY MEASURES (Disband Men-at-Arms)
-      if (!crisisResolved && fiscal.netMonthlyCashflow < 0 && (c.menAtArms || 0) > 40) {
+      // 3. AUSTERITY MEASURES (Disband excess Men-at-Arms down to household guard floor in clean increments)
+      const austerityGuardFloor =
+        c.titleTier === 'King' || c.titleTier === 'Emperor' ? 250 :
+        c.titleTier === 'Duke' ? 110 :
+        c.titleTier === 'Count' ? 45 : 20;
+      if (!crisisResolved && fiscal.netMonthlyCashflow < 0 && (c.menAtArms || 0) > austerityGuardFloor) {
+        const prevTroops = c.menAtArms || 0;
         const deficit = Math.abs(fiscal.netMonthlyCashflow);
-        const troopsToFire = Math.min(c.menAtArms || 0, Math.ceil(deficit * 6));
+        const reducible = Math.max(0, prevTroops - austerityGuardFloor);
+        const rawCut = Math.max(10, Math.round(deficit * 4));
+        const troopsToFire = Math.min(reducible, rawCut);
 
-        c.menAtArms = Math.max(0, (c.menAtArms || 0) - troopsToFire);
-        c.prestige = Math.max(0, (c.prestige || 100) - 20);
-        c.stress = Math.min(300, (c.stress || 0) + 15);
+        if (troopsToFire > 0) {
+          c.menAtArms = Math.max(austerityGuardFloor, prevTroops - troopsToFire);
+          c.prestige = Math.max(0, (c.prestige || 100) - 20);
+          c.stress = Math.min(300, (c.stress || 0) + 15);
 
-        w.history.unshift({
-          id: generateUniqueId('hist_ai_austerity'),
-          year: w.currentYear,
-          title: `Austerity in House ${c.houseName}`,
-          category: 'Dynastic Drama',
-          description: `Unable to pay wages, ${c.name} disbanded ${troopsToFire} men-at-arms to balance the ledger.`,
-          primaryActorId: c.id,
-          realmId: c.realmId,
-        });
+          if (troopsToFire >= 25 || troopsToFire >= Math.round(prevTroops * 0.2)) {
+            const safeAusterityHouse = sanitizeHouseName(c.houseName);
+            w.history.unshift({
+              id: generateUniqueId('hist_ai_austerity'),
+              year: w.currentYear,
+              title: safeAusterityHouse ? `Austerity in House ${safeAusterityHouse}` : `Retrenchment of ${c.name}`,
+              category: 'Dynastic Drama',
+              description: `Unable to pay wages, ${c.name} disbanded ${pluralizeTroopCount(troopsToFire)} to balance the ledger.`,
+              primaryActorId: c.id,
+              realmId: c.realmId,
+            });
+          }
+        }
       }
     }
 
     // 6. Domestic Factions & Exclave Rebellion Coalitions (Weighted by FACTION_REBELLION, par_mult, and Exclave isolation)
-    const monarch = w.characters.find((x) => x.id === w.monarchId);
+    const monarch = w.monarchId ? idx.charById.get(w.monarchId) : undefined;
     const myOpinionOfMonarch = monarch ? (c.opinions?.[monarch.id] ?? 15) : 15;
     const isFriendOfMonarch = Boolean(monarch && (c.friendId === monarch.id || myOpinionOfMonarch >= 35));
     const isRivalOrHostile = Boolean(monarch && (c.rivalId === monarch.id || myOpinionOfMonarch <= -15));
@@ -5693,17 +7449,19 @@ export class AutonomousAIBrain {
       if (!w.factions) w.factions = [];
       let faction = w.factions.find((f) => f.members.includes(c.id) || f.leaderId === c.id);
       if (!faction) {
+        const safeFactionHouse = sanitizeHouseName(c.houseName);
+        const housePactLabel = safeFactionHouse ? `House ${safeFactionHouse}` : c.name;
         const factionNames = isInExclave
           ? [
               `The ${heldExclaveProvs[0].name} Separatist League`,
-              `House ${c.houseName}'s Frontier Compact`,
+              `${housePactLabel}'s Frontier Compact`,
               'The Severed Marches Coalition',
             ]
           : [
               'The Liberty League',
               'The Baronial Fronde',
               'The Sovereign Compact',
-              `House ${c.houseName}'s Pact`,
+              `${housePactLabel}'s Pact`,
             ];
         const chosenName = factionNames[w.factions.length % factionNames.length];
         faction = {
@@ -5726,27 +7484,27 @@ export class AutonomousAIBrain {
           realmId: c.realmId,
         });
       } else if (faction.leaderId === c.id) {
-        const potentialMembers = w.characters.filter(
+        const realmPeers = idx.livingByRealm.get(c.realmId) || [];
+        const potentialMember = realmPeers.find(
           (x) =>
-            x.isAlive &&
-            x.realmId === c.realmId &&
             !faction!.members.includes(x.id) &&
             x.id !== w.monarchId &&
             x.friendId !== w.monarchId &&
             (x.opinions?.[w.monarchId || ''] ?? 15) < 15 &&
             ((x.loyalty ?? 58) < 42 || (x.opinions?.[w.monarchId || ''] ?? 0) <= -20)
         );
-        if (potentialMembers.length > 0) {
-          faction.members.push(potentialMembers[0].id);
+        if (potentialMember) {
+          faction.members.push(potentialMember.id);
         }
       }
 
+      const standingIdx = { burgsByOwner: idx.burgsByOwner, childrenByLiege: idx.vassalsByLiege };
       const factionLevies = faction.members.reduce((acc, mid) => {
-        const noble = w.characters.find((x) => x.id === mid);
-        return acc + (noble ? calculateCharacterFeudalStanding(noble, w).totalLevies : 0);
+        const noble = idx.charById.get(mid);
+        return acc + (noble ? calculateCharacterFeudalStanding(noble, w, standingIdx).totalLevies : 0);
       }, 0);
 
-      const crownLevies = monarch ? calculateCharacterFeudalStanding(monarch, w).totalLevies : 500;
+      const crownLevies = monarch ? calculateCharacterFeudalStanding(monarch, w, standingIdx).totalLevies : 500;
       const ultimatumThreshold = isInExclave ? 0.55 : monarchGrav >= 650 ? 0.95 : 0.80;
 
       if (factionLevies > crownLevies * ultimatumThreshold && !faction.ultimatumIssued) {
@@ -5771,24 +7529,47 @@ export class AutonomousAIBrain {
       }
     }
 
-    // 6B. Exclave Secession Revolt (Cut-off provinces in ANY realm separated from capital declare independence when loyalty breaks)
+    // 6B. Exclave Secession Revolt: Strictly gated to extremely limited Crown Authority + Confident or Desperate participants
+    const crownAuth = w.realmLaws?.authority || 'Limited';
+    const isCrownAuthorityExtremelyLimited =
+      crownAuth === 'Autonomous' || (w.hegemony ?? 1) < 0.65;
     if (
       isInExclave &&
       !isRealmMonarch &&
-      (c.loyalty ?? 55) < 30 &&
+      isCrownAuthorityExtremelyLimited &&
       c.age >= 16 &&
-      heldExclaveProvs[0] &&
-      Math.random() < Math.min(0.28, 0.08 * Math.max(0.5, rebellionWeight))
+      heldExclaveProvs[0]
     ) {
-      triggerExclaveRebellion(c, heldExclaveProvs[0], w);
-      return;
+      const standingIdxSec = { burgsByOwner: idx.burgsByOwner, childrenByLiege: idx.vassalsByLiege };
+      const rebelStrength = calculateCharacterFeudalStanding(c, w, standingIdxSec).totalLevies + (c.menAtArms || 0);
+      const overlordMonarch = primaryRealm?.rulerId ? idx.charById.get(primaryRealm.rulerId) : undefined;
+      const crownStrength = overlordMonarch
+        ? calculateCharacterFeudalStanding(overlordMonarch, w, standingIdxSec).totalLevies + (overlordMonarch.menAtArms || 0)
+        : 500;
+      const isConfidentToSecede = rebelStrength >= Math.max(120, crownStrength * 1.15);
+      const exclaveStarving = heldExclaveProvs.some((p) =>
+        (w.burgs || []).some((b) => b.countyId === p.id && (b.isStarving || b.foodSecurity === 'FAMINE'))
+      );
+      const isDesperateToSecede =
+        (c.loyalty ?? 55) <= 15 || exclaveStarving || (primaryRealm?.tyranny ?? 0) >= 45;
+
+      if (
+        (isConfidentToSecede || isDesperateToSecede) &&
+        Math.random() < Math.min(0.14, 0.05 * Math.max(0.5, rebellionWeight))
+      ) {
+        triggerExclaveRebellion(c, heldExclaveProvs[0], w);
+        return;
+      }
     }
 
-    // 7. Sovereign External Claims & Trait-Gated Diplomacy-Aware Wars
+    // 7. Sovereign External Claims & Trait-Gated Diplomacy-Aware Wars + Crown Reclamation
     const activeWarCount = (w.activeWars || []).length;
-    const maxConcurrentWars = Math.max(2, Math.floor((w.realms?.length || 2) / 2));
+    const maxConcurrentWars = Math.max(1, Math.min(3, Math.floor((w.realms?.length || 2) / 3)));
+    const realmOnWarCooldown =
+      primaryRealm?.lastWarDeclaredYear !== undefined &&
+      w.currentYear - primaryRealm.lastWarDeclaredYear < 3;
 
-    if (isRealmMonarch && w.holdings && w.holdings.length > 0) {
+    if (isRealmMonarch && c.age >= 16 && (!realmOnWarCooldown || (c.claims || []).some((cl) => cl.isAncestral)) && w.holdings && w.holdings.length > 0) {
       const ownProvNeighbors = new Set<string>();
       for (const p of w.provinces || []) {
         if (p.realmId === c.realmId) {
@@ -5809,53 +7590,56 @@ export class AutonomousAIBrain {
         (c.treasury || 0) >= 350 &&
         Math.random() < Math.min(0.12, 0.032 * claimMotivation)
       ) {
-        const foreignHoldings = w.holdings.filter((h) => {
-          const owner = w.characters.find((x) => x.id === h.ownerId && x.isAlive);
-          return (
-            owner &&
-            owner.realmId !== c.realmId &&
-            !RealmDiplomacyEngine.areRealmsAllied(c.realmId, owner.realmId, w) &&
-            !RealmDiplomacyEngine.isUnderTruce(c.realmId, owner.realmId, w) &&
-            owner.id !== c.spouseId &&
-            owner.id !== c.friendId &&
-            !c.claims?.some((cl) => cl.holdingId === h.id)
-          );
-        });
-        if (foreignHoldings.length > 0) {
-          const borderHoldings = foreignHoldings.filter((h) => ownProvNeighbors.has(h.provinceId));
-          const candidatePool = borderHoldings.length > 0 ? borderHoldings : foreignHoldings;
-          const enemyHoldings = candidatePool.filter((h) => {
-            const owner = w.characters.find((x) => x.id === h.ownerId);
-            return owner ? RealmDiplomacyEngine.areRealmsEnemies(c.realmId, owner.realmId, w) : false;
-          });
-          const pool = enemyHoldings.length > 0 && Math.random() < 0.75 ? enemyHoldings : candidatePool;
-          const targetH = pool[Math.floor(Math.random() * pool.length)];
+        const logicalCandidates = getLogicalClaimTargets(c, w, idx);
+        if (logicalCandidates.length > 0) {
+          const topSlice = logicalCandidates.slice(0, Math.min(4, logicalCandidates.length));
+          const targetH = topSlice[Math.floor(Math.random() * topSlice.length)];
           ClaimAndWarEngine.fabricateClaim(c, targetH, w);
         }
       }
 
+      const isCrownBankruptAI = Boolean(primaryRealm?.budget && primaryRealm.budget.bankruptcyUntilYear > w.currentYear);
+      const hasLandedSettlements = (idx.burgsByRealm.get(c.realmId)?.length || 0) > 0;
+      const reclamationClaim = (c.claims || []).find((cl) => {
+        const h = w.holdings?.find((hh) => hh.id === cl.holdingId);
+        const owner = h ? idx.charById.get(h.ownerId) : undefined;
+        if (!h || !owner || !owner.isAlive || owner.realmId === c.realmId) return false;
+        if (!owner.realmId.startsWith('realm_sec') && !cl.isAncestral) return false;
+        if (RealmDiplomacyEngine.areRealmsAllied(c.realmId, owner.realmId, w)) return false;
+        if (RealmDiplomacyEngine.isUnderTruce(c.realmId, owner.realmId, w)) return false;
+        return !ClaimAndWarEngine.isTargetAlreadyOverwhelmedOrAttackerBusy(c.realmId, owner.realmId, w);
+      });
+
       if (
+        !isInitialPeaceGraceActive(w) &&
+        hasLandedSettlements &&
         activeWarCount < maxConcurrentWars &&
+        !isCrownBankruptAI &&
+        !ClaimAndWarEngine.isRealmInActiveWar(c.realmId, w) &&
         c.claims &&
         c.claims.length > 0 &&
-        (c.treasury || 0) >= 240 &&
-        (c.menAtArms || 0) >= 40
+        (c.treasury || 0) >= (reclamationClaim ? 120 : 240) &&
+        (c.menAtArms || 0) >= (reclamationClaim ? 20 : 40)
       ) {
-        const claimToPress = c.claims.find((cl) => {
-          const h = w.holdings?.find((hh) => hh.id === cl.holdingId);
-          const owner = h ? w.characters.find((x) => x.id === h.ownerId && x.isAlive) : undefined;
-          if (!h || !owner || owner.id === c.id) return false;
-          if (owner.realmId === c.realmId) return false;
-          if (owner.id === c.spouseId || owner.id === c.friendId) return false;
-          if (RealmDiplomacyEngine.areRealmsAllied(c.realmId, owner.realmId, w)) return false;
-          if (RealmDiplomacyEngine.isUnderTruce(c.realmId, owner.realmId, w)) return false;
-          const existingWar = ClaimAndWarEngine.findActiveWarBetweenRealms(c.realmId, owner.realmId, w);
-          if (existingWar && existingWar.targetHoldingIds.includes(h.id)) return false;
-          return true;
-        });
+        const claimToPress =
+          reclamationClaim ||
+          c.claims.find((cl) => {
+            const h = w.holdings?.find((hh) => hh.id === cl.holdingId);
+            const owner = h ? idx.charById.get(h.ownerId) : undefined;
+            if (!h || !owner || !owner.isAlive || owner.id === c.id) return false;
+            if (owner.realmId === c.realmId) return false;
+            if (owner.id === c.spouseId || owner.id === c.friendId) return false;
+            if (RealmDiplomacyEngine.areRealmsAllied(c.realmId, owner.realmId, w)) return false;
+            if (RealmDiplomacyEngine.isUnderTruce(c.realmId, owner.realmId, w)) return false;
+            if (ClaimAndWarEngine.isTargetAlreadyOverwhelmedOrAttackerBusy(c.realmId, owner.realmId, w)) return false;
+            const existingWar = ClaimAndWarEngine.findActiveWarBetweenRealms(c.realmId, owner.realmId, w);
+            if (existingWar && existingWar.targetHoldingIds.includes(h.id)) return false;
+            return true;
+          });
         if (claimToPress) {
           const h = w.holdings?.find((hh) => hh.id === claimToPress.holdingId);
-          const targetOwner = h ? w.characters.find((x) => x.id === h.ownerId) : undefined;
+          const targetOwner = h ? idx.charById.get(h.ownerId) : undefined;
+          const isReclamation = Boolean(targetOwner?.realmId.startsWith('realm_sec') || claimToPress.isAncestral);
           const isEnemyState = targetOwner ? RealmDiplomacyEngine.areRealmsEnemies(c.realmId, targetOwner.realmId, w) : false;
           const targetOp = targetOwner ? (c.opinions?.[targetOwner.id] ?? 0) : 0;
           const tensionBoost = (isEnemyState ? 0.08 : 0) + (targetOwner?.id === c.rivalId ? 0.06 : targetOp <= -25 ? 0.04 : 0);
@@ -5866,9 +7650,16 @@ export class AutonomousAIBrain {
             cTraits.includes('Wrathful') ||
             cTraits.includes('Brave') ||
             cTraits.includes('Aggressive Attacker') ||
-            c.aiArchetype === 'Warmonger Vanguard';
-          const warDesireBase = isPacifist ? 0.008 : isWarmonger ? 0.075 : 0.032;
-          const warDesire = Math.min(0.28, (warDesireBase + tensionBoost) * disp.amb_mult * Math.max(0.35, rebellionWeight * 0.7));
+            arch.warDesireMult >= 1.3;
+          const warDesireBase = isReclamation ? 0.45 : isPacifist ? 0.008 : isWarmonger ? 0.075 : 0.032;
+          const targetPrestige = getPrestigeRank(targetOwner?.prestige);
+          const prestigeDeterrence = Math.max(0.65, 1 - targetPrestige.diplomaticBonus * 0.015);
+          const warDesire = Math.min(
+            0.62,
+            (warDesireBase + tensionBoost) *
+              (isReclamation ? 1.0 : disp.amb_mult * arch.warDesireMult * prestigeDeterrence) *
+              Math.max(0.45, rebellionWeight * 0.7)
+          );
           if (Math.random() < warDesire) {
             ClaimAndWarEngine.declareClaimantWar(c, claimToPress, w);
           }
@@ -6031,7 +7822,7 @@ export class SuccessionEngine {
       return traits.includes('Bastard') && !traits.includes('Legitimized_Bastard');
     };
 
-    // 1. SENIORITY (scoped to same realm so dynasty names never leak across kingdoms)
+    // 1. SENIORITY (prioritizes living adults age >= 18 by age descending within same realm & dynasty)
     if (laws.succession === 'Seniority') {
       candidates = world.characters.filter(
         (x) =>
@@ -6040,7 +7831,11 @@ export class SuccessionEngine {
           x.id !== ruler.id &&
           !isDisqualified(x)
       );
-      candidates.sort((a, b) => b.age - a.age);
+      candidates.sort((a, b) => {
+        const adultDiff = (b.age >= 18 ? 1 : 0) - (a.age >= 18 ? 1 : 0);
+        if (adultDiff !== 0) return adultDiff;
+        return b.age - a.age;
+      });
 
       if (laws.gender === 'Agnatic') {
         candidates = candidates.filter((c) => c.gender === 'male');
@@ -6208,10 +8003,13 @@ export class SuccessionEngine {
             // Fallback 2: Emergency Regent Council creation (prevents game deadlock)
             const fallbackRank = getRealmSovereignRank(realm, 'male');
             const realmClean = stripRealmPrefix(realm.name);
+            const usedHousesFallback = new Set((world.characters || []).map((c) => sanitizeHouseName(c.houseName).toLowerCase()).filter(Boolean));
+            const regHouse = generateCultureAwareHouseName(realm.culture, usedHousesFallback, realmClean, `${realm.id}_reg_${world.currentYear}`);
+            const regFirst = generateCultureAwareFirstName(realm.culture, 'male', [], `${realm.id}_regfirst_${world.currentYear}`);
             const regentChar: Character = {
               id: generateUniqueId('char_regent'),
-              name: `Alden of House Valerius`,
-              houseName: 'Valerius',
+              name: `${regFirst} of House ${regHouse}`,
+              houseName: regHouse,
               houseMotto: 'In Absence of the Crown',
               title: `${fallbackRank.rankTitle} of ${realmClean}`,
               role: 'Monarch',
@@ -6253,6 +8051,7 @@ export class SuccessionEngine {
               hasPersonalBanner: true,
               coatOfArms: generateRealmHeraldry(`${realm.id}_Valerius_${world.currentYear}`),
             };
+            ensureCharacterPassions(regentChar);
             usurper = regentChar;
             world.characters.push(regentChar);
           }
@@ -6344,11 +8143,70 @@ export class SuccessionEngine {
     }
 
     // ==========================================
-    // CASE B: SUCCESSION OCCURS (WITH INTER-STATE SUCCESSION CRISIS HANDLING)
+    // CASE B: SUCCESSION OCCURS (WITH EMERGENCY PRAGMATIC SENIORITY & INTER-STATE CRISIS HANDLING)
     // ==========================================
     let primary = heirs[0];
     if (!primary) {
       return { events };
+    }
+
+    // Emergency Pragmatic Succession: if direct heir is a young child (< 12) while realm is at war, insolvent, or an infant monarch < 8,
+    // the Privy Council may elevate an adult collateral kinsman (uncle/brother/cousin age >= 18) ahead of a fragile toddler regency.
+    if (primary.age < 12 && realm && (laws.succession === 'Primogeniture' || laws.succession === 'Partition')) {
+      const realmAtWar = (world.activeWars || []).some(
+        (wr) => wr.attackerRealmId === realm.id || wr.defenderRealmId === realm.id
+      );
+      const realmBankrupt =
+        (realm.treasury ?? 0) < 25 || (realm.budget?.bankruptcyUntilYear ?? 0) >= world.currentYear;
+      if (realmAtWar || realmBankrupt || (isMonarch && primary.age < 8)) {
+        const adultKinsman = world.characters
+          .filter(
+            (c) =>
+              c.isAlive &&
+              !c.isMonk &&
+              !c.isBanished &&
+              !c.isImprisoned &&
+              c.id !== ruler.id &&
+              c.id !== primary.id &&
+              c.realmId === realm.id &&
+              c.houseName === ruler.houseName &&
+              c.age >= 18 &&
+              (laws.gender !== 'Agnatic' || c.gender === 'male')
+          )
+          .sort((a, b) => {
+            const scoreA = (a.baseDiplomacy || 8) + (a.baseMartial || 8) + Math.min(35, a.age) * 0.5;
+            const scoreB = (b.baseDiplomacy || 8) + (b.baseMartial || 8) + Math.min(35, b.age) * 0.5;
+            return scoreB - scoreA;
+          })[0];
+
+        if (adultKinsman) {
+          const bypassedMinor = primary;
+          if (!bypassedMinor.claims) bypassedMinor.claims = [];
+          for (const h of holdings.slice(0, 1)) {
+            if (!bypassedMinor.claims.some((cl) => cl.holdingId === h.id)) {
+              bypassedMinor.claims.push({
+                holdingId: h.id,
+                claimantId: bypassedMinor.id,
+                isPressed: true,
+                isStrong: false,
+                isAncestral: true,
+                originHouse: bypassedMinor.houseName,
+              });
+            }
+          }
+          primary = adultKinsman;
+          events.push({
+            id: generateUniqueId('hist_pragmatic_succ'),
+            year: world.currentYear,
+            title: `Pragmatic Council Succession in ${realm.name}: ${adultKinsman.name} Elevated`,
+            category: 'Coronation',
+            description: `Facing ${realmAtWar ? 'active war' : realmBankrupt ? 'crown insolvency' : 'an infant minority'}, the realm council invoked Pragmatic Seniority, passing over young ${bypassedMinor.name} (age ${bypassedMinor.age}) to crown seasoned kinsman ${adultKinsman.name} (age ${adultKinsman.age}).`,
+            primaryActorId: adultKinsman.id,
+            secondaryActorId: bypassedMinor.id,
+            realmId: realm.id,
+          });
+        }
+      }
     }
 
     const isCrossBorderHeir =
@@ -6939,7 +8797,12 @@ export class PlayerActionEngine {
     return { success: true, summary: `Declared rivalry with ${target.name} (-45 opinion).` };
   }
 
-  static arrangeMarriage(charA: Character, charB: Character, world: WorldState): { success: boolean; summary: string } {
+  static arrangeMarriage(
+    charA: Character,
+    charB: Character,
+    world: WorldState,
+    options?: { marriageType?: 'Patrilineal' | 'Matrilineal' }
+  ): { success: boolean; summary: string } {
     const legality = checkMarriageLegality(charA, charB, world);
     if (!legality.allowed) {
       return { success: false, summary: legality.reason || 'Marriage prohibited by Crown Law.' };
@@ -6966,13 +8829,28 @@ export class PlayerActionEngine {
     charB.spouseId = charA.id;
     charA.marriageYear = world.currentYear;
     charB.marriageYear = world.currentYear;
-    const mType: Character['marriageType'] = legality.isBloodRelative
-      ? 'Consanguineous'
-      : legality.isRoyalMatch
-      ? 'Royal Union'
-      : prospect.candidateHouse.influenceScore > prospect.suitorHouse.influenceScore + 18 && charB.gender === 'female'
-      ? 'Matrilineal'
-      : 'Patrilineal';
+    const isFemalePrimary = (ch: Character, partner: Character): boolean =>
+      ch.gender === 'female' &&
+      (ch.role === 'Monarch' ||
+        ch.role === 'Crown Heir' ||
+        ch.role === 'Heir' ||
+        (['Emperor', 'King', 'Duke', 'Count'].includes(ch.titleTier || '') &&
+          !['Emperor', 'King', 'Duke'].includes(partner.titleTier || '')));
+    let mType: Character['marriageType'];
+    if (options?.marriageType === 'Matrilineal' || options?.marriageType === 'Patrilineal') {
+      mType = options.marriageType;
+    } else if (isFemalePrimary(charA, charB) || isFemalePrimary(charB, charA)) {
+      mType = 'Matrilineal';
+    } else if (legality.isBloodRelative) {
+      mType = 'Consanguineous';
+    } else if (legality.isRoyalMatch && !['Commoner', 'Baron'].includes(charA.titleTier || '') && !['Commoner', 'Baron'].includes(charB.titleTier || '')) {
+      mType = 'Royal Union';
+    } else {
+      mType =
+        prospect.candidateHouse.influenceScore > prospect.suitorHouse.influenceScore + 18 && charB.gender === 'female'
+          ? 'Matrilineal'
+          : 'Patrilineal';
+    }
     charA.marriageType = mType;
     charB.marriageType = mType;
 
@@ -7064,6 +8942,25 @@ export class PlayerActionEngine {
       allianceNote += ` (${legality.kinship} Union)`;
     }
 
+    recordCharacterMemory(charA, {
+      year: world.currentYear,
+      type: 'joy',
+      label: `Wedded ${charB.name}`,
+      detail: `Wedded ${formatCharacterWithHouseSafe(charB.name, charB.houseName)}${allianceNote}.`,
+      otherCharacterId: charB.id,
+      otherCharacterName: charB.name,
+      opinionDelta: opGain,
+    });
+    recordCharacterMemory(charB, {
+      year: world.currentYear,
+      type: 'joy',
+      label: `Wedded ${charA.name}`,
+      detail: `Wedded ${formatCharacterWithHouseSafe(charA.name, charA.houseName)}${allianceNote}.`,
+      otherCharacterId: charA.id,
+      otherCharacterName: charA.name,
+      opinionDelta: opGain,
+    });
+
     // Cross-border intermarriage creates hereditary dynastic claims & succession entanglements
     if (charA.realmId !== charB.realmId) {
       const relBoost = Math.round(22 + Math.max(prospect.suitorHouse.negotiatingPower, prospect.candidateHouse.negotiatingPower) * 0.5);
@@ -7098,13 +8995,21 @@ export class PlayerActionEngine {
         prospect.candidateHouse.influenceScore >= 55;
       const allianceRelThreshold =
         prospect.suitorHouse.influenceScore >= 60 || prospect.candidateHouse.influenceScore >= 60 ? 15 : 26;
+      const realmAObj = world.realms.find((r) => r.id === charA.realmId);
+      const realmBObj = world.realms.find((r) => r.id === charB.realmId);
+      const canExpandAllies =
+        (realmAObj?.alliedRealmIds?.length || 0) < RealmDiplomacyEngine.getMaxAlliancesForRealm(charA.realmId, world) &&
+        (realmBObj?.alliedRealmIds?.length || 0) < RealmDiplomacyEngine.getMaxAlliancesForRealm(charB.realmId, world);
       if (
         isHighNobleMatch &&
         !isAlliedMatch &&
+        canExpandAllies &&
         RealmDiplomacyEngine.getRealmRelation(charA.realmId, charB.realmId, world) >= allianceRelThreshold
       ) {
-        RealmDiplomacyEngine.forgeAlliance(charA.realmId, charB.realmId, world, true);
-        allianceNote += ' & Inter-State Dynastic Alliance forged!';
+        const res = RealmDiplomacyEngine.forgeAlliance(charA.realmId, charB.realmId, world, true, 'Dynastic Marriage Pact');
+        allianceNote += res.success
+          ? ' & Inter-State Dynastic Marriage Pact forged!'
+          : ' (Cross-Border Dynastic Claims seeded!)';
       } else if (isAlliedMatch) {
         allianceNote += ' (Allied Pact & Succession Ties reinforced!)';
       } else {
@@ -7322,13 +9227,14 @@ export class PlayerActionEngine {
     recipient.loyalty = Math.min(100, (recipient.loyalty ?? 55) + 28);
     monarch.prestige = (monarch.prestige || 100) + 20;
 
+    ensureDynastyOnTitleGrant(recipient, capBurg, world);
     if (!world.history) world.history = [];
     world.history.unshift({
       id: generateUniqueId('hist_grant'),
       year: world.currentYear,
       title: `Fief Granted: ${county.name} to ${recipient.name}`,
       category: 'Dynastic Drama',
-      description: `${monarch.name} invested ${recipient.name} of House ${recipient.houseName} with the hereditary fief of ${county.name}.`,
+      description: `${monarch.name} invested ${formatCharacterWithHouseSafe(recipient.name, recipient.houseName, capBurg?.name)} with the hereditary fief of ${county.name}.`,
       primaryActorId: monarch.id,
       secondaryActorId: recipient.id,
       realmId: monarch.realmId,
@@ -7357,18 +9263,24 @@ export class PlayerActionEngine {
 
     const capBurg = (world.burgs || []).find((b) => b.id === county.capitalBurgId);
     const fiefBase = (capBurg?.name || county.name.replace(/^(Barony of|Crown |County of |Appanage County of )/i, '')).trim();
-    const isMale = Math.random() < 0.82;
-    const maleNames = ['Aldric', 'Beren', 'Cedric', 'Dorian', 'Edric', 'Gareth', 'Hadrian', 'Lothar', 'Marcus', 'Roland', 'Tristan', 'Valen'];
-    const femaleNames = ['Aelina', 'Beatrice', 'Clarissa', 'Eleanor', 'Giselle', 'Helena', 'Isolde', 'Margaery', 'Rowena', 'Seraphina'];
-    const firstName = isMale
-      ? maleNames[Math.floor(Math.random() * maleNames.length)]
-      : femaleNames[Math.floor(Math.random() * femaleNames.length)];
-
-    const existingHouses = new Set((world.characters || []).map((c) => (c.houseName || '').toLowerCase()));
-    let newHouseName = fiefBase.replace(/\s+/g, '');
-    if (existingHouses.has(newHouseName.toLowerCase())) {
-      newHouseName = `${newHouseName}mont`;
-    }
+    const isMale = hasEqualMartialGenderLaw(realm, world) ? Math.random() < 0.55 : Math.random() < 0.85;
+    const existingHouses = new Set(
+      (world.characters || [])
+        .map((c) => sanitizeHouseName(c.houseName).toLowerCase())
+        .filter(Boolean)
+    );
+    const newHouseName = generateCultureAwareHouseName(
+      realm?.culture || capBurg?.culture,
+      existingHouses,
+      fiefBase,
+      `${realm?.id || 'r'}_${county.id}_${world.currentYear}_${world.characters?.length || 0}`
+    );
+    const firstName = generateCultureAwareFirstName(
+      realm?.culture || capBurg?.culture,
+      isMale ? 'Male' : 'Female',
+      undefined,
+      `${newHouseName}_${county.id}_${world.currentYear}`
+    );
 
     const usedSigs = new Set<string>();
     for (const ch of world.characters || []) {
@@ -7434,7 +9346,8 @@ export class PlayerActionEngine {
       loyalty: 86,
       ambition: `Establish House ${newHouseName} as a steadfast pillar of the realm`,
       tragicFlaw: 'Eagerness to prove noble worth',
-      darkSecret: 'Humble origins before royal ennoblement',
+      darkSecret: 'None',
+      darkSecretRevealed: false,
       sacredOath: `Serve the Crown of ${realm?.name || 'the Realm'} faithfully`,
       knownSecrets: [],
       hooksHeld: [],
@@ -7446,6 +9359,7 @@ export class PlayerActionEngine {
       crimes: [],
     };
 
+    ensureCharacterPassions(newLord);
     world.characters.push(newLord);
     county.rulerId = newLord.id;
     county.coatOfArms = cloneCoatOfArmsData(newArms);
@@ -7487,39 +9401,51 @@ export class PlayerActionEngine {
 // 13. WORLD INITIALIZATION & MONTHLY STEP
 // ============================================
 
-export function ensureV17WorldInitialized(world: WorldState): WorldState {
+export function ensureV17WorldInitialized(
+  world: WorldState,
+  options?: { forceRecalc?: boolean }
+): WorldState {
   if (world.provinces && world.holdings && world.realmLaws) {
     ensureGovernanceInitialized(world);
-    cleanupDeceasedAndEnsureSuccessors(world);
-    recalculateAllGravitas(world);
-    recalculateCharacterRelationships(world);
-    const cy = world.currentYear || 1042;
-    for (const c of world.characters || []) {
-      const refYear = c.deathYear ?? cy;
-      if (c.birthYear === undefined) {
-        c.birthYear = refYear - c.age;
-      }
-      if (
-        c.investitureYear === undefined &&
-        c.age >= 16 &&
-        c.role !== 'Child' &&
-        c.role !== 'Cadet Prince' &&
-        c.role !== 'Cadet Princess' &&
-        c.role !== 'Noble Scion' &&
-        c.role !== 'Disinherited Bastard'
-      ) {
-        c.investitureYear = Math.min(refYear, c.birthYear + Math.max(16, Math.floor(c.age * 0.55)));
-      }
-      if (c.spouseId && c.marriageYear === undefined) {
-        c.marriageYear = Math.min(refYear, c.birthYear + Math.max(16, Math.floor(c.age * 0.67)));
-      }
-    }
     TradeNodeEngine.ensureTradeNodesInitialized(world);
     EstatesEngine.ensureEstatesInitialized(world);
     AggressiveExpansionEngine.ensureAE(world);
-    const hasAncestralClaims = (world.characters || []).some((c) => (c.claims || []).some((cl) => cl.isAncestral));
-    if (!hasAncestralClaims && world.holdings && world.holdings.length > 0) {
-      seedBeginningHouseAncestralClaims(world);
+    const needsFirstRecalc =
+      options?.forceRecalc ||
+      !world.governanceHealth ||
+      !world.tradeNodes ||
+      !world.estatesByRealm ||
+      !world.aggressiveExpansion;
+    if (needsFirstRecalc) {
+      cleanupDeceasedAndEnsureSuccessors(world);
+      const initIdx = buildWorldIndex(world);
+      recalculateAllGravitas(world, initIdx);
+      recalculateCharacterRelationships(world, initIdx);
+      const cy = world.currentYear || 1042;
+      for (const c of world.characters || []) {
+        const refYear = c.deathYear ?? cy;
+        if (c.birthYear === undefined) {
+          c.birthYear = refYear - c.age;
+        }
+        if (
+          c.investitureYear === undefined &&
+          c.age >= 16 &&
+          c.role !== 'Child' &&
+          c.role !== 'Cadet Prince' &&
+          c.role !== 'Cadet Princess' &&
+          c.role !== 'Noble Scion' &&
+          c.role !== 'Disinherited Bastard'
+        ) {
+          c.investitureYear = Math.min(refYear, c.birthYear + Math.max(16, Math.floor(c.age * 0.55)));
+        }
+        if (c.spouseId && c.marriageYear === undefined) {
+          c.marriageYear = Math.min(refYear, c.birthYear + Math.max(16, Math.floor(c.age * 0.67)));
+        }
+      }
+      const hasAncestralClaims = (world.characters || []).some((c) => (c.claims || []).some((cl) => cl.isAncestral));
+      if (!hasAncestralClaims && world.holdings && world.holdings.length > 0) {
+        seedBeginningHouseAncestralClaims(world);
+      }
     }
     return world;
   }
@@ -7529,6 +9455,10 @@ export function ensureV17WorldInitialized(world: WorldState): WorldState {
   w.rivers = world.rivers;
   w.month = w.month || 1;
   w.currentYear = w.currentYear || 1042;
+  if (!w.currentSeason) {
+    const m0 = ((Math.max(1, w.month) - 1) % 12);
+    w.currentSeason = m0 < 3 ? 'Spring' : m0 < 6 ? 'Summer' : m0 < 9 ? 'Autumn' : 'Winter';
+  }
   w.hegemony = w.hegemony || 1.15;
   w.realmState = w.realmState || 'Balanced Feudalism';
   w.lockedDownProvinces = w.lockedDownProvinces || [];
@@ -7583,6 +9513,7 @@ export function ensureV17WorldInitialized(world: WorldState): WorldState {
   }
 
   for (const burg of (w.burgs || [])) {
+    ensureBurgTaverns(burg, w);
     const estateType: EstateType =
       burg.type === 'Border Fortress' || burg.type === 'Capital Citadel'
         ? 'Castle'
@@ -7768,11 +9699,21 @@ export function ensureV17WorldInitialized(world: WorldState): WorldState {
 
 export function advanceV17GrandStrategyStep(
   world: WorldState,
-  options?: { skipCaravanProgress?: boolean; monthsDelta?: number }
+  options?: {
+    skipCaravanProgress?: boolean;
+    monthsDelta?: number;
+    skipInit?: boolean;
+    skipPostCleanup?: boolean;
+    skipAIAutonomy?: boolean;
+    skipAutonomousJustice?: boolean;
+    skipEconomySettlement?: boolean;
+  }
 ): WorldState {
-  const w = ensureV17WorldInitialized(world);
+  const w = options?.skipInit ? world : ensureV17WorldInitialized(world);
   const monthsDelta = Math.max(1, options?.monthsDelta || 1);
   w.month = (w.month || 0) + monthsDelta;
+
+  const idx = buildWorldIndex(w);
 
   // 1. Geography & Spatial Travel
   GeographyAndTravelEngine.step(w, monthsDelta);
@@ -7781,57 +9722,271 @@ export function advanceV17GrandStrategyStep(
   CarryingCapacityEngine.updateAllBurgs(w);
 
   // 3. Dynamic Flow Economy & Caravans (settle/remove arrivals first, then spawn if conditions met)
-  FlowEconomyEngine.stepFlowCaravans(w, !!options?.skipCaravanProgress);
+  FlowEconomyEngine.stepFlowCaravans(w, !!options?.skipCaravanProgress, idx.charById);
   FlowEconomyEngine.spawnFlowCaravans(w, 6, false);
 
-  // 4. Debt Leverage, Overdue Loans & Defaults
-  processDebtLeverageAndDefaults(w, monthsDelta);
-
-  // 5. Plague & Quarantines
+  // 4. Plague & Quarantines
   PlagueEngine.step(w, monthsDelta);
 
-  // 6. Marching Armies, Pitched Clashes, Sieges & Active War Resolution
+  // 5. Marching Armies, Pitched Clashes, Sieges & Active War Resolution
   ClaimAndWarEngine.stepArmies(w, monthsDelta);
   SiegeAndPeaceEngine.step(w, monthsDelta);
   ClaimAndWarEngine.advanceWarsMonthly(w, monthsDelta);
   RealmDiplomacyEngine.stepAI(w);
+  stepSecededRealmAmbition(w, idx);
 
-  // 7. Lust, Dynasty, Pregnancies, AI Marriages & Solvent Peacetime Reinforcement
-  for (const c of w.characters) {
-    if (c.isAlive) {
-      LustAndDynastyEngine.process(c, w, monthsDelta);
+  // 6. Lust, Dynasty, Tavern Fellowship, AI Marriages & Solvent Peacetime Reinforcement
+  for (const c of idx.livingChars) {
+    LustAndDynastyEngine.process(c, w, monthsDelta);
+    stepCharacterTavernSocialMonthly(c, w, idx);
+  }
+
+  // Proactive Noble Marriage Drive:
+  // 1) ALL single Landed Nobles (Monarchs, Dukes, Counts, Barons, fief-holders) actively try to wed unless hindered by a trait.
+  // 2) Unlanded noble scions & offspring pursue dynastic matches with remaining peers.
+  const hasLivingSpouseChar = (ch: Character) => {
+    if (!ch.spouseId) return false;
+    const sp = idx.charById.get(ch.spouseId);
+    return Boolean(sp && sp.isAlive !== false);
+  };
+  const hasLivingHeirChar = (ch: Character) => {
+    if (!ch.heirId) return false;
+    const hr = idx.charById.get(ch.heirId);
+    return Boolean(hr && hr.isAlive !== false);
+  };
+
+  const tierScore: Record<string, number> = {
+    Emperor: 65,
+    King: 55,
+    Duke: 38,
+    Count: 25,
+    Baron: 14,
+    Mayor: 10,
+  };
+  const wedThisStep = new Set<string>();
+
+  const allSingleNobles = idx.livingChars.filter((c) => {
+    if (hasLivingSpouseChar(c)) return false;
+    if (c.isMonk || c.isImprisoned || c.isBanished) return false;
+    if (c.age < 18 || c.titleTier === 'Commoner') return false;
+    const landed = isLandedNobleCharacter(c, w, idx);
+    if (landed ? c.age > 68 : c.age > 48) return false;
+    return !evaluateMarriageHindrance(c).hindered;
+  });
+
+  // Pass 1: Dedicated Landed Noble Marriage Drive (every unhindered single landed noble attempts to wed)
+  const landedSingleSuitors = allSingleNobles
+    .filter((c) => isLandedNobleCharacter(c, w, idx))
+    .sort((a, b) => {
+      const aNoHeir = hasLivingHeirChar(a) ? 0 : 30;
+      const bNoHeir = hasLivingHeirChar(b) ? 0 : 30;
+      return (
+        (tierScore[b.titleTier || 'Baron'] || 10) + bNoHeir -
+        ((tierScore[a.titleTier || 'Baron'] || 10) + aNoHeir)
+      );
+    });
+
+  const tryArrangeFromPool = (suitor: Character, isLandedSuitor: boolean): boolean => {
+    if (wedThisStep.has(suitor.id) || hasLivingSpouseChar(suitor)) return false;
+    const hindrance = evaluateMarriageHindrance(suitor);
+    if (hindrance.hindered) return false;
+
+    const suitorTraits = collectAllCharacterTraits(suitor);
+    const suitorDynastyWeight = computeAIStrategyWeight(suitorTraits, 'ROMANCE_AND_DYNASTY');
+    const needsHeir = isLandedSuitor && !hasLivingHeirChar(suitor);
+    const eagerness = isLandedSuitor
+      ? (needsHeir
+          ? Math.max(0.75, Math.min(1.0, 0.98 * hindrance.eagernessMultiplier))
+          : Math.max(0.65, Math.min(1.0, 0.94 * hindrance.eagernessMultiplier)))
+      : Math.min(0.85, 0.48 * suitorDynastyWeight * hindrance.eagernessMultiplier);
+    if (Math.random() > eagerness) return false;
+
+    const isAmbitiousSuitor = suitorTraits.includes('Ambitious') || suitorTraits.includes('Greedy');
+    const legalityCache = new Map<string, ReturnType<typeof checkMarriageLegality>>();
+    const strictAgeCandidates = allSingleNobles.filter((b) => {
+      if (b.id === suitor.id || wedThisStep.has(b.id) || hasLivingSpouseChar(b)) return false;
+      if (b.gender === suitor.gender) return false;
+      const gap = Math.abs((suitor.age || 22) - (b.age || 22));
+      const minA = Math.min(suitor.age || 22, b.age || 22);
+      const maxA = Math.max(suitor.age || 22, b.age || 22);
+      if (gap > 18 || (minA <= 25 && maxA >= 42)) return false;
+      if (b.realmId !== suitor.realmId && RealmDiplomacyEngine.areRealmsEnemies(suitor.realmId, b.realmId, w)) {
+        return false;
+      }
+      const leg = checkMarriageLegality(suitor, b, w, idx.charById);
+      if (!leg.allowed) return false;
+      const prospectEval = evaluateMarriageProspect(suitor, b, w);
+      if (!prospectEval.accepted) return false;
+      legalityCache.set(b.id, leg);
+      return true;
+    });
+    const candidates = strictAgeCandidates;
+
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => {
+        const legA = legalityCache.get(a.id)!;
+        const legB = legalityCache.get(b.id)!;
+        const fertBonusA = needsHeir && a.gender === 'female' ? (a.age <= 36 ? 26 : a.age <= 42 ? 12 : -25) : 0;
+        const fertBonusB = needsHeir && b.gender === 'female' ? (b.age <= 36 ? 26 : b.age <= 42 ? 12 : -25) : 0;
+        const ageDiffPenA = Math.abs((suitor.age || 22) - (a.age || 22)) * 0.8;
+        const ageDiffPenB = Math.abs((suitor.age || 22) - (b.age || 22)) * 0.8;
+        const rankScoreA =
+          (tierScore[a.titleTier || 'Baron'] || 10) * (isAmbitiousSuitor ? 1.8 : 1.0) +
+          (a.prestige || 0) * 0.015 +
+          (legA.isRoyalMatch ? 22 : 0) +
+          (legA.isForeign ? 14 : 8) -
+          (legA.isCloseKin ? 16 : 0) -
+          ageDiffPenA +
+          fertBonusA;
+        const rankScoreB =
+          (tierScore[b.titleTier || 'Baron'] || 10) * (isAmbitiousSuitor ? 1.8 : 1.0) +
+          (b.prestige || 0) * 0.015 +
+          (legB.isRoyalMatch ? 22 : 0) +
+          (legB.isForeign ? 14 : 8) -
+          (legB.isCloseKin ? 16 : 0) -
+          ageDiffPenB +
+          fertBonusB;
+        return rankScoreB - rankScoreA;
+      });
+      const topLimit = Math.min(5, candidates.length);
+      for (let idxCand = 0; idxCand < topLimit; idxCand++) {
+        const partner = candidates[idxCand];
+        const preferMatri =
+          (suitor.gender === 'female' &&
+            (isLandedSuitor || suitor.role === 'Monarch' || suitor.role === 'Crown Heir' || suitor.role === 'Heir') &&
+            partner.role !== 'Monarch' &&
+            !['Emperor', 'King'].includes(partner.titleTier || '')) ||
+          (partner.gender === 'female' &&
+            (partner.role === 'Monarch' || partner.role === 'Crown Heir' || partner.role === 'Heir') &&
+            suitor.role !== 'Monarch' &&
+            !['Emperor', 'King'].includes(suitor.titleTier || ''));
+        const res = PlayerActionEngine.arrangeMarriage(
+          suitor,
+          partner,
+          w,
+          preferMatri ? { marriageType: 'Matrilineal' } : undefined
+        );
+        if (res.success) {
+          wedThisStep.add(suitor.id);
+          wedThisStep.add(partner.id);
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  for (const landedLord of landedSingleSuitors) {
+    if (tryArrangeFromPool(landedLord, true)) continue;
+    if (wedThisStep.has(landedLord.id) || hasLivingSpouseChar(landedLord)) continue;
+
+    // Fallback Court Matchmaking: if an unhindered landed noble still has no willing peer in the pool,
+    // introduce an eligible minor gentleborn match from a loyal vassal house in their realm
+    const hind = evaluateMarriageHindrance(landedLord);
+    if (!hind.hindered && hind.eagernessMultiplier >= 0.55) {
+      const suitorRealm = idx.realmById.get(landedLord.realmId) || w.realms?.[0];
+      if (!suitorRealm) continue;
+      const partnerMale = landedLord.gender === 'female';
+      const needsHeir = !hasLivingHeirChar(landedLord);
+      const minAllowedAge = Math.max(18, landedLord.age - 15);
+      const maxAllowedAge = Math.min(48, landedLord.age + 15);
+      const rawPartnerAge =
+        !partnerMale && needsHeir
+          ? 19 + Math.floor(Math.random() * 11)
+          : landedLord.age + Math.floor(Math.random() * 9) - 4;
+      const partnerAge = Math.max(minAllowedAge, Math.min(maxAllowedAge, rawPartnerAge));
+      const matchPrng = new PRNG(`${w.settings?.seed || 'match'}_${landedLord.id}_${w.currentYear}_${w.characters.length}`);
+      const reg = new WorldNameRegistry(matchPrng);
+      const usedHouses = new Set<string>([(landedLord.houseName || '').toLowerCase()]);
+      const existingPeerHouse = (w.characters || []).find(
+        (c) =>
+          c.isAlive &&
+          c.realmId === suitorRealm.id &&
+          c.isNobleHouse !== false &&
+          c.houseName &&
+          c.houseName.trim().length > 0 &&
+          c.houseName !== landedLord.houseName &&
+          !c.houseName.startsWith('Guildhouse') &&
+          !c.houseName.startsWith('Syndicate')
+      );
+      const pHouse = existingPeerHouse?.houseName || reg.nextHouseName(suitorRealm.culture, usedHouses);
+      const pFirst = reg.nextFirstName(suitorRealm.culture, partnerMale ? 'Male' : 'Female', pHouse);
+      const pTier: TitleTier = landedLord.titleTier === 'King' || landedLord.titleTier === 'Emperor' ? 'Count' : 'Baron';
+      const pTraits = partnerMale ? ['Diligent', 'Brave', 'Trusting'] : ['Kind', 'Diligent', 'Gregarious'];
+      const debutanteArms =
+        existingPeerHouse?.coatOfArms
+          ? cloneCoatOfArmsData(existingPeerHouse.coatOfArms)
+          : generateNobleArms(`${suitorRealm.id}_House_${pHouse}_${w.currentYear}`);
+      const debutante: Character = {
+        id: generateUniqueId('char_match'),
+        name: `${pFirst} of House ${pHouse}`,
+        houseName: pHouse,
+        houseMotto: existingPeerHouse?.houseMotto || 'Faith, Hearth & Fealty',
+        title: partnerMale ? `Lord of House ${pHouse}` : `Lady of House ${pHouse}`,
+        role: 'Noble Scion',
+        titleTier: pTier,
+        gender: partnerMale ? 'male' : 'female',
+        age: partnerAge,
+        birthYear: (w.currentYear || 1042) - partnerAge,
+        investitureYear: w.currentYear || 1042,
+        isAlive: true,
+        realmId: suitorRealm.id,
+        countyId: landedLord.countyId,
+        provinceId: landedLord.provinceId,
+        liegeId: landedLord.id,
+        knownFatherId: existingPeerHouse?.knownFatherId || existingPeerHouse?.id,
+        baseDiplomacy: 10 + Math.floor(Math.random() * 4),
+        baseMartial: 9 + Math.floor(Math.random() * 4),
+        baseStewardship: 10 + Math.floor(Math.random() * 4),
+        baseIntrigue: 8 + Math.floor(Math.random() * 4),
+        baseLearning: 10 + Math.floor(Math.random() * 4),
+        baseProwess: 8 + Math.floor(Math.random() * 4),
+        personalityTraits: pTraits,
+        v17Traits: pTraits,
+        congenitalTraits: [],
+        physicalHealthTraits: [],
+        commanderTraits: [],
+        lifestyleTraits: [],
+        aiArchetype: 'Honorable Paragon',
+        stress: 5,
+        stressLevel: 0,
+        dread: 5,
+        prestige: 95,
+        piety: 60,
+        treasury: 35,
+        menAtArms: 0,
+        ambition: 'Secure a noble alliance and uphold the house',
+        tragicFlaw: 'Untested at high court',
+        darkSecret: 'None',
+        darkSecretRevealed: false,
+        sacredOath: 'Serve my spouse and house faithfully',
+        knownSecrets: [],
+        hooksHeld: [],
+        hooksOnMe: [],
+        opinions: { [landedLord.id]: 30 },
+        isNobleHouse: true,
+        hasPersonalBanner: false,
+        coatOfArms: debutanteArms,
+      };
+      w.characters.push(debutante);
+      idx.charById.set(debutante.id, debutante);
+      const res = PlayerActionEngine.arrangeMarriage(
+        landedLord,
+        debutante,
+        w,
+        landedLord.gender === 'female' ? { marriageType: 'Matrilineal' } : undefined
+      );
+      if (res.success) {
+        wedThisStep.add(landedLord.id);
+        wedThisStep.add(debutante.id);
+      }
     }
   }
 
-  // Proactive Noble House Marriage Alliances: Houses strive to wed eligible offspring aged 18+
-  // Permitted with blood relatives, domestic nobles, foreign nobles, and royal houses unless restricted by law
-  const hasLivingSpouseChar = (ch: Character) =>
-    Boolean(ch.spouseId && w.characters.some((x) => x.id === ch.spouseId && x.isAlive !== false));
-  const eligibleSingles = w.characters.filter(
-    (c) =>
-      c.isAlive &&
-      !hasLivingSpouseChar(c) &&
-      !c.isMonk &&
-      !c.isImprisoned &&
-      c.age >= 18 &&
-      c.age <= 48 &&
-      c.titleTier !== 'Commoner' &&
-      !collectAllCharacterTraits(c).includes('Celibate')
-  );
-  if (eligibleSingles.length >= 2) {
-    const tierScore: Record<string, number> = {
-      Emperor: 65,
-      King: 55,
-      Duke: 38,
-      Count: 25,
-      Baron: 14,
-      Mayor: 10,
-    };
-    const wedThisStep = new Set<string>();
-    const maxAttempts = Math.min(4, Math.floor(eligibleSingles.length / 2));
-
-    // Prioritize unmarried house offspring (18-32), heirs, and high nobles seeking alliances
-    const prioritizedSuitors = [...eligibleSingles].sort((a, b) => {
+  // Pass 2: Remaining Unlanded Noble Offspring & Courtiers
+  const unlandedSuitors = allSingleNobles
+    .filter((c) => !wedThisStep.has(c.id) && !isLandedNobleCharacter(c, w, idx) && c.age <= 45)
+    .sort((a, b) => {
       const aOffspringBoost = (a.knownFatherId || a.motherId) && a.age <= 32 ? 25 : 0;
       const bOffspringBoost = (b.knownFatherId || b.motherId) && b.age <= 32 ? 25 : 0;
       const aScore = (tierScore[a.titleTier || 'Baron'] || 10) + aOffspringBoost + Math.random() * 18;
@@ -7839,70 +9994,27 @@ export function advanceV17GrandStrategyStep(
       return bScore - aScore;
     });
 
-    let marriagesForged = 0;
-    for (const suitor of prioritizedSuitors) {
-      if (marriagesForged >= maxAttempts) break;
-      if (wedThisStep.has(suitor.id) || hasLivingSpouseChar(suitor)) continue;
-
-      const suitorTraits = collectAllCharacterTraits(suitor);
-      const suitorDynastyWeight = computeAIStrategyWeight(suitorTraits, 'ROMANCE_AND_DYNASTY');
-      const marriageEagerness = Math.min(0.85, 0.48 * suitorDynastyWeight);
-      if (Math.random() > marriageEagerness) continue;
-
-      const isAmbitiousSuitor = suitorTraits.includes('Ambitious') || suitorTraits.includes('Greedy');
-      const candidates = eligibleSingles.filter((b) => {
-        if (b.id === suitor.id || wedThisStep.has(b.id) || hasLivingSpouseChar(b)) return false;
-        if (b.gender === suitor.gender) return false;
-        if (b.realmId !== suitor.realmId && RealmDiplomacyEngine.areRealmsEnemies(suitor.realmId, b.realmId, w)) {
-          return false;
-        }
-        return checkMarriageLegality(suitor, b, w).allowed;
-      });
-
-      if (candidates.length > 0) {
-        candidates.sort((a, b) => {
-          const legA = checkMarriageLegality(suitor, a, w);
-          const legB = checkMarriageLegality(suitor, b, w);
-          const rankScoreA =
-            (tierScore[a.titleTier || 'Baron'] || 10) * (isAmbitiousSuitor ? 1.8 : 1.0) +
-            (a.prestige || 0) * 0.015 +
-            (legA.isRoyalMatch ? 22 : 0) +
-            (legA.isForeign ? 14 : 8) -
-            (legA.isCloseKin ? 16 : 0);
-          const rankScoreB =
-            (tierScore[b.titleTier || 'Baron'] || 10) * (isAmbitiousSuitor ? 1.8 : 1.0) +
-            (b.prestige || 0) * 0.015 +
-            (legB.isRoyalMatch ? 22 : 0) +
-            (legB.isForeign ? 14 : 8) -
-            (legB.isCloseKin ? 16 : 0);
-          return rankScoreB - rankScoreA;
-        });
-        const topPool = candidates.slice(0, Math.min(4, candidates.length));
-        const partner = topPool[Math.floor(Math.random() * topPool.length)];
-        if (partner) {
-          const res = PlayerActionEngine.arrangeMarriage(suitor, partner, w);
-          if (res.success) {
-            wedThisStep.add(suitor.id);
-            wedThisStep.add(partner.id);
-            marriagesForged++;
-          }
-        }
-      }
+  const maxUnlandedAttempts = Math.min(6, Math.floor(unlandedSuitors.length / 2));
+  let unlandedForged = 0;
+  for (const suitor of unlandedSuitors) {
+    if (unlandedForged >= maxUnlandedAttempts) break;
+    if (tryArrangeFromPool(suitor, false)) {
+      unlandedForged++;
     }
   }
 
   // Solvent peacetime Men-at-Arms reinforcement toward feudal standing ceiling
+  const sharedStandingIdx = { burgsByOwner: idx.burgsByOwner, childrenByLiege: idx.vassalsByLiege };
   const atWarLeaderIds = new Set<string>();
   for (const war of w.activeWars || []) {
     atWarLeaderIds.add(war.attackerLeaderId);
     atWarLeaderIds.add(war.defenderLeaderId);
   }
-  for (const c of w.characters) {
-    if (!c.isAlive) continue;
-    const cRealm = w.realms.find((r) => r.rulerId === c.id);
+  for (const c of idx.livingChars) {
+    const cRealm = idx.realmByRulerId.get(c.id);
     const availGold = cRealm?.treasury !== undefined ? cRealm.treasury : (c.treasury || 0);
     if (!c.isImprisoned && availGold >= 80 && !atWarLeaderIds.has(c.id)) {
-      const cap = calculateCharacterFeudalStanding(c, w).menAtArms;
+      const cap = calculateCharacterFeudalStanding(c, w, sharedStandingIdx).menAtArms;
       const cur = c.menAtArms ?? cap;
       if (cur < cap) {
         const gain = Math.max(1, Math.ceil(cap * 0.1 * Math.min(3, monthsDelta)));
@@ -7911,15 +10023,34 @@ export function advanceV17GrandStrategyStep(
     }
   }
 
-  // 8. Autonomous AI Brain (Embezzlement, Factions, Ransoms, Wars)
-  for (const c of w.characters) {
-    if (c.isAlive) {
-      AutonomousAIBrain.act(c, w);
+  // 7. Autonomous AI Brain (Embezzlement, Factions, Ransoms, Wars)
+  const aiHouseCache = new Map<string, ReturnType<typeof computeHouseProfile>>();
+  const exclaveByProvId = new Map<string, Province>();
+  const exclaveProvsByCharId = new Map<string, Province[]>();
+  for (const p of w.provinces || []) {
+    if (p.isExclave) exclaveByProvId.set(p.id, p);
+  }
+  if (exclaveByProvId.size > 0) {
+    for (const h of w.holdings || []) {
+      const ep = exclaveByProvId.get(h.provinceId);
+      if (ep && h.ownerId) {
+        let arr = exclaveProvsByCharId.get(h.ownerId);
+        if (!arr) {
+          arr = [ep];
+          exclaveProvsByCharId.set(h.ownerId, arr);
+        } else if (!arr.includes(ep)) {
+          arr.push(ep);
+        }
+      }
     }
   }
+  for (const c of idx.livingChars) {
+    AutonomousAIBrain.act(c, w, idx, aiHouseCache, exclaveProvsByCharId, exclaveByProvId);
+  }
 
-  // 8b. Advance & Resolve ALL Active Plots & Intrigue Schemes Monthly
-  stepActivePlotsAndSchemes(w, monthsDelta);
+  // 8. Advance & Resolve ALL Active Plots & Intrigue Schemes Monthly + Dynamic Secret Revelations
+  stepActivePlotsAndSchemes(w, monthsDelta, idx);
+  maybeRevealCharacterSecretsStep(w, monthsDelta, idx);
 
   // 9. Civil War Resolution (ensure realmState doesn't remain stuck if no active war/faction exists)
   const hasRebelFaction = (w.factions || []).some((f) => f.ultimatumIssued);
@@ -7937,23 +10068,23 @@ export function advanceV17GrandStrategyStep(
 
   // 11. Sovereign Hegemony Check (strictly scoped to disloyal domestic vassals in primary/player realm)
   const primaryRealm =
-    (w.playerRealmId ? w.realms?.find((r) => r.id === w.playerRealmId) : undefined) ||
+    (w.playerRealmId ? idx.realmById.get(w.playerRealmId) : undefined) ||
     w.realms?.[0];
   const primaryMonarchId = primaryRealm?.rulerId || w.monarchId;
   const primaryRealmId = primaryRealm?.id;
-  const charLookup = new Map<string, Character>((w.characters || []).map((c) => [c.id, c]));
   const factionMemberIds = new Set<string>((w.factions || []).flatMap((f) => f.members));
 
-  const crownHoldings = (w.holdings || []).filter((h) => h.ownerId === primaryMonarchId);
-  const crownLevies = crownHoldings.reduce((acc, h) => acc + getHoldingYields(h).levy, 260);
-
+  let crownLevies = 260;
   let disloyalVassalLevies = 0;
   let allDomesticVassalLevies = 0;
   for (const h of w.holdings || []) {
-    if (h.ownerId === primaryMonarchId) continue;
-    const owner = charLookup.get(h.ownerId);
-    if (!owner || (primaryRealmId && owner.realmId !== primaryRealmId)) continue;
     const levy = getHoldingYields(h).levy;
+    if (h.ownerId === primaryMonarchId) {
+      crownLevies += levy;
+      continue;
+    }
+    const owner = idx.charById.get(h.ownerId);
+    if (!owner || (primaryRealmId && owner.realmId !== primaryRealmId)) continue;
     allDomesticVassalLevies += levy;
     const lowLoyalty = (owner.loyalty ?? 58) < 48;
     const hostileOpinion = (owner.opinions?.[primaryMonarchId || ''] ?? 0) < -10;
@@ -7972,9 +10103,12 @@ export function advanceV17GrandStrategyStep(
 
   // 12. Exclave Topology Refresh, Deceased Cleanup, Successor Continuity, Relationships & Gravitas Recalibration
   computeExclaveProvinceIds(w);
-  cleanupDeceasedAndEnsureSuccessors(w);
-  recalculateCharacterRelationships(w);
-  recalculateAllGravitas(w);
+  if (!options?.skipPostCleanup) {
+    cleanupDeceasedAndEnsureSuccessors(w);
+    const postIdx = buildWorldIndex(w);
+    recalculateCharacterRelationships(w, postIdx);
+    recalculateAllGravitas(w, postIdx);
+  }
 
   // 13. Political System Reforms, Anti-Corruption & Crisis Catalyst Windows
   stepGovernanceSystem(w);
@@ -7985,22 +10119,106 @@ export function advanceV17GrandStrategyStep(
   AggressiveExpansionEngine.stepAEAndCoalitions(w, monthsDelta);
   LifestylePerksEngine.stepMonarchLifestyleMonthly(w, monthsDelta);
 
+  // 15. Staggered AI Autonomy Orchestrator (all 9 systems, unless caller runs stepAIAutonomy directly)
+  if (!options?.skipAIAutonomy) {
+    stepAIAutonomy(w, { idx, monthsDelta });
+  }
+
+  // 16. Quarterly Crime Emergence, Cold Cases & Autonomous Court Trials
+  if (!options?.skipAutonomousJustice && (monthsDelta >= 3 || (w.month || 1) % 3 === 1)) {
+    stepAutonomousJustice(w, { idx, onKillCharacter: killCharacter });
+  }
+
+  // 17. Final Debt Leverage, Crown Fisc, Market Clearing & Ledger Close
+  // Runs LAST with a fresh WorldTickIndex so Trade Nodes, AI upgrades, wars, and succession all reconcile identically.
+  if (!options?.skipEconomySettlement) {
+    processDebtLeverageAndDefaults(w, monthsDelta, buildWorldIndex(w));
+  }
+
   return w;
+}
+export function maybeRevealCharacterSecretsStep(
+  w: WorldState,
+  monthsDelta: number = 1,
+  sharedIdx?: WorldTickIndex
+): void {
+  if (!w.characters || w.characters.length === 0) return;
+  const idx = sharedIdx || buildWorldIndex(w);
+  const spymasterByRealm = new Map<string, Character>();
+  for (const ch of idx.livingChars) {
+    if (ch.role === 'Spymaster' && !ch.isImprisoned) {
+      spymasterByRealm.set(ch.realmId, ch);
+    }
+  }
+  const stepScale = Math.max(1, Math.min(12, monthsDelta));
+  for (const char of idx.livingChars) {
+    if (!char.isAlive || !char.darkSecret || char.darkSecret === 'None' || char.darkSecretRevealed) continue;
+    const traits = collectAllCharacterTraits(char);
+    const spymaster = spymasterByRealm.get(char.realmId);
+    const spymasterBonus =
+      spymaster && spymaster.id !== char.id && (spymaster.baseIntrigue || 10) >= 12 ? 0.004 : 0;
+    const leakChancePerMonth = Math.max(
+      0.0005,
+      Math.min(
+        0.018,
+        0.0015 +
+          (traits.includes('Honest') ? 0.0045 : 0) +
+          (traits.includes('Drunkard') || char.stressCopingMechanism === 'Drunkard' ? 0.005 : 0) +
+          (traits.includes('Gregarious') ? 0.002 : 0) +
+          ((char.stressLevel || 0) >= 2 ? 0.003 : 0) +
+          spymasterBonus -
+          (traits.includes('Deceitful') || traits.includes('Elusive Shadow') ? 0.0025 : 0) -
+          (traits.includes('Paranoid') || traits.includes('Shy') ? 0.0015 : 0)
+      )
+    );
+    if (Math.random() < leakChancePerMonth * stepScale) {
+      char.darkSecretRevealed = true;
+      if (!char.knownSecrets) char.knownSecrets = [];
+      if (!char.knownSecrets.includes(char.darkSecret)) {
+        char.knownSecrets.push(char.darkSecret);
+      }
+      char.prestige = Math.max(0, (char.prestige || 0) - 35);
+      if (!w.history) w.history = [];
+      w.history.unshift({
+        id: generateUniqueId('hist_secret_exposed'),
+        year: w.currentYear,
+        title: `Secret Brought to Light: ${char.name}`,
+        category: 'Dynastic Drama',
+        description: `${spymaster && spymaster.id !== char.id ? `Court whispers tracked by ${spymaster.name}` : 'Unsettled rumors'} exposed ${char.name}'s secret: ${char.darkSecret}`,
+        primaryActorId: char.id,
+        secondaryActorId: spymaster?.id !== char.id ? spymaster?.id : undefined,
+        realmId: char.realmId,
+      });
+    }
+  }
 }
 
 /**
  * Advances and resolves ALL active intrigue plots/schemes every month so plots
- * visibly progress during both live Play and multi-year fast-forward.
+ * mature deliberately (~20-45 months), resolve via explicit 2d10 dice checks,
+ * and impose lasting consequences when failed schemes are exposed.
  */
-export function stepActivePlotsAndSchemes(w: WorldState, monthsDelta: number = 1): void {
+export function stepActivePlotsAndSchemes(
+  w: WorldState,
+  monthsDelta: number = 1,
+  sharedIdx?: WorldTickIndex
+): void {
   if (!w.characters || w.characters.length === 0) return;
   if (!w.history) w.history = [];
   const stepMonths = Math.max(1, Math.min(12, monthsDelta));
+  const idx = sharedIdx || buildWorldIndex(w);
 
-  for (const char of [...w.characters]) {
+  const spymasterByRealm = new Map<string, Character>();
+  for (const ch of idx.livingChars) {
+    if (ch.role === 'Spymaster' && !ch.isImprisoned) {
+      spymasterByRealm.set(ch.realmId, ch);
+    }
+  }
+
+  for (const char of idx.livingChars) {
     if (!char.isAlive || !char.activeScheme) continue;
     const scheme = char.activeScheme;
-    const target = w.characters.find((c) => c.id === scheme.targetId);
+    const target = idx.charById.get(scheme.targetId);
 
     // Abort cleanly if target no longer exists or is already dead
     if (!target || !target.isAlive) {
@@ -8008,22 +10226,151 @@ export function stepActivePlotsAndSchemes(w: WorldState, monthsDelta: number = 1
       continue;
     }
 
+    const schemeKind = String(scheme.type || 'Murder').toLowerCase();
+    const isMurder = schemeKind.includes('murder') || schemeKind.includes('assassin') || schemeKind.includes('poison');
+    const isAbduct = schemeKind.includes('abduct') || schemeKind.includes('kidnap');
+    const isSway = schemeKind.includes('sway') || schemeKind.includes('befriend');
+
     const actorIntrigue = getCharacterV17Stat(char, 'INTRIGUE', w);
     const targetIntrigue = getCharacterV17Stat(target, 'INTRIGUE', w);
 
-    // Monthly progress: ~9-18% per month depending on intrigue advantage
-    const baseGain = 8 + Math.floor(actorIntrigue * 0.45) - Math.floor(targetIntrigue * 0.15) + Math.floor(Math.random() * 5);
-    const gain = Math.max(4, Math.min(28, baseGain)) * stepMonths;
-    scheme.progress = Math.min(100, Math.round((scheme.progress || 0) + gain));
+    // Deliberate pace: dangerous conspiracies take ~20-45 months (2-5% progress/month)
+    const rawMonthlyGain = isSway
+      ? 3 + Math.floor(Math.max(0, actorIntrigue - 8) * 0.25) + (Math.random() < 0.5 ? 1 : 0)
+      : 2 + Math.floor(Math.max(0, actorIntrigue - targetIntrigue * 0.5) * 0.22) + (Math.random() < 0.35 ? 1 : 0);
+    const clampedMonthlyGain = Math.max(2, Math.min(isSway ? 6 : 5, rawMonthlyGain));
+    scheme.progress = Math.min(100, Math.round((scheme.progress || 0) + clampedMonthlyGain * stepMonths));
 
     if (scheme.progress < 100) continue;
 
-    const schemeKind = String(scheme.type || 'Murder').toLowerCase();
-    const successChance = Math.max(0.25, Math.min(0.88, 0.52 + (actorIntrigue - targetIntrigue) * 0.025));
-    const succeeded = Math.random() < successChance;
+    const charTraits = collectAllCharacterTraits(char);
+    const isTargetHighRank =
+      target.role === 'Monarch' || target.role === 'Vassal Duke' || target.titleTier === 'King' || target.titleTier === 'Emperor';
+    const targetSpymaster = spymasterByRealm.get(target.realmId);
+    const spymasterGuard = targetSpymaster && targetSpymaster.id !== char.id && targetSpymaster.id !== target.id ? 2 : 0;
 
-    if (schemeKind.includes('murder') || schemeKind.includes('assassin') || schemeKind.includes('poison')) {
+    const actorInf = computeCharacterInfluence(char, w, idx);
+    const targetInf = computeCharacterInfluence(target, w, idx);
+    let courtSecurityBonus = 0;
+    for (const rc of idx.livingByRealm.get(target.realmId) || []) {
+      if (rc.id === char.id || rc.isImprisoned || !rc.statusTrait) continue;
+      const rcMech = getStatusTraitMechanics(rc.statusTrait);
+      if (isMurder && rcMech.liegePoisonDefenseBonus > 0 && target.role === 'Monarch') {
+        courtSecurityBonus += Math.round(rcMech.liegePoisonDefenseBonus / 5);
+      }
+      if (rcMech.hostileSchemeDefenseBonus > 0 && rc.statusTrait === 'High Inquisitor') {
+        courtSecurityBonus += Math.round(rcMech.hostileSchemeDefenseBonus / 5);
+      }
+    }
+
+    const plotMod =
+      Math.floor((actorIntrigue - 10) / 2) +
+      Math.round(actorInf.schemePowerBonus / 4) +
+      (charTraits.includes('Deceitful') || charTraits.includes('Elusive Shadow') || charTraits.includes('Master Schemer') ? 2 : 0) -
+      (charTraits.includes('Honest') ? 3 : 0);
+
+    const dc =
+      14 +
+      Math.floor(Math.max(0, targetIntrigue - 10) / 2) +
+      Math.round(targetInf.schemeDefenseBonus / 5) +
+      courtSecurityBonus +
+      (isTargetHighRank ? 4 : 0) +
+      spymasterGuard +
+      (isMurder ? 5 : isAbduct ? 3 : isSway ? -3 : 0);
+
+    const roll = rollDiceCheck({
+      sides: 10,
+      count: 2,
+      modifier: plotMod,
+      statName: 'Intrigue',
+      dc,
+    });
+    const rollNote = `[${roll.diceLabel}: ${roll.total} vs DC ${roll.dc} · ${roll.tierLabel}]`;
+
+    const globalAssassinationThrottled =
+      isMurder &&
+      isTargetHighRank &&
+      w.lastGlobalAssassinationYear !== undefined &&
+      w.currentYear - w.lastGlobalAssassinationYear < 2;
+
+    const succeeded =
+      !globalAssassinationThrottled &&
+      (isSway
+        ? roll.tier === 'success' || roll.tier === 'critical_success' || roll.tier === 'partial'
+        : roll.tier === 'success' || roll.tier === 'critical_success');
+
+    const applyPlotFailureConsequences = (severity: 'severe' | 'moderate') => {
+      const exposed =
+        roll.tier === 'failure' ||
+        roll.tier === 'critical_failure' ||
+        Math.random() < (severity === 'severe' ? 0.65 : 0.45);
+      if (!exposed) return false;
+
+      if (!char.opinions) char.opinions = {};
+      if (!target.opinions) target.opinions = {};
+      char.opinions[target.id] = -90;
+      target.opinions[char.id] = -100;
+      if (severity === 'severe') {
+        char.rivalId = target.id;
+        target.rivalId = char.id;
+      }
+
+      if (!target.grudges) target.grudges = [];
+      target.grudges.push({
+        reason: severity === 'severe' ? `Plotted my assassination/abduction (${char.name})` : `Discovered hostile scheme (${scheme.type})`,
+        value: severity === 'severe' ? -90 : -55,
+        months: 180,
+      });
+
+      char.prestige = Math.max(0, (char.prestige || 100) - (severity === 'severe' ? 110 : 55));
+      char.piety = Math.max(0, (char.piety || 50) - (severity === 'severe' ? 45 : 20));
+      char.stress = Math.min(300, (char.stress || 0) + (severity === 'severe' ? 35 : 20));
+
+      const crimeId = isMurder
+        ? target.role === 'Monarch'
+          ? 'plot_regicide'
+          : 'poisoning'
+        : isAbduct
+        ? 'abducting_hostage'
+        : 'high_treason';
+      const crimeDef = getCrimeDefinition(crimeId);
+      if (crimeDef) {
+        if (!char.crimes) char.crimes = [];
+        char.crimes.push(
+          createCrimeRecord({
+            def: crimeDef,
+            accused: char,
+            evidenceStrength: 'Proven',
+            world: w,
+            victim: target,
+          })
+        );
+      }
+
+      if (char.darkSecret && char.darkSecret !== 'None' && !char.darkSecretRevealed) {
+        char.darkSecretRevealed = true;
+        if (!char.knownSecrets) char.knownSecrets = [];
+        if (!char.knownSecrets.includes(char.darkSecret)) char.knownSecrets.push(char.darkSecret);
+      }
+
+      const targetMonarch = idx.realmById.get(target.realmId)?.rulerId
+        ? idx.charById.get(idx.realmById.get(target.realmId)!.rulerId)
+        : undefined;
+      if (targetMonarch && targetMonarch.id !== char.id && targetMonarch.isAlive) {
+        if (!targetMonarch.opinions) targetMonarch.opinions = {};
+        targetMonarch.opinions[char.id] = Math.max(-100, (targetMonarch.opinions[char.id] ?? 0) - 40);
+      }
+
+      if (severity === 'severe' && (roll.tier === 'critical_failure' || (isTargetHighRank && Math.random() < 0.45))) {
+        char.isImprisoned = true;
+      }
+      return true;
+    };
+
+    if (isMurder) {
+      char.lastMurderPlotYear = w.currentYear;
       if (succeeded) {
+        w.lastGlobalAssassinationYear = w.currentYear;
         char.prestige = (char.prestige || 100) + 90;
         char.dread = Math.min(100, (char.dread || 0) + 22);
         const picked = pickContextualDeathCause(target, 'assassination', () => Math.random());
@@ -8033,24 +10380,23 @@ export function stepActivePlotsAndSchemes(w: WorldState, monthsDelta: number = 1
           year: w.currentYear,
           title: `Assassination Plot Succeeds: ${target.name} Slain`,
           category: 'Assassination',
-          description: `${char.name}'s covert plot reached fruition: ${target.name} died under dark circumstances (${picked.cause}).`,
+          description: `${char.name}'s long-laid plot reached fruition: ${target.name} died under dark circumstances (${picked.cause}) ${rollNote}.`,
           primaryActorId: char.id,
           secondaryActorId: target.id,
           realmId: target.realmId || char.realmId,
         });
       } else {
-        if (!char.opinions) char.opinions = {};
-        if (!target.opinions) target.opinions = {};
-        char.opinions[target.id] = -90;
-        target.opinions[char.id] = -100;
-        char.rivalId = target.id;
-        target.rivalId = char.id;
+        const wasExposed = applyPlotFailureConsequences('severe');
         w.history.unshift({
           id: generateUniqueId('hist_plot_foiled'),
           year: w.currentYear,
-          title: `Assassination Plot Exposed Against ${target.name}`,
+          title: wasExposed
+            ? `Assassination Plot Exposed Against ${target.name}`
+            : `Assassination Attempt Thwarted at ${target.name}'s Court`,
           category: 'Dynastic Drama',
-          description: `Court agents foiled a lethal conspiracy orchestrated by ${char.name} targeting ${target.name}, igniting a bitter blood feud.`,
+          description: wasExposed
+            ? `Guards foiled ${char.name}'s conspiracy targeting ${target.name} ${rollNote}, igniting a bitter feud and stripping ${char.name} of standing${char.isImprisoned ? ' before casting the plotter into chains' : ''}.`
+            : `Bodyguards quietly thwarted a shadowy murder attempt on ${target.name} ${rollNote}, though ${char.name}'s hand remained veiled.`,
           primaryActorId: char.id,
           secondaryActorId: target.id,
           realmId: target.realmId || char.realmId,
@@ -8073,24 +10419,25 @@ export function stepActivePlotsAndSchemes(w: WorldState, monthsDelta: number = 1
           year: w.currentYear,
           title: `Claim Fabricated on ${targetHolding.name}`,
           category: 'Dynastic Drama',
-          description: `${char.name} forged ancient charters asserting hereditary rights to ${targetHolding.name}, held by ${target.name}.`,
+          description: `${char.name} forged ancient charters asserting hereditary rights to ${targetHolding.name}, held by ${target.name} ${rollNote}.`,
           primaryActorId: char.id,
           secondaryActorId: target.id,
           realmId: char.realmId,
         });
       } else {
+        const exposed = applyPlotFailureConsequences('moderate');
         w.history.unshift({
           id: generateUniqueId('hist_plot_claim_fail'),
           year: w.currentYear,
           title: `Forged Claim Discredited`,
           category: 'Dynastic Drama',
-          description: `Heralds exposed ${char.name}'s fabricated claim against ${target.name} as a clumsy forgery.`,
+          description: `Heralds exposed ${char.name}'s fabricated claim against ${target.name} as a clumsy forgery ${rollNote}${exposed ? ', bringing public censure upon the conspirator' : ''}.`,
           primaryActorId: char.id,
           secondaryActorId: target.id,
           realmId: char.realmId,
         });
       }
-    } else if (schemeKind.includes('abduct') || schemeKind.includes('kidnap')) {
+    } else if (isAbduct) {
       if (succeeded) {
         target.isImprisoned = true;
         w.history.unshift({
@@ -8098,20 +10445,19 @@ export function stepActivePlotsAndSchemes(w: WorldState, monthsDelta: number = 1
           year: w.currentYear,
           title: `Abduction Plot: ${target.name} Seized`,
           category: 'Dynastic Drama',
-          description: `Agents of ${char.name} ambushed and spirited away ${target.name} into secret captivity.`,
+          description: `Agents of ${char.name} ambushed and spirited away ${target.name} into secret captivity ${rollNote}.`,
           primaryActorId: char.id,
           secondaryActorId: target.id,
           realmId: target.realmId || char.realmId,
         });
       } else {
-        if (!target.opinions) target.opinions = {};
-        target.opinions[char.id] = Math.max(-100, (target.opinions[char.id] ?? 0) - 55);
+        const exposed = applyPlotFailureConsequences('severe');
         w.history.unshift({
           id: generateUniqueId('hist_plot_abduct_fail'),
           year: w.currentYear,
-          title: `Abduction Attempt Foiled`,
+          title: exposed ? `Abduction Plot Exposed: ${char.name} Denounced` : `Abduction Attempt Foiled`,
           category: 'Dynastic Drama',
-          description: `Bodyguards thwarted ${char.name}'s plot to abduct ${target.name}.`,
+          description: `Bodyguards thwarted ${char.name}'s plot to abduct ${target.name} ${rollNote}${exposed ? ', exposing the conspiracy to royal justice' : ''}.`,
           primaryActorId: char.id,
           secondaryActorId: target.id,
           realmId: target.realmId || char.realmId,
@@ -8128,16 +10474,20 @@ export function stepActivePlotsAndSchemes(w: WorldState, monthsDelta: number = 1
           year: w.currentYear,
           title: `Courtly Liaison: ${char.name} & ${target.name}`,
           category: 'Dynastic Drama',
-          description: `${char.name}'s quiet courtship won the affection of ${target.name}, stirring whispers in the royal court.`,
+          description: `${char.name}'s quiet courtship won the affection of ${target.name} ${rollNote}, stirring whispers in the royal court.`,
           primaryActorId: char.id,
           secondaryActorId: target.id,
           realmId: char.realmId,
         });
+      } else if (roll.tier === 'critical_failure') {
+        if (!target.opinions) target.opinions = {};
+        target.opinions[char.id] = Math.max(-100, (target.opinions[char.id] ?? 0) - 35);
+        char.prestige = Math.max(0, (char.prestige || 0) - 30);
       }
-    } else if (schemeKind.includes('sway') || schemeKind.includes('befriend')) {
+    } else if (isSway) {
       if (!target.opinions) target.opinions = {};
-      target.opinions[char.id] = Math.min(100, (target.opinions[char.id] ?? 0) + (succeeded ? 35 : 10));
-      if (succeeded) {
+      target.opinions[char.id] = Math.min(100, (target.opinions[char.id] ?? 0) + (succeeded ? 35 : 8));
+      if (roll.tier === 'success' || roll.tier === 'critical_success') {
         char.friendId = target.id;
         target.friendId = char.id;
       }
@@ -8146,37 +10496,41 @@ export function stepActivePlotsAndSchemes(w: WorldState, monthsDelta: number = 1
         year: w.currentYear,
         title: `Diplomatic Sway: ${char.name} Courts ${target.name}`,
         category: 'Diplomacy',
-        description: `${char.name} cultivated goodwill with ${target.name}${succeeded ? ', forging a warm courtly friendship' : ''}.`,
+        description: `${char.name} cultivated goodwill with ${target.name} ${rollNote}${succeeded ? ', strengthening courtly rapport' : ''}.`,
         primaryActorId: char.id,
         secondaryActorId: target.id,
         realmId: char.realmId,
       });
     } else {
-      // Blackmail, Coup, Usurp, or any custom plot type
+      // Blackmail, Coup, Usurp, Expose, or custom intrigue plot
       if (succeeded) {
         const extracted = Math.min(180, Math.max(25, Math.round((target.treasury || 100) * 0.15)));
         target.treasury = Math.max(0, (target.treasury || 0) - extracted);
         char.treasury = Math.round((char.treasury || 0) + extracted);
         char.prestige = (char.prestige || 100) + 45;
+        if (target.darkSecret && target.darkSecret !== 'None' && !target.darkSecretRevealed) {
+          target.darkSecretRevealed = true;
+          if (!target.knownSecrets) target.knownSecrets = [];
+          if (!target.knownSecrets.includes(target.darkSecret)) target.knownSecrets.push(target.darkSecret);
+        }
         w.history.unshift({
           id: generateUniqueId('hist_plot_scheme'),
           year: w.currentYear,
           title: `Scheme Concluded: ${scheme.type}`,
           category: 'Dynastic Drama',
-          description: `${char.name} successfully executed a ${scheme.type} plot against ${target.name} (${scheme.motive}), gaining ${extracted}g and leverage.`,
+          description: `${char.name} successfully executed a ${scheme.type} plot against ${target.name} (${scheme.motive}) ${rollNote}, gaining ${extracted}g and leverage.`,
           primaryActorId: char.id,
           secondaryActorId: target.id,
           realmId: char.realmId,
         });
       } else {
-        if (!target.opinions) target.opinions = {};
-        target.opinions[char.id] = Math.max(-100, (target.opinions[char.id] ?? 0) - 35);
+        const exposed = applyPlotFailureConsequences('moderate');
         w.history.unshift({
           id: generateUniqueId('hist_plot_scheme_fail'),
           year: w.currentYear,
           title: `Scheme Uncovered: ${scheme.type}`,
           category: 'Dynastic Drama',
-          description: `${char.name}'s ${scheme.type} conspiracy against ${target.name} was uncovered before bearing fruit.`,
+          description: `${char.name}'s ${scheme.type} conspiracy against ${target.name} was uncovered before bearing fruit ${rollNote}${exposed ? ', costing prestige and courtly trust' : ''}.`,
           primaryActorId: char.id,
           secondaryActorId: target.id,
           realmId: char.realmId,

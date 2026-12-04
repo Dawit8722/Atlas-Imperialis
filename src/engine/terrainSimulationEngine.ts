@@ -574,6 +574,31 @@ export function runTerrainSimulation(
 
   // Step 2B: Group connected lake cells into distinct lake bodies so we can distinguish
   // isolated/endorheic/closed lakes from high-catchment draining lakes (not every lake has a river!)
+  // AND enforce landmass-proportional sizing so seas and lakes remain balanced to their continent/island.
+  const landCompId = new Int32Array(numRegions).fill(-1);
+  const landCompSize: number[] = [];
+  for (let r = 0; r < numRegions; r++) {
+    if (isOcean[r] || landCompId[r] !== -1) continue;
+    const cId = landCompSize.length;
+    let count = 0;
+    const q: number[] = [r];
+    landCompId[r] = cId;
+    let head = 0;
+    while (head < q.length) {
+      const curr = q[head++];
+      count++;
+      const nbs = r_neighbors[curr] || [];
+      for (let i = 0; i < nbs.length; i++) {
+        const nb = nbs[i];
+        if (!isOcean[nb] && landCompId[nb] === -1) {
+          landCompId[nb] = cId;
+          q.push(nb);
+        }
+      }
+    }
+    landCompSize.push(count);
+  }
+
   const lakeBodyId = new Int32Array(numRegions).fill(-1);
   const lakeBodyCells: number[][] = [];
   for (let r = 0; r < numRegions; r++) {
@@ -595,7 +620,45 @@ export function runTerrainSimulation(
         }
       }
     }
-    lakeBodyCells.push(cellsInBody);
+
+    // Enforce proportional size relative to the enclosing contiguous landmass
+    const hostCompId = landCompId[r];
+    const hostLandCells = hostCompId >= 0 ? landCompSize[hostCompId] : 0;
+    const bodyHasEndorheic = cellsInBody.some((c) => isEndorheicSea[c]);
+    const maxAllowedBodyCells = bodyHasEndorheic
+      ? hostLandCells > numRegions * 0.45
+        ? Math.max(14, Math.floor(hostLandCells * 0.38))
+        : Math.max(10, Math.floor(hostLandCells * 0.30))
+      : hostLandCells < 26
+      ? Math.max(2, Math.floor(hostLandCells * 0.11))
+      : Math.max(5, Math.floor(hostLandCells * 0.14));
+
+    if (hostLandCells > 0 && cellsInBody.length > maxAllowedBodyCells) {
+      // Trim shallowest outer rim cells back into dry basin/lowland until proportional
+      const sortedByShallow = cellsInBody
+        .slice()
+        .sort((a, b) => lakeDepth[a] - lakeDepth[b]);
+      const trimCount = cellsInBody.length - maxAllowedBodyCells;
+      const trimmedSet = new Set<number>(sortedByShallow.slice(0, trimCount));
+      const keptCells: number[] = [];
+      for (const c of cellsInBody) {
+        if (trimmedSet.has(c)) {
+          isLake[c] = false;
+          isEndorheicSea[c] = false;
+          lakeBodyId[c] = -1;
+          lakeDepth[c] = 0;
+          lakeElevation[c] = 0;
+          if (elevation[c] < params.seaLevel) {
+            elevation[c] = params.seaLevel + 0.024;
+          }
+        } else {
+          keptCells.push(c);
+        }
+      }
+      lakeBodyCells.push(keptCells);
+    } else {
+      lakeBodyCells.push(cellsInBody);
+    }
   }
 
   // Step 3: Classify rivers across land cells with calibrated threshold for rich drainage networks
@@ -1412,8 +1475,8 @@ function buildTerrainHeightfield(
       const cy = randRange(0.40, 0.60);
       addHill(7, 0.35, [cx - 0.16, cx + 0.16], [cy - 0.15, cy + 0.15], 0.874, 0.58);
       addRange(1, 0.20, [cx - 0.16, cx + 0.16], [cy - 0.14, cy + 0.14], 0.14, 0.30, 0.55, 2);
-      addPit(3, 0.22, [cx - 0.18, cx + 0.18], [cy - 0.18, cy + 0.18], 0.83);
-      addTrough(2, 0.18, [cx - 0.20, cx + 0.20], [cy - 0.18, cy + 0.18], 0.12, 0.26, 0.54, 2);
+      addPit(2, 0.18, [cx - 0.18, cx + 0.18], [cy - 0.18, cy + 0.18], 0.78);
+      addTrough(2, 0.15, [cx - 0.20, cx + 0.20], [cy - 0.18, cy + 0.18], 0.12, 0.24, 0.54, 2);
       addHill(9, 0.34, [0.16, 0.84], [0.18, 0.82], 0.785, 0.56, true);
       break;
     }
@@ -1425,7 +1488,7 @@ function buildTerrainHeightfield(
       // 4 medium hub islands + 26 small islands/islets across the sea
       addHill(4, 0.39, [0.20, 0.80], [0.22, 0.78], 0.835, 0.74);
       addHill(26, 0.37, [0.14, 0.86], [0.16, 0.84], 0.790, 0.66, true);
-      addPit(4, 0.24, [0.18, 0.82], [0.18, 0.82], 0.82);
+      addPit(3, 0.20, [0.18, 0.82], [0.18, 0.82], 0.78);
       break;
     }
 
@@ -1453,8 +1516,8 @@ function buildTerrainHeightfield(
       }
       addRange(1, 0.28, [cx - radiusX, cx + radiusX], [cy - radiusY, cy + radiusY], 0.16, 0.32, 0.56, 2);
       // Deep central lagoon + navigable channels
-      addPit(1, 0.46, [cx - 0.02, cx + 0.02], [cy - 0.02, cy + 0.02], 0.865);
-      addTrough(2, 0.28, [0.18, 0.82], [0.18, 0.82], 0.20, 0.38, 0.58, 2);
+      addPit(1, 0.44, [cx - 0.02, cx + 0.02], [cy - 0.02, cy + 0.02], 0.845);
+      addTrough(2, 0.26, [0.18, 0.82], [0.18, 0.82], 0.20, 0.36, 0.58, 2);
       addHill(2, 0.35, [cx - 0.06, cx + 0.06], [cy - 0.06, cy + 0.06], 0.77, 0.56, true);
       break;
     }
@@ -1462,44 +1525,44 @@ function buildTerrainHeightfield(
     case 'Mediterranean':
     case 'Inland Sea': {
       isEdgeAnchoredTemplate = true;
-      // Continental rim framing a broad irregular central sea (land naturally anchors toward map edges)
+      // Continental rim framing a broad irregular central sea proportional to the surrounding landmass
       const rimPositions: [number, number][] = [
-        [0.18, 0.16], [0.50, 0.14], [0.82, 0.16],
-        [0.14, 0.50], [0.86, 0.50],
-        [0.18, 0.84], [0.50, 0.86], [0.82, 0.84],
+        [0.16, 0.15], [0.50, 0.13], [0.84, 0.15],
+        [0.12, 0.50], [0.88, 0.50],
+        [0.16, 0.85], [0.50, 0.87], [0.84, 0.85],
       ];
       for (const [rx, ry] of rimPositions) {
         addHill(
           2,
-          0.39,
+          0.41,
           [Math.max(0.08, rx - 0.06), Math.min(0.92, rx + 0.06)],
           [Math.max(0.08, ry - 0.05), Math.min(0.92, ry + 0.05)],
-          0.875,
-          0.76
+          0.885,
+          0.78
         );
       }
-      addRange(2, 0.35, [0.14, 0.86], [0.10, 0.28], 0.22, 0.48, 0.60, 2);
-      addRange(2, 0.33, [0.14, 0.86], [0.72, 0.90], 0.22, 0.48, 0.60, 2);
+      addRange(2, 0.35, [0.12, 0.88], [0.09, 0.26], 0.22, 0.48, 0.60, 2);
+      addRange(2, 0.33, [0.12, 0.88], [0.74, 0.91], 0.22, 0.48, 0.60, 2);
 
-      // Upgrade C: Naturalized Tectonic Rift Basin & Drowned River Valley (Ria) instead of circular craters
-      const riftStart = findCellNearest(randRange(0.24, 0.34), randRange(0.38, 0.62));
-      const riftEnd = findCellNearest(randRange(0.66, 0.76), randRange(0.38, 0.62));
-      const riftAxis = walkMeanderingPath(riftStart, riftEnd, 0.38);
+      // Proportional Tectonic Rift Basin & Drowned River Valley framing the central sea
+      const riftStart = findCellNearest(randRange(0.28, 0.36), randRange(0.42, 0.58));
+      const riftEnd = findCellNearest(randRange(0.64, 0.72), randRange(0.42, 0.58));
+      const riftAxis = walkMeanderingPath(riftStart, riftEnd, 0.36);
       for (const r of riftAxis) {
-        h[r] = Math.max(0.04, h[r] - 0.38);
+        h[r] = Math.max(0.05, h[r] - 0.35);
         for (const n of r_neighbors[r] || []) {
-          h[n] = Math.max(0.06, h[n] - 0.27);
+          h[n] = Math.max(0.07, h[n] - 0.24);
           for (const nn of r_neighbors[n] || []) {
-            h[nn] = Math.max(0.08, h[nn] - 0.13);
+            h[nn] = Math.max(0.10, h[nn] - 0.10);
           }
         }
       }
-      // Secondary dendritic ria arms branching off the central rift
-      addTrough(3, 0.32, [0.26, 0.74], [0.28, 0.72], 0.18, 0.36, 0.60, 2);
+      // Secondary dendritic ria arms kept inside central sea basin
+      addTrough(2, 0.28, [0.30, 0.70], [0.32, 0.68], 0.16, 0.30, 0.58, 2);
 
       if (template === 'Mediterranean') {
         // Natural drowned strait connecting the central basin to the outer ocean
-        const coastExit = findCellNearest(prng.next() < 0.5 ? 0.04 : 0.96, randRange(0.38, 0.62));
+        const coastExit = findCellNearest(prng.next() < 0.5 ? 0.04 : 0.96, randRange(0.40, 0.60));
         const straitPath = walkMeanderingPath(riftStart, coastExit, 0.30);
         for (const r of straitPath) {
           h[r] = Math.max(0.05, h[r] - 0.34);
@@ -1509,10 +1572,10 @@ function buildTerrainHeightfield(
         }
       } else {
         // Inland Sea: keep basin landlocked with subtle tectonic fault-scarp arms
-        addTrough(2, 0.26, [0.24, 0.48], [0.34, 0.66], 0.14, 0.28, 0.58, 2);
+        addTrough(2, 0.22, [0.30, 0.54], [0.36, 0.64], 0.12, 0.24, 0.56, 2);
       }
       // Sicily / Crete / Cyprus style interior sea islands
-      addHill(6, 0.36, [0.32, 0.68], [0.34, 0.66], 0.785, 0.62, true);
+      addHill(6, 0.36, [0.34, 0.66], [0.36, 0.64], 0.785, 0.62, true);
       break;
     }
 

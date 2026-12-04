@@ -24,6 +24,50 @@ import {
   sanitizeNonRoyalTitle,
 } from './fantasyTables';
 import { generateNobleArms, syncWorldBanners } from '../utils/heraldryBridge';
+import {
+  generateCultureAwareFirstName,
+  generateCultureAwareHouseName,
+  sanitizeHouseName,
+} from './namingEngine';
+
+export function hasEqualMartialGenderLaw(realm?: Realm, world?: WorldState): boolean {
+  if (world?.realmLaws?.gender === 'Cognatic') return true;
+  const gov = String(realm?.government || '');
+  return /equal|egalitarian|matriarch|amazon|valkyr|cognatic/i.test(gov);
+}
+
+export function ensureDynastyOnTitleGrant(
+  char: Character,
+  seatBurg: Burg | undefined,
+  world: WorldState
+): void {
+  if (!char) return;
+  const existing = sanitizeHouseName(char.houseName);
+  if (!existing || /^(lowborn|commoner|commoners)$/i.test(existing)) {
+    const realm = world.realms?.find((r) => r.id === (seatBurg?.stateId || char.realmId));
+    const usedHouses = new Set<string>(
+      (world.characters || [])
+        .map((c) => sanitizeHouseName(c.houseName).toLowerCase())
+        .filter(Boolean)
+    );
+    const newHouse = generateCultureAwareHouseName(
+      realm?.culture || seatBurg?.culture,
+      usedHouses,
+      seatBurg?.name,
+      `dyn_${char.id}_${world.currentYear}`
+    );
+    char.houseName = newHouse;
+    char.isNobleHouse = true;
+    const cleanFirst = (char.name || 'Noble')
+      .replace(/\s+of\s+House\s+.*$/i, '')
+      .replace(/\s+the\s+Lowborn$/i, '')
+      .trim();
+    char.name = `${cleanFirst || 'Noble'} of House ${newHouse}`;
+  } else {
+    char.houseName = existing;
+    char.isNobleHouse = true;
+  }
+}
 
 let _idCounter = 0;
 function generateFeudalId(prefix: string): string {
@@ -159,10 +203,10 @@ export function computeRealmMilitaryBreakdown(realmId: string, world: WorldState
   const avgDev = realmCounties.length > 0 ? Math.round(devSum / realmCounties.length) : 35;
   const totalPop = Math.max(1, urbanPop + ruralPop);
 
-  // Population-driven mobilization (~1.3%-1.8% levies, ~0.22%-0.34% professional Men-at-Arms)
-  const devFactor = 0.72 + avgDev / 145;
+  // Population-driven mobilization (~1.3%-1.8% levies, ~0.85%-1.1% professional Men-at-Arms)
+  const devFactor = 0.78 + avgDev / 145;
   const levyCount = Math.round((urbanPop * 0.022 + ruralPop * 0.0115) * (0.80 + avgDev / 180));
-  const menAtArmsTotal = Math.max(80, Math.round(totalPop * 0.0024 * devFactor));
+  const menAtArmsTotal = Math.max(320, Math.round(totalPop * 0.0095 * devFactor));
 
   const heavyInfantry = Math.round(menAtArmsTotal * 0.30);
   const pikemen = Math.round(menAtArmsTotal * 0.24);
@@ -281,9 +325,35 @@ function computeDirectDemesneMilitary(
 
 export function calculateCharacterFeudalStanding(
   character: Character,
-  world: WorldState
+  world: WorldState,
+  sharedIndex?: {
+    burgsByOwner?: Map<string, Burg[]>;
+    childrenByLiege?: Map<string, Character[]>;
+  }
 ): FeudalStandingMetrics {
-  const heldBurgs = world.burgs.filter((b) => b.ownerId === character.id);
+  let burgsByOwner = sharedIndex?.burgsByOwner;
+  if (!burgsByOwner) {
+    burgsByOwner = new Map<string, Burg[]>();
+    for (const b of world.burgs) {
+      if (!b.ownerId) continue;
+      const arr = burgsByOwner.get(b.ownerId) || [];
+      arr.push(b);
+      burgsByOwner.set(b.ownerId, arr);
+    }
+  }
+
+  let childrenByLiege = sharedIndex?.childrenByLiege;
+  if (!childrenByLiege) {
+    childrenByLiege = new Map<string, Character[]>();
+    for (const c of world.characters) {
+      if (!c.isAlive || !c.liegeId) continue;
+      const arr = childrenByLiege.get(c.liegeId) || [];
+      arr.push(c);
+      childrenByLiege.set(c.liegeId, arr);
+    }
+  }
+
+  const heldBurgs = burgsByOwner.get(character.id) || [];
   const demesneLimit = calculateDemesneLimit(character);
   const excess = Math.max(0, heldBurgs.length - demesneLimit);
   const overextensionPenalty = Math.min(0.9, excess * 0.2);
@@ -302,23 +372,6 @@ export function calculateCharacterFeudalStanding(
     heldBurgs,
     overextensionPenalty
   );
-
-  // 2. Hierarchical Vassal Population & Feudal Levy Obligations
-  const burgsByOwner = new Map<string, Burg[]>();
-  for (const b of world.burgs) {
-    if (!b.ownerId) continue;
-    const arr = burgsByOwner.get(b.ownerId) || [];
-    arr.push(b);
-    burgsByOwner.set(b.ownerId, arr);
-  }
-
-  const childrenByLiege = new Map<string, Character[]>();
-  for (const c of world.characters) {
-    if (!c.isAlive || !c.liegeId) continue;
-    const arr = childrenByLiege.get(c.liegeId) || [];
-    arr.push(c);
-    childrenByLiege.set(c.liegeId, arr);
-  }
 
   const computeVassalContribution = (
     vassal: Character,
@@ -386,24 +439,24 @@ export function calculateCharacterFeudalStanding(
 
   let menAtArms = 0;
   if (isCommoner) {
-    menAtArms = character.role === 'Peasant Folk Hero' ? 30 : character.role === 'Village Bailiff' ? 15 : 0;
+    menAtArms = character.role === 'Peasant Folk Hero' ? 45 : character.role === 'Village Bailiff' ? 25 : 0;
   } else if (domainPop > 0) {
-    const popBasedMaA = Math.round(domainPop * 0.0024 * devMult * (1 + martialBonus) * (1 - overextensionPenalty));
+    const popBasedMaA = Math.round(domainPop * 0.0095 * devMult * (1 + martialBonus) * (1 - overextensionPenalty));
     const rankFloor =
-      character.titleTier === 'King' || character.titleTier === 'Emperor' ? 180 :
-      character.titleTier === 'Duke' ? 80 :
-      character.titleTier === 'Count' ? 35 : 15;
+      character.titleTier === 'King' || character.titleTier === 'Emperor' ? 450 :
+      character.titleTier === 'Duke' ? 200 :
+      character.titleTier === 'Count' ? 85 : 35;
     menAtArms = Math.max(rankFloor, popBasedMaA);
   } else {
     // Unlanded courtier / champion / marshal personal retinue
     const isMil = character.role === 'Marshal' || character.role === 'Court Champion' || character.role === 'Captain of the Guard';
-    menAtArms = isMil ? 25 : 8;
+    menAtArms = isMil ? 45 : 15;
   }
 
   const totalRevenue = Math.round((demesneIncome + vassalTaxes) * 10) / 10;
 
   // Realistic Feudal Expenses scaled with population-sized Men-at-Arms
-  const maaUpkeep = Math.round(menAtArms * 0.022 * 10) / 10;
+  const maaUpkeep = Math.round(menAtArms * 0.008 * 10) / 10;
   const courtBase =
     character.titleTier === 'King' || character.titleTier === 'Emperor' ? 14.0 :
     character.titleTier === 'Duke' ? 7.2 :
@@ -452,17 +505,46 @@ export function calculateCharacterFeudalStanding(
 }
 
 export function recalculateFeudalDemesne(world: WorldState): void {
-  // O(M) index pass prevents O(N * M) performance lag
-  const holdingsByOwner = new Map<string, string[]>();
+  // Single O(N + B) index pass eliminates O(N^2) scans and skips dead ancestors
+  const burgsByOwner = new Map<string, Burg[]>();
   for (const burg of world.burgs) {
     if (!burg.ownerId) continue;
-    const list = holdingsByOwner.get(burg.ownerId) || [];
-    list.push(burg.id);
-    holdingsByOwner.set(burg.ownerId, list);
+    let list = burgsByOwner.get(burg.ownerId);
+    if (!list) {
+      list = [];
+      burgsByOwner.set(burg.ownerId, list);
+    }
+    list.push(burg);
   }
 
+  const childrenByLiege = new Map<string, Character[]>();
+  const livingByCounty = new Map<string, Character[]>();
+  for (const c of world.characters) {
+    if (c.isAlive === false) continue;
+    if (c.liegeId) {
+      let arr = childrenByLiege.get(c.liegeId);
+      if (!arr) {
+        arr = [];
+        childrenByLiege.set(c.liegeId, arr);
+      }
+      arr.push(c);
+    }
+    if (c.countyId) {
+      let cArr = livingByCounty.get(c.countyId);
+      if (!cArr) {
+        cArr = [];
+        livingByCounty.set(c.countyId, cArr);
+      }
+      cArr.push(c);
+    }
+  }
+
+  const sharedIndex = { burgsByOwner, childrenByLiege };
+
   for (const char of world.characters) {
-    const personallyHeld = holdingsByOwner.get(char.id) || [];
+    if (char.isAlive === false) continue;
+    const personallyHeldBurgs = burgsByOwner.get(char.id) || [];
+    const personallyHeld = personallyHeldBurgs.map((b) => b.id);
     char.heldHoldingIds = personallyHeld;
     char.demesneLimit = calculateDemesneLimit(char);
 
@@ -470,7 +552,7 @@ export function recalculateFeudalDemesne(world: WorldState): void {
     // Hard clamp penalty at 90% to prevent negative taxes/levies
     char.overextensionPenalty = Math.min(0.90, excess * 0.20);
 
-    const metrics = calculateCharacterFeudalStanding(char, world);
+    const metrics = calculateCharacterFeudalStanding(char, world, sharedIndex);
     if (char.menAtArms === undefined) {
       char.menAtArms = metrics.menAtArms;
     } else {
@@ -527,12 +609,14 @@ export function recalculateFeudalDemesne(world: WorldState): void {
     'Smuggler King',
   ]);
   for (const burg of world.burgs) {
+    if (!burg.countyId) continue;
+    const countyChars = livingByCounty.get(burg.countyId);
+    if (!countyChars || countyChars.length === 0) continue;
     const vassalSet = new Set<string>(burg.vassalIds || []);
-    for (const ch of world.characters) {
-      if (!ch.isAlive || ch.id === burg.ownerId) continue;
-      const inSameCounty = ch.countyId && burg.countyId && ch.countyId === burg.countyId;
-      const servesOwner = burg.ownerId && ch.liegeId === burg.ownerId && inSameCounty;
-      const isCountyCivic = inSameCounty && civicRoles.has(ch.role);
+    for (const ch of countyChars) {
+      if (ch.id === burg.ownerId) continue;
+      const servesOwner = burg.ownerId && ch.liegeId === burg.ownerId;
+      const isCountyCivic = civicRoles.has(ch.role);
       if (servesOwner || isCountyCivic) {
         vassalSet.add(ch.id);
       }
@@ -890,7 +974,7 @@ export function findHabitableCellsForRealm(realmId: string, world: WorldState): 
 
   for (const cellIdx of realmCellIndices) {
     const cell = world.cells?.[cellIdx];
-    if (!cell || cell.elevation < seaLevel) continue;
+    if (!cell || cell.elevation < seaLevel || cell.isLake) continue;
 
     const tooClose = world.burgs.some((b) => Math.hypot(b.x - cell.x, b.y - cell.y) < 36);
     if (tooClose) continue;
@@ -966,6 +1050,24 @@ export function issueSettlementCharter(params: SettlementCharterParams): {
     return { success: false, message: 'Only Kings, Emperors, and powerful Dukes hold the legal authority to issue a Royal Charter.' };
   }
 
+  const county =
+    world.counties.find((c) => c.cellIndices?.includes(cellIndex)) ||
+    world.counties.find(
+      (c) =>
+        c.realmId === realmId &&
+        (world.burgs || []).filter((b) => b.countyId === c.id).length < 3
+    ) ||
+    world.counties.find((c) => c.realmId === realmId) ||
+    world.counties[0];
+
+  const existingCountyBaronies = (world.burgs || []).filter((b) => b.countyId === county.id).length;
+  if (existingCountyBaronies >= 3) {
+    return {
+      success: false,
+      message: `${county.name} already holds the maximum of 3 baronies. Target a county with fewer than 3 settlements.`,
+    };
+  }
+
   const charterCost = 150;
   const crownGold = realm.treasury ?? founder.treasury ?? 0;
   if (crownGold < charterCost) {
@@ -981,8 +1083,6 @@ export function issueSettlementCharter(params: SettlementCharterParams): {
   } else {
     founder.treasury = Math.round(((founder.treasury || 0) - charterCost) * 10) / 10;
   }
-
-  const county = world.counties.find((c) => c.cellIndices?.includes(cellIndex)) || world.counties.find((c) => c.realmId === realmId) || world.counties[0];
 
   const uniqueSuffix = generateFeudalId('charter');
   const burgId = `burg_${uniqueSuffix}`;
@@ -1010,10 +1110,28 @@ export function issueSettlementCharter(params: SettlementCharterParams): {
       role === 'Vassal Count' ? 'Count' : role === 'Lord Mayor' ? 'Mayor' : subStyle.titleTier
     );
 
+    const usedHouses = new Set<string>(
+      (world.characters || [])
+        .map((c) => sanitizeHouseName(c.houseName).toLowerCase())
+        .filter(Boolean)
+    );
+    const charterHouse = generateCultureAwareHouseName(
+      realm.culture,
+      usedHouses,
+      name,
+      `charter_${realm.id}_${uniqueSuffix}`
+    );
+    const charterFirst = generateCultureAwareFirstName(
+      realm.culture,
+      'Male',
+      undefined,
+      `charter_${realm.id}_${charterHouse}_${uniqueSuffix}`
+    );
+
     newVassal = {
       id: `char_${uniqueSuffix}`,
-      name: `Lord ${name.split(' ')[0]} of House Valerius`,
-      houseName: 'Valerius',
+      name: `${charterFirst} of House ${charterHouse}`,
+      houseName: charterHouse,
       houseMotto: 'By Charter & Blade',
       title:
         role === subStyle.role
@@ -1050,13 +1168,20 @@ export function issueSettlementCharter(params: SettlementCharterParams): {
       piety: 80,
       ambition: 'Expand the settlement into a thriving provincial trade center.',
       tragicFlaw: 'Overcautious patience',
-      darkSecret: 'Forged ancient heraldic crest',
+      darkSecret:
+        Math.random() < 0.16
+          ? [
+              'Forged an ancient charter granting exemption from royal bridge tolls',
+              'Secretly financed rival smugglers along the estuary',
+              'Skimmed silver marks from the town masonry fund',
+            ][Math.floor(Math.random() * 3)]
+          : 'None',
       sacredOath: 'To safeguard the chartered realm',
       knownSecrets: [],
       hooksHeld: [],
       hooksOnMe: [],
       opinions: { [founder.id]: 65 },
-      coatOfArms: generateNobleArms(`house_${realm.id}_Valerius_${uniqueSuffix}`, { isLanded: tier !== 'Mayor' }),
+      coatOfArms: generateNobleArms(`house_${realm.id}_${charterHouse}_${uniqueSuffix}`, { isLanded: tier !== 'Mayor' }),
       isNobleHouse: true,
       hasPersonalBanner: tier !== 'Mayor',
       heldHoldingIds: [burgId],
@@ -1110,6 +1235,7 @@ export function issueSettlementCharter(params: SettlementCharterParams): {
   };
 
   world.burgs.push(newBurg);
+  county.baronyBurgIds = Array.from(new Set([...(county.baronyBurgIds || []), burgId]));
 
   const newHolding: Holding = {
     id: `holding_${burgId}`,
@@ -1137,7 +1263,6 @@ export function issueSettlementCharter(params: SettlementCharterParams): {
   };
   world.history.unshift(chronicle);
   world.burgRevision = (world.burgRevision || 0) + 1;
-  world.paintRevision = (world.paintRevision || 0) + 1;
 
   recalculateFeudalDemesne(world);
 
@@ -1584,13 +1709,37 @@ export function upgradeBurgSlot(
 // ============================================================================
 
 export function reconcileFeudalHierarchy(world: WorldState): void {
+  if ((world.burgs?.length || 0) > 0 && (world.counties?.length || 0) > 0 && (world.realms?.length || 0) > 1) {
+    const activeBurgRealms = new Set((world.burgs || []).map((b) => b.stateId));
+    const activeCountyRealms = new Set((world.counties || []).map((c) => c.realmId));
+    world.realms = (world.realms || []).filter(
+      (r) => r.id === world.playerRealmId || activeBurgRealms.has(r.id) || activeCountyRealms.has(r.id)
+    );
+  }
   const realms = world.realms || [];
   const counties = world.counties || [];
   const characters = world.characters || [];
   const burgs = world.burgs || [];
+  const charById = new Map<string, Character>();
+  const livingChars: Character[] = [];
+  for (const c of characters) {
+    charById.set(c.id, c);
+    if (c.isAlive !== false) livingChars.push(c);
+  }
+  const burgById = new Map<string, Burg>(burgs.map((b) => [b.id, b]));
+  const countiesByRealm = new Map<string, County[]>();
+  for (const c of counties) {
+    let arr = countiesByRealm.get(c.realmId);
+    if (!arr) {
+      arr = [];
+      countiesByRealm.set(c.realmId, arr);
+    }
+    arr.push(c);
+  }
 
   for (const realm of realms) {
-    const monarch = characters.find((c) => c.id === realm.rulerId && c.isAlive !== false);
+    const rawMonarch = realm.rulerId ? charById.get(realm.rulerId) : undefined;
+    const monarch = rawMonarch && rawMonarch.isAlive !== false ? rawMonarch : undefined;
     const sovRank = getRealmSovereignRank(realm, monarch?.gender);
     const realmCleanName = stripRealmPrefix(realm.name);
     if (monarch) {
@@ -1598,7 +1747,7 @@ export function reconcileFeudalHierarchy(world: WorldState): void {
       monarch.role = 'Monarch';
     }
 
-    const rCounties = counties.filter((c) => c.realmId === realm.id);
+    const rCounties = countiesByRealm.get(realm.id) || [];
     if (rCounties.length >= 2 && sovRank.isRoyalOrHigher && !rCounties.some((c) => c.tier === 'Duchy')) {
       const candidate =
         rCounties.find((c) => c.capitalBurgId !== realm.capitalBurgId) || rCounties[rCounties.length - 1];
@@ -1659,11 +1808,11 @@ export function reconcileFeudalHierarchy(world: WorldState): void {
         continue;
       }
 
-      let duke = characters.find((c) => c.id === duchy.rulerId && c.isAlive !== false);
+      const rawDuke = duchy.rulerId ? charById.get(duchy.rulerId) : undefined;
+      let duke = rawDuke && rawDuke.isAlive !== false ? rawDuke : undefined;
       if (!duke || duke.id === realm.rulerId) {
-        const promoCandidate = characters.find(
+        const promoCandidate = livingChars.find(
           (c) =>
-            c.isAlive !== false &&
             c.realmId === realm.id &&
             c.id !== realm.rulerId &&
             (c.countyId === duchy.id || c.role === 'Vassal Count') &&
@@ -1689,27 +1838,42 @@ export function reconcileFeudalHierarchy(world: WorldState): void {
     }
 
     const duchyById = new Map<string, County>();
+    const duchyMemberCounts = new Map<string, number>();
     for (const d of duchies) {
-      if (d.duchyId) duchyById.set(d.duchyId, d);
+      if (d.duchyId) {
+        duchyById.set(d.duchyId, d);
+        duchyMemberCounts.set(d.duchyId, 1); // count the duchy seat itself
+      }
     }
 
     for (const county of rCounties) {
       if (county.tier === 'Duchy') continue;
       const isCrownSeat = county.capitalBurgId === realm.capitalBurgId;
-      const parentDuchy = county.duchyId ? duchyById.get(county.duchyId) : undefined;
+      let parentDuchy = county.duchyId ? duchyById.get(county.duchyId) : undefined;
       if (county.duchyId && !parentDuchy) {
         county.duchyId = undefined;
         county.duchyName = undefined;
+      } else if (county.duchyId && parentDuchy) {
+        const curCount = duchyMemberCounts.get(county.duchyId) || 1;
+        if (curCount >= 3) {
+          county.duchyId = undefined;
+          county.duchyName = undefined;
+          parentDuchy = undefined;
+        } else {
+          duchyMemberCounts.set(county.duchyId, curCount + 1);
+        }
       }
+      const parentDuchyRuler = parentDuchy?.rulerId ? charById.get(parentDuchy.rulerId) : undefined;
       const expectedLiege = isCrownSeat
         ? monarch
-        : (parentDuchy ? characters.find((c) => c.id === parentDuchy.rulerId && c.isAlive !== false) : undefined) || monarch;
+        : (parentDuchyRuler && parentDuchyRuler.isAlive !== false ? parentDuchyRuler : undefined) || monarch;
       const expectedLiegeId = expectedLiege?.id;
       const liegeTier: TitleTier = expectedLiege?.titleTier || sovRank.titleTier;
 
-      const countyRuler = characters.find((c) => c.id === county.rulerId && c.isAlive !== false);
+      const rawCountyRuler = county.rulerId ? charById.get(county.rulerId) : undefined;
+      const countyRuler = rawCountyRuler && rawCountyRuler.isAlive !== false ? rawCountyRuler : undefined;
       if (countyRuler && !isCrownSeat && countyRuler.id !== realm.rulerId) {
-        const capBurg = burgs.find((b) => b.id === county.capitalBurgId);
+        const capBurg = county.capitalBurgId ? burgById.get(county.capitalBurgId) : undefined;
         const seatName =
           capBurg?.name ||
           county.name.replace(/^(Barony of|Earldom of|County of|Crown County of|Appanage County of|Chartered Ward of|Tribal Stead of)\s*/i, '').trim();
@@ -1846,22 +2010,28 @@ export function reconcileFeudalHierarchy(world: WorldState): void {
       if (!changed) break;
     }
 
-    // Normalize all non-heir children across all realms to 'Child', and strip Prince/Princess titles in non-royal realms
+    // Normalize underage non-heir children to 'Child', and strip Prince/Princess titles in non-royal realms
     for (const ch of realmChars) {
       if (ch.id === realm.rulerId) continue;
-      if (ch.role === 'Cadet Prince' || ch.role === 'Cadet Princess' || ch.role === 'Noble Scion') {
+      if (
+        (ch.role === 'Cadet Prince' || ch.role === 'Cadet Princess' || ch.role === 'Noble Scion') &&
+        ch.age < 16
+      ) {
         ch.role = 'Child';
         if (
           !ch.title ||
           /\b(?:prince|princess|scion|noble daughter)\b/i.test(ch.title)
         ) {
-          ch.title = `Child of House ${ch.houseName || realmCleanName}`;
+          const safeChildHouse = sanitizeHouseName(ch.houseName);
+          ch.title = safeChildHouse ? `Child of House ${safeChildHouse}` : `Ward of ${realmCleanName}`;
         }
       }
       if (!isCharacterRoyalLineage(ch, world)) {
         const isSovHeir = Boolean(monarch?.heirId === ch.id || ch.role === 'Crown Heir' || ch.role === 'Heir');
         if (ch.role === 'Royal Uncle') {
           ch.role = 'Court Noble';
+        } else if (ch.role === 'Cadet Prince' || ch.role === 'Cadet Princess') {
+          ch.role = 'Noble Scion';
         } else if (ch.role === 'Crown Heir') {
           ch.role = isSovHeir ? 'Heir' : 'Vassal Heir';
         }
@@ -1995,12 +2165,15 @@ export function autoEnfeoffExcessHoldings(owner: Character, world: WorldState): 
       targetBurg.type.includes('Port') ? 'port' : isPortOrMarket ? 'market' : 'barony'
     );
 
+    const granteeAlreadyLanded = (holdingCountByChar.get(grantee.id) || 0) > 0;
     if (
-      grantee.titleTier === 'Commoner' ||
-      !grantee.titleTier ||
-      grantee.titleTier === 'Mayor' ||
-      getTitleTierRank(grantee.titleTier) >= getTitleTierRank(ownerTier)
+      !granteeAlreadyLanded &&
+      (grantee.titleTier === 'Commoner' ||
+        !grantee.titleTier ||
+        grantee.titleTier === 'Mayor' ||
+        getTitleTierRank(grantee.titleTier) >= getTitleTierRank(ownerTier))
     ) {
+      ensureDynastyOnTitleGrant(grantee, targetBurg, world);
       grantee.titleTier = enfeoffStyle.titleTier;
       grantee.role = enfeoffStyle.role;
       grantee.title = enfeoffStyle.title;
@@ -2012,12 +2185,16 @@ export function autoEnfeoffExcessHoldings(owner: Character, world: WorldState): 
           isLanded: true,
         });
       }
+    } else {
+      ensureDynastyOnTitleGrant(grantee, targetBurg, world);
     }
-    grantee.liegeId = owner.id;
-    grantee.countyId = targetBurg.countyId;
-    grantee.provinceId = targetBurg.countyId;
+    if (!granteeAlreadyLanded) {
+      grantee.liegeId = owner.id;
+      grantee.countyId = targetBurg.countyId;
+      grantee.provinceId = targetBurg.countyId;
+    }
     targetBurg.ownerId = grantee.id;
-    targetBurg.rulerTitle = grantee.title;
+    targetBurg.rulerTitle = granteeAlreadyLanded ? enfeoffStyle.title : grantee.title;
 
     for (const h of world.holdings || []) {
       if (h.id === targetBurg.id || h.id === `holding_${targetBurg.id}` || h.id.endsWith(targetBurg.id)) {
@@ -2065,11 +2242,18 @@ export function transferCountySovereignty(
     }
     county.realmId = newRealmId;
 
-    // Clear or reassign conquered county's duchy link so it no longer points to the enemy realm's Grand Duchy
+    // Clear or reassign conquered county's duchy link so it never pushes any duchy above 3 counties
     if (county.tier !== 'Duchy') {
-      const newRealmDuchies = (w.counties || []).filter(
-        (d) => d.realmId === newRealmId && d.id !== county.id && (d.tier === 'Duchy' || d.name.includes('Duchy'))
-      );
+      const newRealmDuchies = (w.counties || []).filter((d) => {
+        if (d.realmId !== newRealmId || d.id === county.id || (d.tier !== 'Duchy' && !d.name.includes('Duchy'))) {
+          return false;
+        }
+        const dId = d.duchyId || `duchy_${d.id}`;
+        const members = (w.counties || []).filter(
+          (m) => m.realmId === newRealmId && (m.id === d.id || m.duchyId === dId)
+        ).length;
+        return members < 3;
+      });
       if (newRealmDuchies.length > 0) {
         const countySeat = w.burgs?.find((b) => b.id === county.capitalBurgId);
         const nearestDuchy = newRealmDuchies.slice().sort((a, b) => {
@@ -2137,7 +2321,6 @@ export function transferCountySovereignty(
     }
   }
 
-  w.paintRevision = (w.paintRevision || 0) + 1;
   w.territoryRevision = (w.territoryRevision || 0) + 1;
   w.burgRevision = (w.burgRevision || 0) + 1;
 

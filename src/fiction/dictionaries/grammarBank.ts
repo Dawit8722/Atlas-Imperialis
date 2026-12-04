@@ -1,0 +1,61 @@
+export const GRAMMAR_BANK: Record<string, string[]> = {
+  opening_weather: [
+    'grey sleet hammering the oiled-parchment shutters',
+    'woodsmoke hanging low over frost-locked cobblestones',
+    'salt fog coiling inward from the harbor breakwater',
+    'pale cold sunlight glancing off rain-slick slate roofs',
+    'high wind whining through the embrasures like cold iron',
+    'low stormlight pooling bruised and purple above the river meadows',
+    'dry wind swirling dust through the empty grain-market stalls',
+    'wet snow plastering the heraldic pennons limp against their staves',
+  ],
+  light_source: [
+    'a sputtering tallow dip',
+    'double-branched beeswax candelabra',
+    'a banking pine-knot brazier',
+    'amber lantern glass smeared with soot',
+    'the dying red throat of the hearth',
+  ],
+  court_prop: [
+    'brass compass-calipers pinned across an ink-stained vellum map',
+    'rolled tax-rolls bound in frayed scarlet tape',
+    'half a loaf of dense rye bread and a cracked pewter ewer',
+    'three unsealed dispatches still damp with melted sealing wax',
+    'an iron-rimmed strongbox whose key never left its owner’s belt',
+  ],
+  warning_opener: [
+    'The border riders did not pause to water their mounts',
+    'Count every seal on these writs before you trust a single signature',
+    'Every tavern between the river ford and the citadel knows it already',
+    'Your grace asked for unvarnished coin rather than gilded flattery',
+    'Two garrisons have already turned their coats before frostbite even set in',
+  ],
+  courier_arrival: [
+    'A mud-caked outrider shouldered past the halberdiers with a split dispatch case',
+    'Boot-heels rang hurriedly up the spiral stair before anyone knocked',
+    'The chamberlain admitted a breathless post-boy smelling of wet horsehair and smoke',
+    'A shivering harbor pilot dropped a salt-stained oilskin tube onto the oak table',
+  ],
+  reaction_calm: [
+    'did not lift an eyelid from the map',
+    'steepled ink-darkened fingers beneath the chin',
+    'let two slow heartbeats of silence stretch across the floorboards',
+  ],
+  reaction_sharp: [
+    'snapped the quill clean in half between thumb and knuckle',
+    'rose so fast the heavy oak chair scraped harshly across the flagstones',
+    'struck the map table with a gloved fist until the pewter inkhorn jumped',
+  ],
+  turning_resolve: [
+    'Once the wax cooled beneath the signet, there would be no calling back the horsemen.',
+    'Morning would find the gates shut—and half the realm forced to choose a side.',
+    'Silver could still buy twenty days of silence, though never the loyalty that mattered.',
+    'Someone would kneel at winter’s end; the only open question was whose mud would stain whose hem.',
+  ],
+  camp_detail: [
+    'pickets stamping slush beside smokeless charcoal braziers',
+    'farriers hammering loose shoes onto shivering destriers',
+    'quartermasters chalking dwindling oat-sacks by lantern-light',
+    'sentries blowing raw breath over frosted spearheads',
+  ],
+};

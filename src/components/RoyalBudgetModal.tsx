@@ -21,6 +21,13 @@ import {
   takeDomesticRealmLoan,
 } from '../engine/economyEngine';
 import { cloneWorldState } from '../utils/cloneWorldState';
+import { computeRealmFinancialStatements } from '../engine/realmAccountingEngine';
+import {
+  RealmFinancialStatementsView,
+  type FinancialStatementTab,
+} from './RealmFinancialStatementsView';
+
+type RoyalBudgetViewTab = 'budget' | FinancialStatementTab;
 
 interface RoyalBudgetModalProps {
   isOpen: boolean;
@@ -51,12 +58,18 @@ export const RoyalBudgetModal: React.FC<RoyalBudgetModalProps> = ({
   onUpdateWorld,
   onNotify,
 }) => {
+  const [activeTab, setActiveTab] = useState<RoyalBudgetViewTab>('budget');
   const [contributionInput, setContributionInput] = useState<string>('100');
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const liveRealm = useMemo(
     () => (realm ? world.realms?.find((r) => r.id === realm.id) || realm : undefined),
     [world.realms, realm]
+  );
+
+  const statements = useMemo(
+    () => (liveRealm ? computeRealmFinancialStatements(liveRealm.id, world) : null),
+    [liveRealm, world]
   );
 
   const monarch: Character | undefined = useMemo(
@@ -219,20 +232,20 @@ export const RoyalBudgetModal: React.FC<RoyalBudgetModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-4xl max-h-[90vh] overflow-y-auto rounded-lg border border-stone-800 bg-stone-950 text-stone-100"
+        className="w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden rounded-lg border border-stone-800 bg-stone-950 text-stone-100"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Top Bar */}
-        <div className="flex items-center justify-between gap-4 border-b border-stone-800 px-5 py-3.5">
+        <div className="flex items-center justify-between gap-4 border-b border-stone-800 px-5 py-3.5 shrink-0">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <Scale className="w-4 h-4 text-amber-400 shrink-0" />
               <h2 className="font-cinzel text-base font-bold text-stone-100 truncate">
-                {liveRealm.name} — Royal Budget &amp; Crown Fisc
+                {liveRealm.name} — Royal Budget &amp; Financial Statements
               </h2>
             </div>
             <p className="text-xs text-stone-400 mt-0.5">
-              State treasury allocation, domestic bond credit, and monarch civil list transfers
+              State treasury allocation, balance sheet, income statement, cash flows, and general ledger
             </p>
           </div>
           <button
@@ -245,6 +258,44 @@ export const RoyalBudgetModal: React.FC<RoyalBudgetModalProps> = ({
           </button>
         </div>
 
+        {/* Statement & Policy Navigation Tabs */}
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-stone-800 bg-stone-950/90 px-5 py-2 shrink-0">
+          {(
+            [
+              { id: 'budget', label: 'Crown Budget & Policy' },
+              { id: 'balance_sheet', label: 'Balance Sheet' },
+              { id: 'income_statement', label: 'Income Statement' },
+              { id: 'cash_flow', label: 'Cash Flow' },
+              { id: 'general_ledger', label: 'General Ledger' },
+            ] as Array<{ id: RoyalBudgetViewTab; label: string }>
+          ).map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`rounded border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  active
+                    ? 'border-amber-500/60 bg-amber-600/20 text-amber-200'
+                    : 'border-stone-800 bg-stone-900/60 text-stone-400 hover:bg-stone-900 hover:text-stone-200'
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex-1 overflow-y-auto min-h-0">
+        {activeTab !== 'budget' && statements ? (
+          <RealmFinancialStatementsView
+            statements={statements}
+            activeStatement={activeTab}
+            showExportButton
+          />
+        ) : (
+          <>
         {/* Summary KPI Strip */}
         <div className="grid grid-cols-2 sm:grid-cols-4 border-b border-stone-800 divide-y sm:divide-y-0 sm:divide-x divide-stone-800">
           <div className="px-4 py-3">
@@ -663,6 +714,9 @@ export const RoyalBudgetModal: React.FC<RoyalBudgetModalProps> = ({
               </div>
             </div>
           </div>
+        </div>
+          </>
+        )}
         </div>
       </div>
     </div>

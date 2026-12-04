@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   X,
   Download,
@@ -6,17 +7,58 @@ import {
   ZoomOut,
   RotateCcw,
   Flame,
-  Compass,
   ScrollText,
   Layers,
+  Pencil,
+  Check,
+  Mountain,
+  Route,
+  Shield,
+  Map as MapIcon,
+  Palette,
+  MousePointer2,
+  Trees,
+  Building2,
+  CircleDot,
+  MapPin,
+  Eraser,
+  Shuffle,
+  Trash2,
+  FileCode2,
+  Users,
+  ArrowLeft,
+  Dices,
 } from 'lucide-react';
-import type { Burg, Point2D, WorldState } from '../types/world';
+import type {
+  Burg,
+  CityMapStylePreset,
+  CityPlanConfig,
+  CoatOfArmsData,
+  CustomCityBuilding,
+  CustomCityPin,
+  Point2D,
+  WorldState,
+} from '../types/world';
+import { CityBlueprint, CitySlotFeature, generateCityBlueprint } from '../engine/cityMapGenerator';
 import {
-  CityBlueprint,
-  CitySlotFeature,
-  generateCityBlueprint,
-} from '../engine/cityMapGenerator';
+  CITY_STYLE_THEMES,
+  CityFeatureSelection,
+  CityPlanLens,
+  generateCityBlueprintSvg,
+  renderCityBlueprint,
+} from '../engine/cityMapRenderer';
+import {
+  buildCityDemographicsSummary,
+  inspectCityFeature,
+} from '../engine/cityResidentTelemetry';
 import { SettlementBlueprintPanel } from './SettlementBlueprintPanel';
+import { HeraldryShield } from './HeraldryShield';
+import { randomizeEntityHeraldry, updateBurg } from '../engine/worldEditor';
+import { formatHouseDisplayName } from '../engine/namingEngine';
+
+export type { CityPlanLens };
+
+type BuilderBrushTool = 'inspect' | 'grove' | 'building' | 'plaza' | 'pin' | 'erase';
 
 interface CityMapModalProps {
   isOpen: boolean;
@@ -25,536 +67,46 @@ interface CityMapModalProps {
   burg: Burg | undefined;
   onUpdateWorld?: (next: WorldState) => void;
   onNotify?: (msg: string) => void;
+  onOpenHeraldryStudio?: (target: {
+    kind: 'realm' | 'county' | 'burg' | 'character' | 'house';
+    id: string;
+    label: string;
+    initialCoatOfArms?: CoatOfArmsData;
+  }) => void;
 }
 
-interface RenderOptions {
-  showLabels: boolean;
-  showGrid: boolean;
-  showEmptyPlots: boolean;
-  hoveredSlotId: string | null;
-  selectedSlotId: string | null;
-  isExport?: boolean;
+function pointInPoly2D(pt: Point2D, poly: Point2D[]): boolean {
+  if (poly.length < 3) return false;
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i].x;
+    const yi = poly[i].y;
+    const xj = poly[j].x;
+    const yj = poly[j].y;
+    const intersect =
+      yi > pt.y !== yj > pt.y &&
+      pt.x < ((xj - xi) * (pt.y - yi)) / (yj - yi + 1e-9) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
 }
 
-function drawPolygonPath(ctx: CanvasRenderingContext2D, pts: Point2D[]) {
-  if (pts.length < 2) return;
-  ctx.beginPath();
-  ctx.moveTo(pts[0].x, pts[0].y);
-  for (let i = 1; i < pts.length; i++) {
-    ctx.lineTo(pts[i].x, pts[i].y);
-  }
-  ctx.closePath();
+function distPointToSegment2D(pt: Point2D, a: Point2D, b: Point2D): number {
+  const vx = b.x - a.x;
+  const vy = b.y - a.y;
+  const lenSq = vx * vx + vy * vy;
+  if (lenSq < 1e-6) return Math.hypot(pt.x - a.x, pt.y - a.y);
+  const t = Math.max(0, Math.min(1, ((pt.x - a.x) * vx + (pt.y - a.y) * vy) / lenSq));
+  return Math.hypot(pt.x - (a.x + t * vx), pt.y - (a.y + t * vy));
 }
 
-function drawCompassRose(ctx: CanvasRenderingContext2D, x: number, y: number, r: number) {
-  ctx.save();
-  ctx.translate(x, y);
-  ctx.strokeStyle = '#4e3f2d';
-  ctx.fillStyle = '#4e3f2d';
-  ctx.lineWidth = 1.4;
-
-  ctx.beginPath();
-  ctx.arc(0, 0, r, 0, Math.PI * 2);
-  ctx.stroke();
-
-  ctx.beginPath();
-  ctx.arc(0, 0, r * 0.78, 0, Math.PI * 2);
-  ctx.stroke();
-
-  // Four cardinal points
-  for (let i = 0; i < 4; i++) {
-    ctx.save();
-    ctx.rotate((i * Math.PI) / 2);
-    ctx.beginPath();
-    ctx.moveTo(0, -r * 0.96);
-    ctx.lineTo(r * 0.18, 0);
-    ctx.lineTo(0, 0);
-    ctx.closePath();
-    ctx.fillStyle = i === 0 ? '#7c2d12' : '#4e3f2d';
-    ctx.fill();
-
-    ctx.beginPath();
-    ctx.moveTo(0, -r * 0.96);
-    ctx.lineTo(-r * 0.18, 0);
-    ctx.lineTo(0, 0);
-    ctx.closePath();
-    ctx.fillStyle = '#e8dcc3';
-    ctx.fill();
-    ctx.stroke();
-    ctx.restore();
+function minDistToPolyline2D(pt: Point2D, pts: Point2D[]): number {
+  let best = Infinity;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const d = distPointToSegment2D(pt, pts[i], pts[i + 1]);
+    if (d < best) best = d;
   }
-
-  ctx.font = 'bold 12px Cinzel, Georgia, serif';
-  ctx.fillStyle = '#3b2e20';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText('N', 0, -r - 10);
-  ctx.restore();
-}
-
-function renderCityBlueprint(
-  ctx: CanvasRenderingContext2D,
-  city: CityBlueprint,
-  opts: RenderOptions
-) {
-  const { width, height } = city;
-
-  // 1. Parchment Meadow Base
-  const grad = ctx.createRadialGradient(
-    city.center.x,
-    city.center.y,
-    60,
-    city.center.x,
-    city.center.y,
-    Math.max(width, height) * 0.72
-  );
-  grad.addColorStop(0, '#ebe0c6');
-  grad.addColorStop(0.55, '#dfd2b3');
-  grad.addColorStop(1, '#cfbe9a');
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, width, height);
-
-  // Subtle parchment survey grid if enabled
-  if (opts.showGrid) {
-    ctx.save();
-    ctx.strokeStyle = 'rgba(92, 74, 52, 0.11)';
-    ctx.lineWidth = 0.75;
-    for (let x = 0; x <= width; x += 50) {
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, height);
-      ctx.stroke();
-    }
-    for (let y = 0; y <= height; y += 50) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(width, y);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-
-  // 2. Quilted Farmland Strips & Hedgerows
-  for (const f of city.fields) {
-    if (f.polygon.length < 3) continue;
-    drawPolygonPath(ctx, f.polygon);
-    ctx.fillStyle = f.fillColor;
-    ctx.globalAlpha = 0.62;
-    ctx.fill();
-    ctx.globalAlpha = 1;
-    ctx.strokeStyle = 'rgba(98, 108, 69, 0.35)';
-    ctx.lineWidth = 0.9;
-    ctx.stroke();
-
-    // Subtle crop furrow lines inside crop fields
-    if (f.kind === 'crop') {
-      const cx = f.polygon.reduce((s, p) => s + p.x, 0) / f.polygon.length;
-      const cy = f.polygon.reduce((s, p) => s + p.y, 0) / f.polygon.length;
-      ctx.save();
-      ctx.beginPath();
-      drawPolygonPath(ctx, f.polygon);
-      ctx.clip();
-      ctx.strokeStyle = 'rgba(110, 100, 62, 0.22)';
-      ctx.lineWidth = 0.7;
-      const cos = Math.cos(f.furrowAngle);
-      const sin = Math.sin(f.furrowAngle);
-      for (let off = -42; off <= 42; off += 6) {
-        const ox = -sin * off;
-        const oy = cos * off;
-        ctx.beginPath();
-        ctx.moveTo(cx + ox - cos * 60, cy + oy - sin * 60);
-        ctx.lineTo(cx + ox + cos * 60, cy + oy + sin * 60);
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-  }
-
-  // Woodland tree canopies outside the core
-  for (const t of city.treeClusters) {
-    ctx.beginPath();
-    ctx.arc(t.x + 1.5, t.y + 1.5, t.r, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(42, 46, 28, 0.22)';
-    ctx.fill();
-
-    ctx.beginPath();
-    ctx.arc(t.x, t.y, t.r, 0, Math.PI * 2);
-    ctx.fillStyle = '#7b8d56';
-    ctx.fill();
-    ctx.strokeStyle = '#536238';
-    ctx.lineWidth = 0.9;
-    ctx.stroke();
-  }
-
-  // 3. Level 3 Moat Ring (drawn under walls & bridges)
-  if (city.moatLoop.length >= 3) {
-    drawPolygonPath(ctx, city.moatLoop);
-    ctx.strokeStyle = '#7fa6b3';
-    ctx.lineWidth = 11;
-    ctx.lineJoin = 'round';
-    ctx.stroke();
-    ctx.strokeStyle = '#587885';
-    ctx.lineWidth = 1.2;
-    ctx.stroke();
-  }
-
-  // 4. Coastal Water & Rivers
-  if (city.hasCoastalWater && city.waterPolygon.length >= 3) {
-    drawPolygonPath(ctx, city.waterPolygon);
-    ctx.fillStyle = '#8eb3bf';
-    ctx.fill();
-    ctx.strokeStyle = '#5c7c88';
-    ctx.lineWidth = 2;
-    ctx.stroke();
-
-    // Waterline hatching near shore
-    ctx.save();
-    drawPolygonPath(ctx, city.waterPolygon);
-    ctx.clip();
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
-    ctx.lineWidth = 1;
-    for (let y = 0; y < height; y += 14) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(width, y);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-
-  for (const rPoly of city.riverPolygons) {
-    if (rPoly.length < 3) continue;
-    drawPolygonPath(ctx, rPoly);
-    ctx.fillStyle = '#8cb1be';
-    ctx.fill();
-    ctx.strokeStyle = '#5a7985';
-    ctx.lineWidth = 1.4;
-    ctx.stroke();
-  }
-
-  // 5. Arterial Highways, Secondary Streets & Market Plaza
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-
-  for (const road of city.roads) {
-    if (road.points.length < 2) continue;
-    ctx.beginPath();
-    ctx.moveTo(road.points[0].x, road.points[0].y);
-    for (let i = 1; i < road.points.length; i++) {
-      ctx.lineTo(road.points[i].x, road.points[i].y);
-    }
-    ctx.strokeStyle = road.kind === 'artery' ? '#7b6850' : '#948268';
-    ctx.lineWidth = road.width + 2;
-    ctx.stroke();
-
-    ctx.strokeStyle = road.kind === 'artery' ? '#f1e7d0' : '#e7dcc2';
-    ctx.lineWidth = road.width;
-    ctx.stroke();
-  }
-
-  // Central Market Plaza
-  if (city.marketPlaza.length >= 3) {
-    drawPolygonPath(ctx, city.marketPlaza);
-    ctx.fillStyle = '#efe3ca';
-    ctx.fill();
-    ctx.strokeStyle = '#8b775d';
-    ctx.lineWidth = 1.6;
-    ctx.stroke();
-
-    // Market cross at plaza center when Market built
-    if (city.marketLevel > 0) {
-      ctx.beginPath();
-      ctx.arc(city.center.x, city.center.y, 4.2, 0, Math.PI * 2);
-      ctx.fillStyle = '#8a6b48';
-      ctx.fill();
-      ctx.strokeStyle = '#3e3022';
-      ctx.lineWidth = 1;
-      ctx.stroke();
-    }
-  }
-
-  // Bridges over rivers
-  for (const br of city.bridges) {
-    ctx.save();
-    ctx.translate(br.center.x, br.center.y);
-    ctx.rotate(br.angle);
-    ctx.fillStyle = '#b9ad97';
-    ctx.strokeStyle = '#4f4335';
-    ctx.lineWidth = 1.4;
-    ctx.fillRect(-br.length * 0.5, -br.width * 0.5, br.length, br.width);
-    ctx.strokeRect(-br.length * 0.5, -br.width * 0.5, br.length, br.width);
-    ctx.restore();
-  }
-
-  // 6. Citadel Inner Ward Perimeter
-  if (city.citadelWardLoop.length >= 3) {
-    drawPolygonPath(ctx, city.citadelWardLoop);
-    ctx.fillStyle = 'rgba(218, 206, 182, 0.85)';
-    ctx.fill();
-    ctx.strokeStyle = '#47433e';
-    ctx.lineWidth = 3.2;
-    ctx.stroke();
-  }
-
-  // 7. Piers & Harbor Quays (Slot-Driven)
-  for (const sf of city.slotFeatures) {
-    if (!sf.piers) continue;
-    for (const pier of sf.piers) {
-      drawPolygonPath(ctx, pier);
-      ctx.fillStyle = sf.level >= 2 ? '#b7ad9a' : '#8e6b4a';
-      ctx.fill();
-      ctx.strokeStyle = '#4a3d2e';
-      ctx.lineWidth = 1.1;
-      ctx.stroke();
-    }
-    if (sf.courtyards) {
-      for (const cy of sf.courtyards) {
-        drawPolygonPath(ctx, cy);
-        ctx.fillStyle = 'rgba(224, 214, 190, 0.72)';
-        ctx.fill();
-        ctx.strokeStyle = '#6b5c49';
-        ctx.lineWidth = 1.2;
-        ctx.stroke();
-      }
-    }
-  }
-
-  // 8. Twisted-Bisection Houses
-  for (const h of city.houses) {
-    if (h.polygon.length < 3) continue;
-    // Drop shadow
-    ctx.save();
-    ctx.translate(1.8, 1.8);
-    drawPolygonPath(ctx, h.polygon);
-    ctx.fillStyle = 'rgba(42, 34, 24, 0.24)';
-    ctx.fill();
-    ctx.restore();
-
-    drawPolygonPath(ctx, h.polygon);
-    ctx.fillStyle = h.roofColor;
-    ctx.fill();
-    ctx.strokeStyle = h.isRuined ? '#241e19' : '#3a2f25';
-    ctx.lineWidth = h.isRuined ? 1.1 : 0.85;
-    if (h.isRuined) {
-      ctx.setLineDash([3, 2]);
-    }
-    ctx.fill();
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // Roof ridge line
-    if (!h.isRuined && h.ridgeStart && h.ridgeEnd) {
-      ctx.beginPath();
-      ctx.moveTo(h.ridgeStart.x, h.ridgeStart.y);
-      ctx.lineTo(h.ridgeEnd.x, h.ridgeEnd.y);
-      ctx.strokeStyle = 'rgba(255, 248, 232, 0.28)';
-      ctx.lineWidth = 0.8;
-      ctx.stroke();
-    }
-  }
-
-  // 9. Slot Landmarks & Buildable Empty Ward Plots
-  for (const sf of city.slotFeatures) {
-    const isHovered = opts.hoveredSlotId === sf.slotId;
-    const isSelected = opts.selectedSlotId === sf.slotId;
-
-    // Empty unlocked buildable plot
-    if (sf.level === 0) {
-      if (opts.showEmptyPlots || isHovered || isSelected) {
-        drawPolygonPath(ctx, sf.plotPolygon);
-        ctx.fillStyle =
-          isHovered || isSelected
-            ? 'rgba(217, 119, 6, 0.22)'
-            : sf.isUnlocked
-            ? 'rgba(180, 148, 92, 0.14)'
-            : 'rgba(120, 113, 108, 0.08)';
-        ctx.fill();
-        ctx.save();
-        ctx.setLineDash([4, 3]);
-        ctx.strokeStyle =
-          isHovered || isSelected
-            ? '#b45309'
-            : sf.isUnlocked
-            ? 'rgba(146, 102, 42, 0.72)'
-            : 'rgba(120, 113, 108, 0.4)';
-        ctx.lineWidth = isHovered || isSelected ? 2 : 1.1;
-        ctx.stroke();
-        ctx.restore();
-      }
-    } else {
-      // Built Architectural Footprints
-      for (const st of sf.structures) {
-        if (st.polygon.length < 3) continue;
-        ctx.save();
-        ctx.translate(2.5, 2.5);
-        drawPolygonPath(ctx, st.polygon);
-        ctx.fillStyle = 'rgba(30, 24, 18, 0.32)';
-        ctx.fill();
-        ctx.restore();
-
-        drawPolygonPath(ctx, st.polygon);
-        ctx.fillStyle = st.isRuined ? '#443b34' : st.roofColor;
-        ctx.fill();
-        ctx.strokeStyle = st.isRuined ? '#7f1d1d' : '#2a221b';
-        ctx.lineWidth = 1.4;
-        ctx.stroke();
-      }
-    }
-
-    // Highlight Halo on Hover / Select
-    if (isHovered || isSelected) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(sf.center.x, sf.center.y, sf.boundsRadius + 6, 0, Math.PI * 2);
-      ctx.strokeStyle = isSelected ? '#d97706' : '#f59e0b';
-      ctx.lineWidth = isSelected ? 2.8 : 2;
-      if (!isSelected) ctx.setLineDash([5, 3]);
-      ctx.stroke();
-      ctx.fillStyle = 'rgba(245, 158, 11, 0.13)';
-      ctx.fill();
-      ctx.restore();
-    }
-  }
-
-  // 10. War Devastation Rubble Patches
-  for (const rb of city.rubblePatches) {
-    ctx.save();
-    ctx.translate(rb.x, rb.y);
-    ctx.rotate(rb.angle);
-    ctx.fillStyle = 'rgba(54, 46, 40, 0.55)';
-    ctx.beginPath();
-    ctx.arc(0, 0, rb.radius, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = 'rgba(92, 82, 74, 0.8)';
-    ctx.fillRect(-rb.radius * 0.5, -2, 3, 3);
-    ctx.fillRect(rb.radius * 0.2, 1, 2.5, 2.5);
-    ctx.restore();
-  }
-
-  // 11. City Curtain Walls, Bastions & Gatehouses
-  for (const ws of city.wallSegments) {
-    if (ws.isBreached) {
-      // Jagged breached wall stumps
-      const mx = (ws.a.x + ws.b.x) * 0.5;
-      const my = (ws.a.y + ws.b.y) * 0.5;
-      ctx.beginPath();
-      ctx.moveTo(ws.a.x, ws.a.y);
-      ctx.lineTo(ws.a.x + (mx - ws.a.x) * 0.45, ws.a.y + (my - ws.a.y) * 0.45);
-      ctx.moveTo(ws.b.x, ws.b.y);
-      ctx.lineTo(ws.b.x + (mx - ws.b.x) * 0.45, ws.b.y + (my - ws.b.y) * 0.45);
-      ctx.strokeStyle = ws.tier === 1 ? '#6b4c30' : '#4a453f';
-      ctx.lineWidth = ws.tier === 1 ? 3.2 : ws.isOuter ? 3.6 : 5;
-      ctx.stroke();
-      continue;
-    }
-
-    ctx.beginPath();
-    ctx.moveTo(ws.a.x, ws.a.y);
-    ctx.lineTo(ws.b.x, ws.b.y);
-    ctx.strokeStyle = '#2d2620';
-    ctx.lineWidth = ws.tier === 1 ? 4.4 : ws.isOuter ? 4.5 : 6.4;
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.moveTo(ws.a.x, ws.a.y);
-    ctx.lineTo(ws.b.x, ws.b.y);
-    ctx.strokeStyle = ws.tier === 1 ? '#8b623c' : '#c7bba5';
-    ctx.lineWidth = ws.tier === 1 ? 2.4 : ws.isOuter ? 2.5 : 3.8;
-    ctx.stroke();
-  }
-
-  for (const bt of city.bastions) {
-    if (bt.isBreached) continue;
-    ctx.save();
-    ctx.translate(bt.x, bt.y);
-    ctx.rotate(bt.angle);
-    if (bt.kind === 'star') {
-      // Angled polygonal bastion pointing outward
-      drawPolygonPath(ctx, [
-        { x: bt.radius * 1.35, y: 0 },
-        { x: 0, y: bt.radius * 0.85 },
-        { x: -bt.radius * 0.6, y: bt.radius * 0.5 },
-        { x: -bt.radius * 0.6, y: -bt.radius * 0.5 },
-        { x: 0, y: -bt.radius * 0.85 },
-      ]);
-      ctx.fillStyle = '#c4b7a0';
-      ctx.fill();
-      ctx.strokeStyle = '#2f2822';
-      ctx.lineWidth = 1.4;
-      ctx.stroke();
-    } else {
-      ctx.beginPath();
-      ctx.arc(0, 0, bt.radius, 0, Math.PI * 2);
-      ctx.fillStyle = bt.kind === 'timber' ? '#855c37' : '#c6baa4';
-      ctx.fill();
-      ctx.strokeStyle = '#2e2720';
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-
-  for (const gh of city.gatehouses) {
-    ctx.save();
-    ctx.translate(gh.x, gh.y);
-    ctx.rotate(gh.angle);
-    const w = gh.tier >= 2 ? 12 : 8;
-    const d = gh.tier >= 2 ? 14 : 10;
-    ctx.fillStyle = gh.isBreached ? '#574a40' : gh.tier === 1 ? '#805734' : '#b7aa94';
-    ctx.strokeStyle = '#26201a';
-    ctx.lineWidth = 1.4;
-    // Flanking gatehouse towers
-    ctx.fillRect(-d * 0.5, -w * 0.85, d, w * 0.5);
-    ctx.strokeRect(-d * 0.5, -w * 0.85, d, w * 0.5);
-    ctx.fillRect(-d * 0.5, w * 0.35, d, w * 0.5);
-    ctx.strokeRect(-d * 0.5, w * 0.35, d, w * 0.5);
-    ctx.restore();
-  }
-
-  // 12. Road Destination Labels & Numbered Key Markers (1..10)
-  if (opts.showLabels) {
-    ctx.font = 'italic 10px Lora, Georgia, serif';
-    ctx.fillStyle = 'rgba(56, 44, 32, 0.85)';
-    ctx.textAlign = 'center';
-    for (const r of city.roads) {
-      if (r.kind !== 'artery' || !r.destinationLabel || r.points.length < 2) continue;
-      const tip = r.points[Math.max(1, r.points.length - 2)];
-      const tx = Math.max(58, Math.min(width - 58, tip.x));
-      const ty = Math.max(24, Math.min(height - 24, tip.y));
-      ctx.fillText(r.destinationLabel, tx, ty - 6);
-    }
-
-    // Draw numbered gold-ringed landmark medallions (1..10)
-    for (const item of city.legend) {
-      const isHighlighted =
-        item.kind === 'slot' &&
-        (opts.hoveredSlotId === item.id || opts.selectedSlotId === item.id);
-      const r = isHighlighted ? 11.5 : 9.5;
-      ctx.beginPath();
-      ctx.arc(item.center.x, item.center.y - 12, r, 0, Math.PI * 2);
-      ctx.fillStyle =
-        item.kind === 'pin'
-          ? '#7c2d12'
-          : isHighlighted
-          ? '#d97706'
-          : '#29221a';
-      ctx.fill();
-      ctx.strokeStyle = item.dilapidated ? '#ef4444' : '#f3d38b';
-      ctx.lineWidth = isHighlighted ? 2.2 : 1.5;
-      ctx.stroke();
-
-      ctx.font = 'bold 10px monospace';
-      ctx.fillStyle = '#fef3c7';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(String(item.number), item.center.x, item.center.y - 11.5);
-    }
-  }
-
-  // Export-only Compass Rose inside parchment map
-  if (opts.isExport) {
-    drawCompassRose(ctx, 68, 78, 28);
-  }
+  return best;
 }
 
 export const CityMapModal: React.FC<CityMapModalProps> = ({
@@ -564,14 +116,31 @@ export const CityMapModal: React.FC<CityMapModalProps> = ({
   burg,
   onUpdateWorld,
   onNotify,
+  onOpenHeraldryStudio,
 }) => {
+  const isBuilderMode = world.appMode === 'builder';
+  const canEditCity = isBuilderMode && Boolean(onUpdateWorld);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [rightTab, setRightTab] = useState<'blueprint' | 'legend'>('blueprint');
-  const [hoveredSlotId, setHoveredSlotId] = useState<string | null>(null);
-  const [selectedSlotId, setSelectedSlotId] = useState<string | null>(null);
+  const [rightTab, setRightTab] = useState<'inspect' | 'aesthetics' | 'blueprint' | 'legend'>(
+    'inspect'
+  );
+  const [mobilePane, setMobilePane] = useState<'map' | 'panel'>('map');
+  const [lens, setLens] = useState<CityPlanLens>('standard');
+  const [brushTool, setBrushTool] = useState<BuilderBrushTool>('inspect');
+  const [buildingKind, setBuildingKind] = useState<CustomCityBuilding['kind']>('townhouse');
+  const [buildingAngleDeg, setBuildingAngleDeg] = useState<number>(15);
+  const [pinLabelDraft, setPinLabelDraft] = useState<string>('The Golden Stag Inn');
+  const [pinKind, setPinKind] = useState<CustomCityPin['kind']>('tavern');
+
+  const [hoveredFeature, setHoveredFeature] = useState<CityFeatureSelection | null>(null);
+  const [selectedFeature, setSelectedFeature] = useState<CityFeatureSelection | null>(null);
+
   const [showLabels, setShowLabels] = useState<boolean>(true);
   const [showGrid, setShowGrid] = useState<boolean>(false);
-  const [showEmptyPlots, setShowEmptyPlots] = useState<boolean>(true);
+  const [showEmptyPlots, setShowEmptyPlots] = useState<boolean>(false);
+  const [outlineOnly, setOutlineOnly] = useState<boolean>(false);
+  const [isRenamingBurg, setIsRenamingBurg] = useState<boolean>(false);
+  const [burgNameDraft, setBurgNameDraft] = useState<string>('');
 
   const [zoom, setZoom] = useState<number>(1.0);
   const [pan, setPan] = useState<Point2D>({ x: 0, y: 0 });
@@ -587,20 +156,162 @@ export const CityMapModal: React.FC<CityMapModalProps> = ({
     [world.burgs, burg]
   );
 
+  const liveCounty = useMemo(
+    () =>
+      liveBurg?.countyId
+        ? world.counties.find((c) => c.id === liveBurg.countyId)
+        : undefined,
+    [world.counties, liveBurg?.countyId]
+  );
+
+  const liveRealm = useMemo(
+    () =>
+      liveBurg?.stateId
+        ? world.realms.find((r) => r.id === liveBurg.stateId)
+        : undefined,
+    [world.realms, liveBurg?.stateId]
+  );
+
+  const planConfig: CityPlanConfig = useMemo(
+    () => liveBurg?.cityPlanConfig || {},
+    [liveBurg?.cityPlanConfig]
+  );
+
+  const stylePreset: CityMapStylePreset = planConfig.stylePreset || 'vellum';
+  const showDistrictNames = planConfig.showDistrictNames ?? true;
+  const showStreetLabels = planConfig.showStreetLabels ?? true;
+  const showWaterworks = planConfig.showWaterworks ?? true;
+  const showCartouche = planConfig.showCartouche ?? true;
+  const showFoliage = planConfig.showFoliage ?? true;
+
   const city = useMemo(() => {
     if (!isOpen || !liveBurg) return null;
     return generateCityBlueprint(world, liveBurg);
   }, [isOpen, world, liveBurg]);
 
-  // Reset camera & selection when switching settlements
+  const hoveredSlotId = hoveredFeature?.kind === 'slot' ? hoveredFeature.id : null;
+  const selectedSlotId = selectedFeature?.kind === 'slot' ? selectedFeature.id : null;
+
+  const demographicsSummary = useMemo(() => {
+    if (!city || !liveBurg) return null;
+    return buildCityDemographicsSummary(world, liveBurg, city);
+  }, [world, liveBurg, city]);
+
+  const hoveredDetails = useMemo(() => {
+    if (!city || !liveBurg || !hoveredFeature) return null;
+    return inspectCityFeature(world, liveBurg, city, hoveredFeature);
+  }, [world, liveBurg, city, hoveredFeature]);
+
+  const selectedDetails = useMemo(() => {
+    if (!city || !liveBurg || !selectedFeature) return null;
+    return inspectCityFeature(world, liveBurg, city, selectedFeature);
+  }, [world, liveBurg, city, selectedFeature]);
+
+  // Reset camera, selection, and rename input when switching settlements
   useEffect(() => {
     setZoom(1.0);
     setPan({ x: 0, y: 0 });
-    setSelectedSlotId(null);
-    setHoveredSlotId(null);
+    setSelectedFeature(null);
+    setHoveredFeature(null);
+    setIsRenamingBurg(false);
+    setBurgNameDraft(liveBurg?.name || '');
+    setBrushTool('inspect');
   }, [liveBurg?.id]);
 
-  // Convert client mouse event to logical [1000 x 800] map coordinates
+  // Enforce read-only city inspection whenever outside Builder Mode
+  useEffect(() => {
+    if (!isBuilderMode) {
+      setIsRenamingBurg(false);
+      setBrushTool('inspect');
+      setRightTab((prev) => (prev === 'aesthetics' ? 'inspect' : prev));
+    }
+  }, [isBuilderMode]);
+
+  const patchCityConfig = useCallback(
+    (patch: Partial<CityPlanConfig>) => {
+      if (!liveBurg || !onUpdateWorld || !isBuilderMode) return;
+      const next = updateBurg(world, liveBurg.id, {
+        cityPlanConfig: {
+          ...(liveBurg.cityPlanConfig || {}),
+          ...patch,
+        },
+      });
+      onUpdateWorld(next);
+    },
+    [liveBurg, onUpdateWorld, isBuilderMode, world]
+  );
+
+  const handleRandomizeCity = useCallback(() => {
+    if (!liveBurg || !onUpdateWorld || !isBuilderMode) return;
+    const nextOffset =
+      ((planConfig.layoutSeedOffset || 0) + 1 + Math.floor(Math.random() * 997)) % 100000;
+    const nextDensity = Math.round((0.85 + Math.random() * 0.4) * 20) / 20;
+    const nextOrganicity = Math.round((0.75 + Math.random() * 0.7) * 20) / 20;
+    patchCityConfig({
+      layoutSeedOffset: nextOffset,
+      densityScale: nextDensity,
+      organicity: nextOrganicity,
+    });
+    setSelectedFeature(null);
+    setHoveredFeature(null);
+    onNotify?.(`Randomized urban street plan & wards for ${liveBurg.name}.`);
+  }, [
+    liveBurg,
+    onUpdateWorld,
+    isBuilderMode,
+    planConfig.layoutSeedOffset,
+    patchCityConfig,
+    onNotify,
+  ]);
+
+  const handleRandomizeBurgArms = useCallback(() => {
+    if (!liveBurg || !onUpdateWorld || !isBuilderMode) return;
+    const next = randomizeEntityHeraldry(world, 'burg', liveBurg.id);
+    onUpdateWorld(next);
+    onNotify?.(`Generated new civic coat of arms for ${liveBurg.name}.`);
+  }, [liveBurg, onUpdateWorld, isBuilderMode, world, onNotify]);
+
+  const handleResetCustomizations = useCallback(() => {
+    if (!liveBurg || !onUpdateWorld || !isBuilderMode) return;
+    const next = updateBurg(world, liveBurg.id, {
+      cityPlanConfig: {
+        stylePreset: 'vellum',
+        layoutSeedOffset: 0,
+        densityScale: 1,
+        organicity: 1,
+        riverWidthScale: 1,
+        wallStyleOverride: 'auto',
+        showDistrictNames: true,
+        showStreetLabels: true,
+        showWaterworks: true,
+        showCartouche: true,
+        showFoliage: true,
+        customGroves: [],
+        customPlazas: [],
+        customBuildings: [],
+        customPins: [],
+      },
+    });
+    onUpdateWorld(next);
+    onNotify?.(`Reset ${liveBurg.name} city plan customizations to default.`);
+  }, [liveBurg, onUpdateWorld, isBuilderMode, onNotify, world]);
+
+  const handleSaveBurgRename = () => {
+    if (!isBuilderMode) {
+      setIsRenamingBurg(false);
+      return;
+    }
+    const trimmed = burgNameDraft.trim();
+    if (!liveBurg || !trimmed || trimmed === liveBurg.name || !onUpdateWorld) {
+      setIsRenamingBurg(false);
+      return;
+    }
+    const next = updateBurg(world, liveBurg.id, { name: trimmed });
+    onUpdateWorld(next);
+    setIsRenamingBurg(false);
+    onNotify?.(`Renamed settlement to ${trimmed}.`);
+  };
+
   const clientToLogical = useCallback(
     (clientX: number, clientY: number): Point2D | null => {
       const canvas = canvasRef.current;
@@ -638,6 +349,262 @@ export const CityMapModal: React.FC<CityMapModalProps> = ({
     [city]
   );
 
+  const findFeatureAtPoint = useCallback(
+    (pt: Point2D): CityFeatureSelection | null => {
+      if (!city) return null;
+
+      // 1. Ward Slots & Built Landmarks
+      const slot = findSlotAtPoint(pt);
+      if (slot) return { kind: 'slot', id: slot.slotId };
+
+      // 2. Custom & World Map Pins
+      for (const cp of city.customPins || []) {
+        if (Math.hypot(pt.x - cp.center.x, pt.y - cp.center.y) <= 16) {
+          return { kind: 'custom_pin', id: cp.id };
+        }
+      }
+      for (const pf of city.pinFeatures || []) {
+        if (Math.hypot(pt.x - pf.center.x, pt.y - pf.center.y) <= 16) {
+          return { kind: 'pin', id: pf.id };
+        }
+      }
+
+      // 3. Gatehouses, Bastions, Bridges, Ships
+      for (const gh of city.gatehouses) {
+        if (Math.hypot(pt.x - gh.x, pt.y - gh.y) <= 16) {
+          return { kind: 'gatehouse', id: gh.id };
+        }
+      }
+      for (const bt of city.bastions) {
+        if (Math.hypot(pt.x - bt.x, pt.y - bt.y) <= bt.radius + 7) {
+          return { kind: 'bastion', id: bt.id };
+        }
+      }
+      for (const br of city.bridges) {
+        if (Math.hypot(pt.x - br.center.x, pt.y - br.center.y) <= 18) {
+          return { kind: 'bridge', id: br.id };
+        }
+      }
+      for (const ship of city.ships || []) {
+        if (Math.hypot(pt.x - ship.x, pt.y - ship.y) <= 16) {
+          return { kind: 'ship', id: ship.id };
+        }
+      }
+
+      // 4. Named District Labels (clickable neighborhood selector)
+      if (showDistrictNames) {
+        for (const d of city.districts || []) {
+          const dx = Math.max(75, Math.min(city.width - 75, d.center.x));
+          const dy = Math.max(36, Math.min(city.height - 36, d.center.y));
+          if (Math.abs(pt.x - dx) <= 58 && Math.abs(pt.y - dy) <= 14) {
+            return { kind: 'district', id: d.id };
+          }
+        }
+      }
+
+      // 5. Individual Living Quarters & Houses (exact polygon hit first, then radius)
+      if (!outlineOnly) {
+        for (const h of city.houses) {
+          if (!h.isCircular && h.polygon.length >= 3 && pointInPoly2D(pt, h.polygon)) {
+            return { kind: 'house', id: h.id };
+          }
+          const hitR = h.isCircular && h.radius ? h.radius + 4 : 9;
+          if (Math.hypot(pt.x - h.center.x, pt.y - h.center.y) <= hitR) {
+            return { kind: 'house', id: h.id };
+          }
+        }
+      }
+
+      // 6. Central Market Plaza & Custom Squares
+      if (city.marketPlaza.length >= 3 && pointInPoly2D(pt, city.marketPlaza)) {
+        return { kind: 'plaza', id: 'market_plaza' };
+      }
+      for (let idx = 0; idx < (city.customPlazas || []).length; idx++) {
+        const cp = city.customPlazas[idx];
+        if (cp.length >= 3 && pointInPoly2D(pt, cp)) {
+          return { kind: 'custom_plaza', id: `custom_plaza_${idx}` };
+        }
+      }
+
+      // 7. Citadel Inner Ward
+      if (city.citadelWardLoop.length >= 3 && pointInPoly2D(pt, city.citadelWardLoop)) {
+        return { kind: 'citadel', id: 'citadel_ward' };
+      }
+
+      // 8. Streets & Trade Arteries
+      for (const r of city.roads) {
+        if (r.points.length >= 2 && minDistToPolyline2D(pt, r.points) <= r.width * 0.5 + 4.5) {
+          return { kind: 'road', id: r.id };
+        }
+      }
+
+      // 9. River Channels & Coastal / Lake Waters
+      for (let idx = 0; idx < city.riverPolygons.length; idx++) {
+        const rp = city.riverPolygons[idx];
+        if (rp.length >= 3 && pointInPoly2D(pt, rp)) {
+          return { kind: 'river', id: `river_${idx}` };
+        }
+      }
+      if (city.hasCoastalWater && city.waterPolygon.length >= 3 && pointInPoly2D(pt, city.waterPolygon)) {
+        return { kind: 'water', id: 'coastal_water' };
+      }
+
+      // 9B. Outlined Ward Blocks in Outline Only mode -> inspect enclosing neighborhood district
+      if (outlineOnly && (city.districts || []).length > 0) {
+        for (const wb of city.wardBlocks || []) {
+          if (wb.polygon.length >= 3 && pointInPoly2D(pt, wb.polygon)) {
+            let bestDist = Infinity;
+            let bestDistrict = city.districts[0];
+            for (const d of city.districts) {
+              const dd = Math.hypot(d.center.x - pt.x, d.center.y - pt.y);
+              if (dd < bestDist) {
+                bestDist = dd;
+                bestDistrict = d;
+              }
+            }
+            if (bestDistrict) {
+              return { kind: 'district', id: bestDistrict.id };
+            }
+          }
+        }
+      }
+
+      // 10. Parish Fields, Orchards & Pastures
+      for (const f of city.fields) {
+        if (f.polygon.length >= 3 && pointInPoly2D(pt, f.polygon)) {
+          return { kind: 'field', id: f.id };
+        }
+      }
+
+      return null;
+    },
+    [city, findSlotAtPoint, showDistrictNames, outlineOnly]
+  );
+
+  const handleCanvasToolClick = useCallback(
+    (pt: Point2D) => {
+      if (!city || !liveBurg) return;
+      if (pt.x < 8 || pt.x > city.width - 8 || pt.y < 8 || pt.y > city.height - 8) return;
+
+      if (brushTool === 'inspect' || !canEditCity) {
+        const hit = findFeatureAtPoint(pt);
+        setSelectedFeature(hit);
+        if (hit) {
+          setRightTab('inspect');
+        }
+        return;
+      }
+
+      if (!onUpdateWorld) return;
+      const cfg = liveBurg.cityPlanConfig || {};
+
+      if (brushTool === 'grove') {
+        const prev = cfg.customGroves || [];
+        const cluster = [
+          { x: pt.x, y: pt.y, r: 7.5 },
+          { x: pt.x + 8, y: pt.y - 5, r: 6 },
+          { x: pt.x - 7, y: pt.y + 6, r: 5.5 },
+        ];
+        patchCityConfig({
+          showFoliage: true,
+          customGroves: [...prev, ...cluster],
+        });
+        return;
+      }
+
+      if (brushTool === 'plaza') {
+        const prev = cfg.customPlazas || [];
+        patchCityConfig({
+          customPlazas: [...prev, { x: Math.round(pt.x), y: Math.round(pt.y), r: 19 }],
+        });
+        return;
+      }
+
+      if (brushTool === 'building') {
+        const prev = cfg.customBuildings || [];
+        const dims =
+          buildingKind === 'living_quarters'
+            ? { w: 24, h: 17 }
+            : buildingKind === 'hall'
+            ? { w: 26, h: 13 }
+            : buildingKind === 'warehouse'
+            ? { w: 22, h: 11 }
+            : buildingKind === 'tower'
+            ? { w: 13, h: 13 }
+            : { w: 15, h: 9 };
+        patchCityConfig({
+          customBuildings: [
+            ...prev,
+            {
+              id: `cb_${Date.now()}_${Math.floor(Math.random() * 999)}`,
+              x: Math.round(pt.x),
+              y: Math.round(pt.y),
+              w: dims.w,
+              h: dims.h,
+              angle: (buildingAngleDeg * Math.PI) / 180,
+              kind: buildingKind,
+            },
+          ],
+        });
+        return;
+      }
+
+      if (brushTool === 'pin') {
+        const prev = cfg.customPins || [];
+        const label = pinLabelDraft.trim() || 'City Landmark';
+        patchCityConfig({
+          customPins: [
+            ...prev,
+            {
+              id: `cpin_${Date.now()}_${Math.floor(Math.random() * 999)}`,
+              x: Math.round(pt.x),
+              y: Math.round(pt.y),
+              label,
+              kind: pinKind,
+            },
+          ],
+        });
+        setShowLabels(true);
+        return;
+      }
+
+      if (brushTool === 'erase') {
+        const rThresh = 24;
+        const customGroves = (cfg.customGroves || []).filter(
+          (g) => Math.hypot(g.x - pt.x, g.y - pt.y) > rThresh
+        );
+        const customPlazas = (cfg.customPlazas || []).filter(
+          (p) => Math.hypot(p.x - pt.x, p.y - pt.y) > rThresh
+        );
+        const customBuildings = (cfg.customBuildings || []).filter(
+          (b) => Math.hypot(b.x - pt.x, b.y - pt.y) > rThresh
+        );
+        const customPins = (cfg.customPins || []).filter(
+          (p) => Math.hypot(p.x - pt.x, p.y - pt.y) > rThresh
+        );
+        patchCityConfig({
+          customGroves,
+          customPlazas,
+          customBuildings,
+          customPins,
+        });
+      }
+    },
+    [
+      city,
+      liveBurg,
+      brushTool,
+      canEditCity,
+      findFeatureAtPoint,
+      onUpdateWorld,
+      patchCityConfig,
+      buildingKind,
+      buildingAngleDeg,
+      pinLabelDraft,
+      pinKind,
+    ]
+  );
+
   // Redraw Interactive Canvas
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -656,7 +623,8 @@ export const CityMapModal: React.FC<CityMapModalProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    ctx.fillStyle = '#0c0a09';
+    const theme = CITY_STYLE_THEMES[stylePreset] || CITY_STYLE_THEMES.vellum;
+    ctx.fillStyle = theme.isDark ? '#06121e' : '#0c0a09';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
     const baseScale = Math.min(canvas.width / city.width, canvas.height / city.height);
@@ -668,168 +636,266 @@ export const CityMapModal: React.FC<CityMapModalProps> = ({
     ctx.translate(ox, oy);
     ctx.scale(effScale, effScale);
     renderCityBlueprint(ctx, city, {
+      lens,
+      stylePreset,
       showLabels,
       showGrid,
       showEmptyPlots,
+      showDistrictNames,
+      showStreetLabels,
+      showWaterworks,
+      showCartouche,
+      showFoliage,
+      outlineOnly,
       hoveredSlotId,
       selectedSlotId,
+      hoveredFeature,
+      selectedFeature,
       isExport: false,
     });
     ctx.restore();
-  }, [city, isOpen, zoom, pan, showLabels, showGrid, showEmptyPlots, hoveredSlotId, selectedSlotId]);
+  }, [
+    city,
+    isOpen,
+    zoom,
+    pan,
+    lens,
+    stylePreset,
+    showLabels,
+    showGrid,
+    showEmptyPlots,
+    showDistrictNames,
+    showStreetLabels,
+    showWaterworks,
+    showCartouche,
+    showFoliage,
+    outlineOnly,
+    hoveredSlotId,
+    selectedSlotId,
+    hoveredFeature,
+    selectedFeature,
+  ]);
 
-  const handleExportPng = () => {
+  const handleExportPng = async () => {
     if (!city) return;
-    const outW = 2400;
-    const outH = 1540;
-    const mapAreaW = 1780;
-    const off = document.createElement('canvas');
-    off.width = outW;
-    off.height = outH;
-    const ctx = off.getContext('2d');
-    if (!ctx) return;
-
-    // 1. Full Parchment Sheet Background
-    ctx.fillStyle = '#e5d8b8';
-    ctx.fillRect(0, 0, outW, outH);
-
-    // 2. Render Town Map into Left-Center Frame
-    const pad = 42;
-    const availW = mapAreaW - pad * 2;
-    const availH = outH - pad * 2;
-    const s = Math.min(availW / city.width, availH / city.height);
-    const mx = pad + (availW - city.width * s) * 0.5;
-    const my = pad + (availH - city.height * s) * 0.5;
-
-    ctx.save();
-    ctx.translate(mx, my);
-    ctx.scale(s, s);
-    renderCityBlueprint(ctx, city, {
-      showLabels: true,
-      showGrid,
-      showEmptyPlots: false,
-      hoveredSlotId: null,
-      selectedSlotId: null,
-      isExport: true,
-    });
-    ctx.restore();
-
-    // Map Frame Border
-    ctx.strokeStyle = '#3b2e21';
-    ctx.lineWidth = 4;
-    ctx.strokeRect(pad - 6, pad - 6, mapAreaW - pad * 2 + 12, outH - pad * 2 + 12);
-    ctx.strokeStyle = '#6f5a42';
-    ctx.lineWidth = 1.5;
-    ctx.strokeRect(pad, pad, mapAreaW - pad * 2, outH - pad * 2);
-
-    // 3. Scale Bar at Bottom-Left of Map Frame
-    const sbX = pad + 36;
-    const sbY = outH - pad - 34;
-    const barPx = Math.round(100 * s);
-    ctx.fillStyle = 'rgba(235, 224, 198, 0.88)';
-    ctx.fillRect(sbX - 12, sbY - 26, barPx * 2 + 34, 42);
-    ctx.strokeStyle = '#4e3f2d';
-    ctx.lineWidth = 1.2;
-    ctx.strokeRect(sbX - 12, sbY - 26, barPx * 2 + 34, 42);
-
-    ctx.fillStyle = '#3b2e20';
-    ctx.fillRect(sbX, sbY, barPx, 6);
-    ctx.strokeRect(sbX, sbY, barPx * 2, 6);
-    ctx.font = 'bold 13px monospace';
-    ctx.textAlign = 'left';
-    ctx.fillText('0', sbX - 2, sbY - 8);
-    ctx.fillText(`${city.scaleFeetPer100Units} ft`, sbX + barPx - 20, sbY - 8);
-    ctx.fillText(`${city.scaleFeetPer100Units * 2} ft`, sbX + barPx * 2 - 24, sbY - 8);
-
-    // 4. Right-Side Keyed Gazetteer & Legend Column
-    const legX = mapAreaW + 18;
-    const legW = outW - legX - 42;
-    ctx.fillStyle = '#ede2c9';
-    ctx.fillRect(legX, pad - 6, legW, outH - pad * 2 + 12);
-    ctx.strokeStyle = '#3b2e21';
-    ctx.lineWidth = 3;
-    ctx.strokeRect(legX, pad - 6, legW, outH - pad * 2 + 12);
-
-    let cursorY = pad + 42;
-    ctx.fillStyle = '#2d2217';
-    ctx.font = 'bold 34px Cinzel, Georgia, serif';
-    ctx.textAlign = 'left';
-    ctx.fillText(city.burgName, legX + 26, cursorY);
-    cursorY += 28;
-
-    ctx.fillStyle = '#5f4b34';
-    ctx.font = 'italic 18px Lora, Georgia, serif';
-    ctx.fillText(
-      `${city.settlementType} · Pop. ${city.population.toLocaleString()} · Year ${world.currentYear}`,
-      legX + 26,
-      cursorY
-    );
-    cursorY += 22;
-
-    ctx.beginPath();
-    ctx.moveTo(legX + 26, cursorY);
-    ctx.lineTo(legX + legW - 26, cursorY);
-    ctx.strokeStyle = '#8b7355';
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-    cursorY += 32;
-
-    ctx.fillStyle = '#3b2e20';
-    ctx.font = 'bold 20px Cinzel, Georgia, serif';
-    ctx.fillText('Keyed Landmarks & Wards', legX + 26, cursorY);
-    cursorY += 34;
-
-    if (city.legend.length === 0) {
-      ctx.fillStyle = '#6f5c45';
-      ctx.font = 'italic 16px Lora, Georgia, serif';
-      ctx.fillText('Unfortified open frontier settlement.', legX + 26, cursorY);
-    } else {
-      for (const entry of city.legend) {
-        ctx.beginPath();
-        ctx.arc(legX + 42, cursorY - 5, 14, 0, Math.PI * 2);
-        ctx.fillStyle = entry.kind === 'pin' ? '#7c2d12' : '#29221a';
-        ctx.fill();
-        ctx.strokeStyle = '#d4af37';
-        ctx.lineWidth = 2;
-        ctx.stroke();
-
-        ctx.fillStyle = '#fef3c7';
-        ctx.font = 'bold 14px monospace';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(String(entry.number), legX + 42, cursorY - 4.5);
-
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'alphabetic';
-        ctx.fillStyle = '#261d14';
-        ctx.font = 'bold 17px Cinzel, Georgia, serif';
-        ctx.fillText(entry.title, legX + 68, cursorY - 2);
-
-        ctx.fillStyle = '#5c4b37';
-        ctx.font = '14px Lora, Georgia, serif';
-        ctx.fillText(entry.subtitle, legX + 68, cursorY + 18);
-        cursorY += 66;
+    try {
+      const theme = CITY_STYLE_THEMES[stylePreset] || CITY_STYLE_THEMES.vellum;
+      const outW = 2400;
+      const outH = 1540;
+      const mapAreaW = 1780;
+      const off = document.createElement('canvas');
+      off.width = outW;
+      off.height = outH;
+      const ctx = off.getContext('2d');
+      if (!ctx) {
+        onNotify?.('Unable to initialize canvas export context.');
+        return;
       }
+
+      ctx.fillStyle = theme.frameBg;
+      ctx.fillRect(0, 0, outW, outH);
+
+      const pad = 42;
+      const availW = mapAreaW - pad * 2;
+      const availH = outH - pad * 2;
+      const s = Math.min(availW / city.width, availH / city.height);
+      const mx = pad + (availW - city.width * s) * 0.5;
+      const my = pad + (availH - city.height * s) * 0.5;
+
+      ctx.save();
+      ctx.translate(mx, my);
+      ctx.scale(s, s);
+      renderCityBlueprint(ctx, city, {
+        lens,
+        stylePreset,
+        showLabels: true,
+        showGrid,
+        showEmptyPlots: false,
+        showDistrictNames,
+        showStreetLabels,
+        showWaterworks,
+        showCartouche: true,
+        showFoliage,
+        outlineOnly,
+        hoveredSlotId: null,
+        selectedSlotId: null,
+        isExport: true,
+      });
+      ctx.restore();
+
+      ctx.strokeStyle = theme.frameStroke;
+      ctx.lineWidth = 4;
+      ctx.strokeRect(pad - 6, pad - 6, mapAreaW - pad * 2 + 12, outH - pad * 2 + 12);
+      ctx.strokeStyle = theme.frameAccent;
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(pad, pad, mapAreaW - pad * 2, outH - pad * 2);
+
+      // Scale Bar
+      const sbX = pad + 36;
+      const sbY = outH - pad - 34;
+      const barPx = Math.round(100 * s);
+      ctx.fillStyle = theme.isDark ? 'rgba(12, 31, 49, 0.9)' : 'rgba(235, 224, 198, 0.9)';
+      ctx.fillRect(sbX - 12, sbY - 26, barPx * 2 + 34, 42);
+      ctx.strokeStyle = theme.frameStroke;
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(sbX - 12, sbY - 26, barPx * 2 + 34, 42);
+
+      ctx.fillStyle = theme.ink;
+      ctx.fillRect(sbX, sbY, barPx, 6);
+      ctx.strokeRect(sbX, sbY, barPx * 2, 6);
+      ctx.font = 'bold 13px monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText('0', sbX - 2, sbY - 8);
+      ctx.fillText(`${city.scaleFeetPer100Units} ft`, sbX + barPx - 20, sbY - 8);
+      ctx.fillText(`${city.scaleFeetPer100Units * 2} ft`, sbX + barPx * 2 - 24, sbY - 8);
+
+      // Right Side Legend Panel
+      const legX = mapAreaW + 18;
+      const legW = outW - legX - 42;
+      ctx.fillStyle = theme.frameBg;
+      ctx.fillRect(legX, pad - 6, legW, outH - pad * 2 + 12);
+      ctx.strokeStyle = theme.frameStroke;
+      ctx.lineWidth = 3;
+      ctx.strokeRect(legX, pad - 6, legW, outH - pad * 2 + 12);
+
+      let cursorY = pad + 42;
+      ctx.fillStyle = theme.ink;
+      ctx.font = 'bold 34px Cinzel, Georgia, serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(city.burgName, legX + 26, cursorY);
+      cursorY += 28;
+
+      ctx.fillStyle = theme.inkMuted;
+      ctx.font = 'italic 17px Lora, Georgia, serif';
+      ctx.fillText(
+        `${city.settlementType} · Pop. ${city.population.toLocaleString()} · Year ${world.currentYear}`,
+        legX + 26,
+        cursorY
+      );
+      cursorY += 22;
+      ctx.font = '14px Lora, Georgia, serif';
+      ctx.fillText(
+        `${city.biomeName} (${city.elevationMeters}m) · ${city.waterFeatureLabel}`,
+        legX + 26,
+        cursorY
+      );
+      cursorY += 18;
+
+      ctx.beginPath();
+      ctx.moveTo(legX + 26, cursorY);
+      ctx.lineTo(legX + legW - 26, cursorY);
+      ctx.strokeStyle = theme.frameAccent;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      cursorY += 32;
+
+      ctx.fillStyle = theme.ink;
+      ctx.font = 'bold 20px Cinzel, Georgia, serif';
+      ctx.fillText('Keyed Landmarks & Wards', legX + 26, cursorY);
+      cursorY += 34;
+
+      if (city.legend.length === 0) {
+        ctx.fillStyle = theme.inkMuted;
+        ctx.font = 'italic 16px Lora, Georgia, serif';
+        ctx.fillText('Unfortified open frontier settlement.', legX + 26, cursorY);
+      } else {
+        for (const entry of city.legend) {
+          ctx.beginPath();
+          ctx.arc(legX + 42, cursorY - 5, 14, 0, Math.PI * 2);
+          ctx.fillStyle = entry.kind === 'pin' ? '#7c2d12' : '#29221a';
+          ctx.fill();
+          ctx.strokeStyle = theme.frameAccent;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+
+          ctx.fillStyle = '#fef3c7';
+          ctx.font = 'bold 14px monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(String(entry.number), legX + 42, cursorY - 4.5);
+
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'alphabetic';
+          ctx.fillStyle = theme.ink;
+          ctx.font = 'bold 17px Cinzel, Georgia, serif';
+          ctx.fillText(entry.title, legX + 68, cursorY - 2);
+
+          ctx.fillStyle = theme.inkMuted;
+          ctx.font = '14px Lora, Georgia, serif';
+          ctx.fillText(entry.subtitle, legX + 68, cursorY + 18);
+          cursorY += 62;
+        }
+      }
+
+      ctx.strokeStyle = theme.frameStroke;
+      ctx.lineWidth = 5;
+      ctx.strokeRect(18, 18, outW - 36, outH - 36);
+
+      const url = off.toDataURL('image/png');
+      const filename = `${city.burgName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${stylePreset}_city_plan.png`;
+      if (window.desktopAPI?.exportImage) {
+        const res = await window.desktopAPI.exportImage(filename, url, 'png');
+        if (res.ok) onNotify?.(`Exported ${theme.name} PNG map for ${city.burgName}.`);
+      } else {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        a.click();
+        onNotify?.(`Exported ${theme.name} PNG map for ${city.burgName}.`);
+      }
+    } catch (err) {
+      onNotify?.(
+        `City plan export failed: ${err instanceof Error ? err.message : 'unexpected canvas error'}.`
+      );
     }
+  };
 
-    // Outer Sheet Frame
-    ctx.strokeStyle = '#2d2217';
-    ctx.lineWidth = 5;
-    ctx.strokeRect(18, 18, outW - 36, outH - 36);
-
-    const url = off.toDataURL('image/png');
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${city.burgName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_city_plan.png`;
-    a.click();
-    onNotify?.(`Exported keyed city plan for ${city.burgName}.`);
+  const handleExportSvg = async () => {
+    if (!city) return;
+    try {
+      const svgText = generateCityBlueprintSvg(
+        city,
+        {
+          lens,
+          stylePreset,
+          showLabels: true,
+          showGrid,
+          showEmptyPlots: false,
+          showDistrictNames,
+          showStreetLabels,
+          showWaterworks,
+          showCartouche: true,
+          showFoliage,
+          outlineOnly,
+          hoveredSlotId: null,
+          selectedSlotId: null,
+          isExport: true,
+        },
+        world.currentYear
+      );
+      const filename = `${city.burgName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${stylePreset}_city_plan.svg`;
+      if (window.desktopAPI?.exportImage) {
+        const res = await window.desktopAPI.exportImage(filename, svgText, 'svg');
+        if (res.ok) onNotify?.(`Exported vector SVG map for ${city.burgName}.`);
+      } else {
+        const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        a.click();
+        URL.revokeObjectURL(url);
+        onNotify?.(`Exported vector SVG map for ${city.burgName}.`);
+      }
+    } catch (err) {
+      onNotify?.(
+        `SVG export failed: ${err instanceof Error ? err.message : 'unexpected error'}.`
+      );
+    }
   };
 
   if (!isOpen || !liveBurg || !city) return null;
 
-  const hoveredFeature = hoveredSlotId
-    ? city.slotFeatures.find((sf) => sf.slotId === hoveredSlotId) || null
-    : null;
   const wallLabel =
     city.fortLevel === 0
       ? 'Open Town'
@@ -838,43 +904,177 @@ export const CityMapModal: React.FC<CityMapModalProps> = ({
       : city.fortLevel === 2
       ? 'Stone Curtain Wall'
       : 'Concentric Star Bastions';
+  const worldRouteCount = city.tradeCorridors.filter((c) => c.kind !== 'Parish Road').length;
+  const customEditCount =
+    (planConfig.customGroves?.length || 0) +
+    (planConfig.customPlazas?.length || 0) +
+    (planConfig.customBuildings?.length || 0) +
+    (planConfig.customPins?.length || 0);
 
-  return (
+  const modalNode = (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 sm:p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-0 sm:p-3 lg:p-4"
       onClick={onClose}
     >
       <div
-        className="flex flex-col w-full max-w-7xl h-[92vh] rounded-lg border border-stone-800 bg-stone-950 text-stone-100 overflow-hidden"
+        className="flex flex-col w-full max-w-[1440px] h-full sm:h-[94vh] sm:rounded-lg border-0 sm:border border-stone-800 bg-stone-950 text-stone-100 overflow-hidden shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Top Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-800 px-4 py-2.5 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
-            <Compass className="w-4 h-4 text-amber-400 shrink-0" />
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <h2 className="font-cinzel text-sm sm:text-base font-bold text-stone-100 truncate">
-                  {city.burgName} — City Plan
-                </h2>
-                <span className="text-xs font-mono tabular-nums text-stone-400">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2 border-b border-stone-800 px-3 sm:px-4 py-2 sm:py-2.5 shrink-0">
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-2.5 min-w-0">
+              {isBuilderMode && onOpenHeraldryStudio ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenHeraldryStudio({
+                      kind: 'burg',
+                      id: liveBurg.id,
+                      label: liveBurg.name,
+                      initialCoatOfArms: liveBurg.coatOfArms,
+                    })
+                  }
+                  title="Edit Settlement Civic Arms"
+                  className="shrink-0 rounded hover:ring-2 hover:ring-amber-400/60 transition-all cursor-pointer"
+                >
+                  <HeraldryShield
+                    coatOfArms={liveBurg.coatOfArms || liveCounty?.coatOfArms || liveRealm?.heraldry}
+                    seed={`burg_${liveBurg.id}_${liveBurg.name}`}
+                    size={28}
+                  />
+                </button>
+              ) : (
+                <HeraldryShield
+                  coatOfArms={liveBurg.coatOfArms || liveCounty?.coatOfArms || liveRealm?.heraldry}
+                  seed={`burg_${liveBurg.id}_${liveBurg.name}`}
+                  size={28}
+                />
+              )}
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {isBuilderMode && isRenamingBurg ? (
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={burgNameDraft}
+                        onChange={(e) => setBurgNameDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') handleSaveBurgRename();
+                          else if (e.key === 'Escape') {
+                            setBurgNameDraft(liveBurg.name);
+                            setIsRenamingBurg(false);
+                          }
+                        }}
+                        autoFocus
+                        className="px-2 py-0.5 rounded border border-amber-500/70 bg-stone-900 font-cinzel text-sm font-bold text-amber-100 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleSaveBurgRename}
+                        className="p-1 rounded border border-emerald-600/60 bg-emerald-700/30 text-emerald-200 hover:bg-emerald-700/50 cursor-pointer"
+                        title="Save Settlement Name"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBurgNameDraft(liveBurg.name);
+                          setIsRenamingBurg(false);
+                        }}
+                        className="p-1 rounded border border-stone-700 bg-stone-900 text-stone-300 hover:bg-stone-800 cursor-pointer"
+                        title="Cancel"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <h2 className="font-cinzel text-sm sm:text-base font-bold text-stone-100 truncate">
+                        {city.burgName} — City Plan
+                      </h2>
+                      {canEditCity && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setBurgNameDraft(liveBurg.name);
+                            setIsRenamingBurg(true);
+                          }}
+                          className="p-1 rounded text-stone-400 hover:text-amber-300 hover:bg-stone-900 cursor-pointer shrink-0"
+                          title="Rename Settlement"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {city.devastation > 0 && (
+                        <span className="flex items-center gap-1 text-xs font-mono tabular-nums text-rose-400 shrink-0">
+                          <Flame className="w-3.5 h-3.5 shrink-0" />
+                          {city.devastation}%
+                        </span>
+                      )}
+                    </>
+                  )}
+                </div>
+                <div className="text-[11px] font-mono tabular-nums text-stone-400 truncate">
                   {city.settlementType} · Pop. {city.population.toLocaleString()} · {wallLabel}
-                </span>
-                {city.devastation > 0 && (
-                  <span className="flex items-center gap-1 text-xs font-mono tabular-nums text-rose-400">
-                    <Flame className="w-3.5 h-3.5 shrink-0" />
-                    {city.devastation}% Devastation
-                  </span>
-                )}
+                </div>
               </div>
             </div>
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="lg:hidden flex items-center justify-center p-2 rounded border border-stone-800 bg-stone-900 text-stone-300 hover:bg-stone-800 hover:text-white cursor-pointer shrink-0"
+              aria-label="Close city plan"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0 pb-0.5 lg:pb-0">
+            {canEditCity && (
+              <button
+                type="button"
+                onClick={handleRandomizeCity}
+                className="flex items-center gap-1 rounded border border-amber-500/50 bg-amber-600/20 px-2.5 py-1.5 sm:py-1 text-xs font-medium text-amber-200 hover:bg-amber-600/35 cursor-pointer whitespace-nowrap shrink-0"
+                title="Randomize street layout & district arrangement"
+              >
+                <Shuffle className="w-3.5 h-3.5 shrink-0" />
+                <span>Randomize City</span>
+              </button>
+            )}
+            {canEditCity && (
+              <button
+                type="button"
+                onClick={handleRandomizeBurgArms}
+                className="flex items-center gap-1 rounded border border-stone-800 bg-stone-900 px-2.5 py-1.5 sm:py-1 text-xs text-amber-300 hover:bg-stone-800 cursor-pointer whitespace-nowrap shrink-0"
+                title="Randomize Civic Coat of Arms"
+              >
+                <Dices className="w-3.5 h-3.5 shrink-0" />
+                <span>Randomize Arms</span>
+              </button>
+            )}
+            {isBuilderMode && onOpenHeraldryStudio && (
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenHeraldryStudio({
+                    kind: 'burg',
+                    id: liveBurg.id,
+                    label: liveBurg.name,
+                    initialCoatOfArms: liveBurg.coatOfArms,
+                  })
+                }
+                className="rounded border border-stone-800 bg-stone-900 px-2.5 py-1.5 sm:py-1 text-xs text-amber-300 hover:bg-stone-800 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                Edit Arms
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setShowLabels((v) => !v)}
-              className={`rounded border px-2.5 py-1 text-xs cursor-pointer whitespace-nowrap shrink-0 ${
+              className={`rounded border px-2.5 py-1.5 sm:py-1 text-xs cursor-pointer whitespace-nowrap shrink-0 ${
                 showLabels
                   ? 'border-amber-500/60 bg-amber-600/20 text-amber-200'
                   : 'border-stone-800 bg-stone-900 text-stone-400'
@@ -885,7 +1085,7 @@ export const CityMapModal: React.FC<CityMapModalProps> = ({
             <button
               type="button"
               onClick={() => setShowEmptyPlots((v) => !v)}
-              className={`rounded border px-2.5 py-1 text-xs cursor-pointer whitespace-nowrap shrink-0 ${
+              className={`rounded border px-2.5 py-1.5 sm:py-1 text-xs cursor-pointer whitespace-nowrap shrink-0 ${
                 showEmptyPlots
                   ? 'border-amber-500/60 bg-amber-600/20 text-amber-200'
                   : 'border-stone-800 bg-stone-900 text-stone-400'
@@ -895,8 +1095,31 @@ export const CityMapModal: React.FC<CityMapModalProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => {
+                setOutlineOnly((v) => {
+                  const next = !v;
+                  if (next && selectedFeature?.kind === 'house') {
+                    setSelectedFeature(null);
+                  }
+                  if (next && hoveredFeature?.kind === 'house') {
+                    setHoveredFeature(null);
+                  }
+                  return next;
+                });
+              }}
+              className={`rounded border px-2.5 py-1.5 sm:py-1 text-xs cursor-pointer whitespace-nowrap shrink-0 ${
+                outlineOnly
+                  ? 'border-amber-500/60 bg-amber-600/20 text-amber-200'
+                  : 'border-stone-800 bg-stone-900 text-stone-400'
+              }`}
+              title="View walls, roads, plazas, and wards without buildings"
+            >
+              Outline Only
+            </button>
+            <button
+              type="button"
               onClick={() => setShowGrid((v) => !v)}
-              className={`rounded border px-2.5 py-1 text-xs cursor-pointer whitespace-nowrap shrink-0 ${
+              className={`rounded border px-2.5 py-1.5 sm:py-1 text-xs cursor-pointer whitespace-nowrap shrink-0 ${
                 showGrid
                   ? 'border-amber-500/60 bg-amber-600/20 text-amber-200'
                   : 'border-stone-800 bg-stone-900 text-stone-400'
@@ -905,21 +1128,30 @@ export const CityMapModal: React.FC<CityMapModalProps> = ({
               Grid
             </button>
 
-            <div className="h-4 w-px bg-stone-800 mx-0.5" />
+            <div className="h-4 w-px bg-stone-800 mx-0.5 shrink-0" />
 
             <button
               type="button"
               onClick={handleExportPng}
-              className="flex items-center gap-1.5 rounded border border-amber-500/60 bg-amber-600/25 px-3 py-1 text-xs font-semibold text-amber-200 hover:bg-amber-600/40 cursor-pointer whitespace-nowrap shrink-0"
+              className="flex items-center gap-1.5 rounded border border-amber-500/60 bg-amber-600/25 px-2.5 py-1.5 sm:py-1 text-xs font-semibold text-amber-200 hover:bg-amber-600/40 cursor-pointer whitespace-nowrap shrink-0"
             >
               <Download className="w-3.5 h-3.5 shrink-0" />
-              <span>Export Keyed Map (PNG)</span>
+              <span>PNG</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleExportSvg}
+              className="flex items-center gap-1.5 rounded border border-stone-700 bg-stone-900 px-2.5 py-1.5 sm:py-1 text-xs font-medium text-stone-200 hover:bg-stone-800 cursor-pointer whitespace-nowrap shrink-0"
+              title="Export scalable vector city plan (.svg)"
+            >
+              <FileCode2 className="w-3.5 h-3.5 shrink-0 text-amber-300" />
+              <span>SVG</span>
             </button>
 
             <button
               type="button"
               onClick={onClose}
-              className="flex items-center gap-1 rounded border border-stone-800 bg-stone-900 px-2.5 py-1 text-xs text-stone-300 hover:bg-stone-800 hover:text-white cursor-pointer whitespace-nowrap shrink-0"
+              className="hidden lg:flex items-center gap-1 rounded border border-stone-800 bg-stone-900 px-2.5 py-1 text-xs text-stone-300 hover:bg-stone-800 hover:text-white cursor-pointer whitespace-nowrap shrink-0"
             >
               <X className="w-3.5 h-3.5 shrink-0" />
               <span>Close</span>
@@ -927,199 +1159,1069 @@ export const CityMapModal: React.FC<CityMapModalProps> = ({
           </div>
         </div>
 
+        {/* Geographic Readout & Inspection Lens Bar */}
+        <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-1.5 border-b border-stone-800 bg-stone-900/55 px-3 sm:px-4 py-1.5 text-[11px] shrink-0">
+          <div className="flex items-center gap-x-2 text-stone-300 font-mono tabular-nums overflow-x-auto no-scrollbar whitespace-nowrap">
+            <span className="text-amber-200 font-sans font-medium shrink-0">
+              {city.biomeName} · {city.climateLabel}
+            </span>
+            <span className="text-stone-600 shrink-0">·</span>
+            <span className="shrink-0">
+              {city.elevationMeters}m ({city.reliefLabel}) · {city.slopeGradePct}% {city.slopeAspectLabel}
+            </span>
+            <span className="text-stone-600 shrink-0">·</span>
+            <span className="text-sky-300 shrink-0">{city.waterFeatureLabel}</span>
+            <span className="text-stone-600 shrink-0">·</span>
+            <span className="shrink-0">
+              {worldRouteCount} Trade {worldRouteCount === 1 ? 'Corridor' : 'Corridors'}
+            </span>
+            <span className="text-stone-600 shrink-0">·</span>
+            <span className="shrink-0">
+              {city.urbanDensityLabel} (Dev {city.development})
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1 overflow-x-auto no-scrollbar shrink-0">
+            {(
+              [
+                { id: 'standard', label: 'Standard', icon: MapIcon },
+                { id: 'topography', label: 'Topography', icon: Mountain },
+                { id: 'trade', label: 'Trade', icon: Route },
+                { id: 'defense', label: 'Defense', icon: Shield },
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon;
+              const active = lens === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setLens(item.id)}
+                  className={`flex items-center gap-1 rounded border px-2 py-1 sm:py-0.5 text-[11px] font-medium cursor-pointer whitespace-nowrap shrink-0 ${
+                    active
+                      ? 'border-amber-500/70 bg-amber-600/25 text-amber-200'
+                      : 'border-stone-800 bg-stone-950/70 text-stone-400 hover:text-stone-200'
+                  }`}
+                >
+                  <Icon className="w-3 h-3 shrink-0" />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Handheld Pane Switcher (< lg screens only) */}
+        <div className="grid grid-cols-2 lg:hidden border-b border-stone-800 bg-stone-950 shrink-0">
+          <button
+            type="button"
+            onClick={() => setMobilePane('map')}
+            className={`py-2 text-xs font-semibold border-b-2 cursor-pointer flex items-center justify-center gap-1.5 ${
+              mobilePane === 'map'
+                ? 'border-amber-500 text-amber-200 bg-stone-900/60'
+                : 'border-transparent text-stone-400'
+            }`}
+          >
+            <MapIcon className="w-3.5 h-3.5" />
+            <span>City Map</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobilePane('panel')}
+            className={`py-2 text-xs font-semibold border-b-2 cursor-pointer flex items-center justify-center gap-1.5 ${
+              mobilePane === 'panel'
+                ? 'border-amber-500 text-amber-200 bg-stone-900/60'
+                : 'border-transparent text-stone-400'
+            }`}
+          >
+            <Users className="w-3.5 h-3.5" />
+            <span>{selectedDetails ? `Inspect: ${selectedDetails.title}` : 'Inspector & Slots'}</span>
+          </button>
+        </div>
+
         {/* Workspace Split */}
-        <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[1fr_400px]">
-          {/* Left: Interactive City Plan Canvas */}
-          <div className="relative bg-stone-950 overflow-hidden min-h-[340px]">
-            <canvas
-              ref={canvasRef}
-              className="w-full h-full block cursor-grab active:cursor-grabbing"
-              onWheel={(e) => {
-                e.preventDefault();
-                const factor = e.deltaY < 0 ? 1.12 : 0.89;
-                setZoom((prev) => Math.max(0.55, Math.min(4.0, Math.round(prev * factor * 100) / 100)));
-              }}
-              onMouseDown={(e) => {
-                dragRef.current = {
-                  active: true,
-                  moved: false,
-                  lastX: e.clientX,
-                  lastY: e.clientY,
-                };
-              }}
-              onMouseMove={(e) => {
-                if (dragRef.current.active) {
-                  const dx = e.clientX - dragRef.current.lastX;
-                  const dy = e.clientY - dragRef.current.lastY;
-                  if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
-                    dragRef.current.moved = true;
+        <div className="flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-[1fr_400px] xl:grid-cols-[1fr_430px]">
+          {/* Left: Interactive City Plan & Dedicated Builder/Telemetry Bars (Zero Overlapping Map HUD) */}
+          <div
+            className={`${
+              mobilePane === 'map' ? 'flex' : 'hidden lg:flex'
+            } flex-1 flex-col min-h-0 bg-stone-950`}
+          >
+            {/* Dedicated Builder Brush Bar Above Canvas (Never Covers Buildings or Cartouche) */}
+            {canEditCity && (
+              <div className="shrink-0 border-b border-stone-800 bg-stone-900/80 px-3 py-1.5 flex flex-wrap items-center gap-1.5">
+                <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+                  {(
+                    [
+                      { id: 'inspect', label: 'Inspect', icon: MousePointer2 },
+                      { id: 'grove', label: 'Grove', icon: Trees },
+                      { id: 'building', label: 'Building', icon: Building2 },
+                      { id: 'plaza', label: 'Square', icon: CircleDot },
+                      { id: 'pin', label: 'Marker', icon: MapPin },
+                      { id: 'erase', label: 'Erase', icon: Eraser },
+                    ] as const
+                  ).map((tool) => {
+                    const Icon = tool.icon;
+                    const active = brushTool === tool.id;
+                    return (
+                      <button
+                        key={tool.id}
+                        type="button"
+                        onClick={() => setBrushTool(tool.id)}
+                        className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                          active
+                            ? tool.id === 'erase'
+                              ? 'bg-rose-600/30 text-rose-200 border border-rose-500/60'
+                              : 'bg-amber-600/30 text-amber-200 border border-amber-500/60'
+                            : 'text-stone-300 hover:bg-stone-800/80 border border-stone-800 bg-stone-950/60'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5 shrink-0" />
+                        <span>{tool.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {brushTool === 'building' && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] pl-1 border-l border-stone-800">
+                    {(
+                      [
+                        ['living_quarters', 'Quarters'],
+                        ['townhouse', 'House'],
+                        ['hall', 'Hall'],
+                        ['warehouse', 'Depot'],
+                        ['tower', 'Tower'],
+                      ] as const
+                    ).map(([k, lbl]) => (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => setBuildingKind(k)}
+                        className={`rounded px-2 py-0.5 cursor-pointer whitespace-nowrap shrink-0 ${
+                          buildingKind === k
+                            ? 'bg-amber-600/30 text-amber-200 border border-amber-500/50'
+                            : 'text-stone-300 bg-stone-950 border border-stone-800'
+                        }`}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                    <label className="flex items-center gap-1 text-stone-400 font-mono tabular-nums ml-1">
+                      <span>{buildingAngleDeg}°</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={165}
+                        step={15}
+                        value={buildingAngleDeg}
+                        onChange={(e) => setBuildingAngleDeg(Number(e.target.value))}
+                        className="w-16 accent-amber-500"
+                      />
+                    </label>
+                  </div>
+                )}
+
+                {brushTool === 'pin' && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] pl-1 border-l border-stone-800">
+                    <input
+                      type="text"
+                      value={pinLabelDraft}
+                      onChange={(e) => setPinLabelDraft(e.target.value)}
+                      placeholder="Marker name..."
+                      className="w-32 sm:w-36 rounded border border-stone-700 bg-stone-950 px-2 py-0.5 text-xs text-stone-100 focus:border-amber-500 focus:outline-none"
+                    />
+                    <select
+                      value={pinKind}
+                      onChange={(e) => setPinKind(e.target.value as CustomCityPin['kind'])}
+                      className="rounded border border-stone-700 bg-stone-950 px-1.5 py-0.5 text-xs text-stone-200 focus:outline-none"
+                    >
+                      <option value="tavern">Tavern</option>
+                      <option value="landmark">Landmark</option>
+                      <option value="shrine">Shrine</option>
+                      <option value="dock">Dock</option>
+                      <option value="park">Garden</option>
+                    </select>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Clean Unobstructed Map Canvas Viewport */}
+            <div className="relative flex-1 min-h-[260px] bg-stone-950 overflow-hidden">
+              <canvas
+                ref={canvasRef}
+                className={`w-full h-full block touch-none ${
+                  brushTool === 'inspect'
+                    ? hoveredFeature
+                      ? 'cursor-pointer active:cursor-grabbing'
+                      : 'cursor-grab active:cursor-grabbing'
+                    : 'cursor-crosshair'
+                }`}
+                onWheel={(e) => {
+                  e.preventDefault();
+                  const factor = e.deltaY < 0 ? 1.12 : 0.89;
+                  setZoom((prev) =>
+                    Math.max(0.55, Math.min(4.0, Math.round(prev * factor * 100) / 100))
+                  );
+                }}
+                onMouseDown={(e) => {
+                  dragRef.current = {
+                    active: true,
+                    moved: false,
+                    lastX: e.clientX,
+                    lastY: e.clientY,
+                  };
+                }}
+                onMouseMove={(e) => {
+                  if (dragRef.current.active) {
+                    const dx = e.clientX - dragRef.current.lastX;
+                    const dy = e.clientY - dragRef.current.lastY;
+                    if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+                      dragRef.current.moved = true;
+                    }
+                    dragRef.current.lastX = e.clientX;
+                    dragRef.current.lastY = e.clientY;
+                    const dpr = window.devicePixelRatio || 1;
+                    setPan((prev) => ({ x: prev.x + dx * dpr, y: prev.y + dy * dpr }));
+                    return;
                   }
-                  dragRef.current.lastX = e.clientX;
-                  dragRef.current.lastY = e.clientY;
-                  const dpr = window.devicePixelRatio || 1;
-                  setPan((prev) => ({ x: prev.x + dx * dpr, y: prev.y + dy * dpr }));
-                  return;
-                }
-                const pt = clientToLogical(e.clientX, e.clientY);
-                if (!pt) return;
-                const hit = findSlotAtPoint(pt);
-                setHoveredSlotId(hit ? hit.slotId : null);
-              }}
-              onMouseUp={(e) => {
-                const wasMoved = dragRef.current.moved;
-                dragRef.current.active = false;
-                if (!wasMoved) {
                   const pt = clientToLogical(e.clientX, e.clientY);
                   if (!pt) return;
-                  const hit = findSlotAtPoint(pt);
-                  if (hit) {
-                    setSelectedSlotId(hit.slotId);
-                    setRightTab('blueprint');
-                  } else {
-                    setSelectedSlotId(null);
-                  }
-                }
-              }}
-              onMouseLeave={() => {
-                dragRef.current.active = false;
-                setHoveredSlotId(null);
-              }}
-            />
-
-            {/* Canvas Zoom Controls */}
-            <div className="absolute top-3 right-3 flex items-center gap-1 rounded border border-stone-800 bg-stone-950/90 p-1">
-              <button
-                type="button"
-                onClick={() => setZoom((z) => Math.min(4.0, Math.round(z * 1.2 * 100) / 100))}
-                className="p-1.5 rounded text-stone-300 hover:bg-stone-800 cursor-pointer"
-                title="Zoom In"
-              >
-                <ZoomIn className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setZoom((z) => Math.max(0.55, Math.round(z * 0.82 * 100) / 100))}
-                className="p-1.5 rounded text-stone-300 hover:bg-stone-800 cursor-pointer"
-                title="Zoom Out"
-              >
-                <ZoomOut className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setZoom(1.0);
-                  setPan({ x: 0, y: 0 });
+                  setHoveredFeature(findFeatureAtPoint(pt));
                 }}
-                className="p-1.5 rounded text-stone-300 hover:bg-stone-800 cursor-pointer"
-                title="Reset View"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-              </button>
+                onMouseUp={(e) => {
+                  const wasMoved = dragRef.current.moved;
+                  dragRef.current.active = false;
+                  if (!wasMoved) {
+                    const pt = clientToLogical(e.clientX, e.clientY);
+                    if (!pt) return;
+                    handleCanvasToolClick(pt);
+                  }
+                }}
+                onMouseLeave={() => {
+                  dragRef.current.active = false;
+                  setHoveredFeature(null);
+                }}
+                onTouchStart={(e) => {
+                  if (e.touches.length !== 1) return;
+                  const t = e.touches[0];
+                  dragRef.current = {
+                    active: true,
+                    moved: false,
+                    lastX: t.clientX,
+                    lastY: t.clientY,
+                  };
+                }}
+                onTouchMove={(e) => {
+                  if (!dragRef.current.active || e.touches.length !== 1) return;
+                  const t = e.touches[0];
+                  const dx = t.clientX - dragRef.current.lastX;
+                  const dy = t.clientY - dragRef.current.lastY;
+                  if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+                    dragRef.current.moved = true;
+                  }
+                  dragRef.current.lastX = t.clientX;
+                  dragRef.current.lastY = t.clientY;
+                  const dpr = window.devicePixelRatio || 1;
+                  setPan((prev) => ({ x: prev.x + dx * dpr, y: prev.y + dy * dpr }));
+                }}
+                onTouchEnd={(e) => {
+                  const wasMoved = dragRef.current.moved;
+                  dragRef.current.active = false;
+                  if (!wasMoved && e.changedTouches.length === 1) {
+                    const t = e.changedTouches[0];
+                    const pt = clientToLogical(t.clientX, t.clientY);
+                    if (pt) handleCanvasToolClick(pt);
+                  }
+                }}
+              />
+
+              {/* Compact Canvas Zoom Controls (Top-Right Edge Only) */}
+              <div className="absolute top-2.5 right-2.5 flex items-center gap-0.5 rounded border border-stone-800 bg-stone-950/90 p-0.5 shadow-lg">
+                <button
+                  type="button"
+                  onClick={() => setZoom((z) => Math.min(4.0, Math.round(z * 1.2 * 100) / 100))}
+                  className="p-2 sm:p-1.5 rounded text-stone-300 hover:bg-stone-800 cursor-pointer"
+                  title="Zoom In"
+                >
+                  <ZoomIn className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZoom((z) => Math.max(0.55, Math.round(z * 0.82 * 100) / 100))}
+                  className="p-2 sm:p-1.5 rounded text-stone-300 hover:bg-stone-800 cursor-pointer"
+                  title="Zoom Out"
+                >
+                  <ZoomOut className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setZoom(1.0);
+                    setPan({ x: 0, y: 0 });
+                  }}
+                  className="p-2 sm:p-1.5 rounded text-stone-300 hover:bg-stone-800 cursor-pointer"
+                  title="Reset View"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
 
-            {/* Hover Inspection Readout */}
-            <div className="pointer-events-none absolute bottom-3 left-3 max-w-sm rounded border border-stone-800 bg-stone-950/90 px-3 py-2 text-xs">
-              {hoveredFeature ? (
-                <div className="space-y-0.5">
-                  <div className="font-semibold text-amber-200">
-                    {hoveredFeature.level > 0 ? hoveredFeature.builtName : `Empty Plot: ${hoveredFeature.name}`}
+            {/* Dedicated Telemetry Status Bar Below Canvas (Never Covers City Map) */}
+            <div className="shrink-0 border-t border-stone-800 bg-stone-900/80 px-3 py-1.5 text-xs flex items-center justify-between gap-3">
+              {brushTool !== 'inspect' ? (
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
+                  <span className="font-semibold text-amber-200 shrink-0">
+                    {brushTool === 'grove'
+                      ? 'Plant Woodland Grove'
+                      : brushTool === 'building'
+                      ? `Place ${buildingKind === 'living_quarters' ? 'Living Quarters' : buildingKind.charAt(0).toUpperCase() + buildingKind.slice(1)}`
+                      : brushTool === 'plaza'
+                      ? 'Carve Cobblestone Square'
+                      : brushTool === 'pin'
+                      ? `Place Marker: "${pinLabelDraft.trim() || 'City Landmark'}"`
+                      : 'Erase Custom City Feature'}
+                  </span>
+                  <span className="text-[11px] text-stone-400 truncate">
+                    Tap map to apply · Drag to pan · Scroll to zoom
+                  </span>
+                </div>
+              ) : hoveredDetails ? (
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 min-w-0">
+                  <span className="font-semibold text-amber-200 shrink-0">{hoveredDetails.title}</span>
+                  <span className="text-[11px] font-mono tabular-nums text-stone-200 truncate">
+                    {hoveredDetails.hoverResidentLine}
+                  </span>
+                  <span className="hidden sm:inline text-[11px] text-stone-400 shrink-0">
+                    · {hoveredDetails.districtName}
+                  </span>
+                </div>
+              ) : selectedDetails ? (
+                <div className="flex items-center justify-between gap-2 w-full min-w-0">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="font-semibold text-amber-200 shrink-0">{selectedDetails.title}</span>
+                    <span className="text-[11px] font-mono tabular-nums text-stone-300 truncate">
+                      {selectedDetails.hoverResidentLine}
+                    </span>
                   </div>
-                  <div className="text-[11px] font-mono tabular-nums text-stone-400">
-                    {hoveredFeature.level > 0
-                      ? `Level ${hoveredFeature.level}/${hoveredFeature.maxLevel} · Click to inspect or upgrade`
-                      : hoveredFeature.isUnlocked
-                      ? 'Unlocked ward plot · Click to construct'
-                      : 'Locked ward plot'}
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRightTab('inspect');
+                      setMobilePane('panel');
+                    }}
+                    className="lg:hidden px-2 py-0.5 rounded bg-amber-600/25 border border-amber-500/50 text-amber-200 text-[11px] font-medium shrink-0 cursor-pointer"
+                  >
+                    Details →
+                  </button>
                 </div>
               ) : (
-                <div className="text-[11px] text-stone-400">
-                  Drag to pan · Scroll to zoom · Click any ward or landmark to focus its blueprint slot
+                <div className="text-[11px] text-stone-400 truncate">
+                  Hover or tap any house, living quarter, district, gatehouse, ship, road, or field to inspect residents
                 </div>
               )}
             </div>
           </div>
 
-          {/* Right: Side-by-Side Blueprint Builder & Keyed Legend */}
-          <div className="flex flex-col border-t lg:border-t-0 lg:border-l border-stone-800 bg-stone-950 min-h-0">
-            <div className="grid grid-cols-2 border-b border-stone-800 shrink-0">
+          {/* Right: Inspect (Residents & Details), Map Style (Builder), Ward Slots & Keyed Legend */}
+          <div
+            className={`${
+              mobilePane === 'panel' ? 'flex' : 'hidden lg:flex'
+            } flex-1 lg:flex-initial flex-col border-t lg:border-t-0 lg:border-l border-stone-800 bg-stone-950 min-h-0`}
+          >
+            <div className={`grid ${isBuilderMode ? 'grid-cols-4' : 'grid-cols-3'} border-b border-stone-800 shrink-0`}>
+              <button
+                type="button"
+                onClick={() => setRightTab('inspect')}
+                className={`flex items-center justify-center gap-1 py-2.5 px-1 text-xs font-semibold border-b-2 cursor-pointer whitespace-nowrap ${
+                  rightTab === 'inspect'
+                    ? 'border-amber-500 text-amber-300 bg-stone-900/50'
+                    : 'border-transparent text-stone-400 hover:text-stone-200'
+                }`}
+              >
+                <Users className="w-3.5 h-3.5 shrink-0" />
+                <span>Inspect</span>
+              </button>
+              {isBuilderMode && (
+                <button
+                  type="button"
+                  onClick={() => setRightTab('aesthetics')}
+                  className={`flex items-center justify-center gap-1 py-2.5 px-1 text-xs font-semibold border-b-2 cursor-pointer whitespace-nowrap ${
+                    rightTab === 'aesthetics'
+                      ? 'border-amber-500 text-amber-300 bg-stone-900/50'
+                      : 'border-transparent text-stone-400 hover:text-stone-200'
+                  }`}
+                >
+                  <Palette className="w-3.5 h-3.5 shrink-0" />
+                  <span>Style</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setRightTab('blueprint')}
-                className={`flex items-center justify-center gap-1.5 py-2.5 text-xs font-semibold border-b-2 cursor-pointer whitespace-nowrap ${
+                className={`flex items-center justify-center gap-1 py-2.5 px-1 text-xs font-semibold border-b-2 cursor-pointer whitespace-nowrap ${
                   rightTab === 'blueprint'
                     ? 'border-amber-500 text-amber-300 bg-stone-900/50'
                     : 'border-transparent text-stone-400 hover:text-stone-200'
                 }`}
               >
                 <Layers className="w-3.5 h-3.5 shrink-0" />
-                <span>Blueprint Slots</span>
+                <span>Slots</span>
               </button>
               <button
                 type="button"
                 onClick={() => setRightTab('legend')}
-                className={`flex items-center justify-center gap-1.5 py-2.5 text-xs font-semibold border-b-2 cursor-pointer whitespace-nowrap ${
+                className={`flex items-center justify-center gap-1 py-2.5 px-1 text-xs font-semibold border-b-2 cursor-pointer whitespace-nowrap ${
                   rightTab === 'legend'
                     ? 'border-amber-500 text-amber-300 bg-stone-900/50'
                     : 'border-transparent text-stone-400 hover:text-stone-200'
                 }`}
               >
                 <ScrollText className="w-3.5 h-3.5 shrink-0" />
-                <span>Keyed Legend ({city.legend.length})</span>
+                <span>Legend ({city.legend.length})</span>
               </button>
             </div>
 
             <div className="flex-1 overflow-y-auto p-3.5">
-              {rightTab === 'blueprint' ? (
+              {rightTab === 'inspect' ? (
+                selectedDetails ? (
+                  <div className="space-y-4">
+                    {/* Selected Map Part Header */}
+                    <div className="space-y-2 pb-3 border-b border-stone-800">
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedFeature(null)}
+                          className="flex items-center gap-1 text-[11px] font-medium text-stone-400 hover:text-amber-300 cursor-pointer whitespace-nowrap"
+                        >
+                          <ArrowLeft className="w-3 h-3 shrink-0" />
+                          <span>City Overview</span>
+                        </button>
+                        {selectedDetails.linkedSlot && (
+                          <button
+                            type="button"
+                            onClick={() => setRightTab('blueprint')}
+                            className="rounded border border-amber-500/50 bg-amber-600/20 px-2 py-0.5 text-[11px] font-medium text-amber-200 hover:bg-amber-600/35 cursor-pointer whitespace-nowrap"
+                          >
+                            Manage in Slots
+                          </button>
+                        )}
+                      </div>
+                      <div>
+                        <h3 className="font-cinzel text-sm font-bold text-amber-200 leading-snug">
+                          {selectedDetails.title}
+                        </h3>
+                        <div className="text-[11px] text-stone-400 mt-0.5">
+                          {selectedDetails.category} · {selectedDetails.districtName}
+                        </div>
+                      </div>
+                      <p className="text-xs text-stone-300 leading-relaxed">
+                        {selectedDetails.summary}
+                      </p>
+                    </div>
+
+                    {/* Key Metrics Grid */}
+                    <div className="grid grid-cols-2 gap-2">
+                      {selectedDetails.metrics.map((m) => (
+                        <div
+                          key={m.label}
+                          className="rounded border border-stone-800 bg-stone-900/55 px-2.5 py-1.5"
+                        >
+                          <div className="text-[10px] text-stone-400">{m.label}</div>
+                          <div
+                            className={`text-xs font-mono tabular-nums font-semibold mt-0.5 ${
+                              m.tone === 'good'
+                                ? 'text-emerald-300'
+                                : m.tone === 'warn'
+                                ? 'text-amber-300'
+                                : m.tone === 'bad'
+                                ? 'text-rose-400'
+                                : 'text-stone-100'
+                            }`}
+                          >
+                            {m.value}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Residents & Households */}
+                    <div className="space-y-2 pt-3 border-t border-stone-800">
+                      <div className="flex items-baseline justify-between gap-2">
+                        <h4 className="text-xs font-semibold text-stone-200">
+                          Residents &amp; Households
+                        </h4>
+                        <span className="text-[11px] font-mono tabular-nums text-amber-300">
+                          {selectedDetails.residents.totalCount.toLocaleString()} souls
+                          {selectedDetails.residents.households > 0
+                            ? ` · ${selectedDetails.residents.households} ${
+                                selectedDetails.residents.households === 1 ? 'household' : 'households'
+                              }`
+                            : ''}
+                        </span>
+                      </div>
+
+                      {selectedDetails.residents.occupants.length === 0 ? (
+                        <div className="rounded border border-stone-800 bg-stone-900/40 p-3 text-xs text-stone-400">
+                          No permanent residents stationed at this unbuilt plot yet.
+                        </div>
+                      ) : (
+                        <div className="border border-stone-800 rounded divide-y divide-stone-800 bg-stone-900/35">
+                          {selectedDetails.residents.occupants.map((occ, i) => (
+                            <div key={`${occ.name}_${i}`} className="px-2.5 py-2 space-y-0.5">
+                              <div className="flex items-baseline justify-between gap-2">
+                                <span className="text-xs font-medium text-stone-100">
+                                  {occ.name}
+                                </span>
+                                <span className="text-xs font-mono tabular-nums text-amber-300 shrink-0">
+                                  {occ.headcount.toLocaleString()}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-stone-400">
+                                {occ.occupation} · {occ.note}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {selectedDetails.residents.notableCharacters.length > 0 && (
+                        <div className="space-y-1.5 pt-2">
+                          <div className="text-[11px] font-semibold text-stone-300">
+                            Notable Residents &amp; Lords
+                          </div>
+                          <div className="border border-stone-800 rounded divide-y divide-stone-800 bg-stone-900/35">
+                            {selectedDetails.residents.notableCharacters.map((ch) => (
+                              <div
+                                key={ch.id}
+                                className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs"
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-medium text-stone-100 truncate">
+                                    {ch.name}
+                                  </div>
+                                  <div className="text-[11px] text-stone-400 truncate">
+                                    {ch.title || ch.role}
+                                    {(() => {
+                                      const hLabel = formatHouseDisplayName(ch.houseName, ch.isNobleHouse);
+                                      return hLabel !== 'Commoner' ? ` · ${hLabel}` : '';
+                                    })()}
+                                  </div>
+                                </div>
+                                <span className="text-[11px] font-mono tabular-nums text-stone-400 shrink-0">
+                                  Age {ch.age}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Local Goods & Consumption */}
+                    {selectedDetails.goods.length > 0 && (
+                      <div className="space-y-1 pt-3 border-t border-stone-800">
+                        <div className="text-[11px] font-semibold text-stone-300">
+                          Key Goods &amp; Provisions
+                        </div>
+                        <div className="text-xs text-stone-400 leading-relaxed">
+                          {selectedDetails.goods.join(' · ')}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : demographicsSummary ? (
+                  <div className="space-y-4">
+                    <div className="space-y-1 pb-2.5 border-b border-stone-800">
+                      <h3 className="font-cinzel text-sm font-bold text-amber-200">
+                        Residents &amp; Living Quarters
+                      </h3>
+                      <p className="text-[11px] text-stone-400 leading-snug">
+                        Click any house, living quarter, district, gatehouse, ship, road, or field on the map to inspect its residents.
+                      </p>
+                    </div>
+
+                    {/* City Vital Totals */}
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="rounded border border-stone-800 bg-stone-900/55 px-2.5 py-1.5">
+                        <div className="text-[10px] text-stone-400">Population</div>
+                        <div className="text-xs font-mono tabular-nums font-semibold text-stone-100 mt-0.5">
+                          {demographicsSummary.totalPopulation.toLocaleString()}
+                        </div>
+                      </div>
+                      <div className="rounded border border-stone-800 bg-stone-900/55 px-2.5 py-1.5">
+                        <div className="text-[10px] text-stone-400">Living Standard &amp; Unrest</div>
+                        <div className="text-xs font-mono tabular-nums font-semibold text-amber-300 mt-0.5">
+                          {demographicsSummary.overallSol.toFixed(2)} · {demographicsSummary.overallUnrest}%
+                        </div>
+                      </div>
+                      <div className="rounded border border-stone-800 bg-stone-900/55 px-2.5 py-1.5">
+                        <div className="text-[10px] text-stone-400">Food Security</div>
+                        <div
+                          className={`text-xs font-mono tabular-nums font-semibold mt-0.5 ${
+                            demographicsSummary.foodSecurity === 'FAMINE'
+                              ? 'text-rose-400'
+                              : demographicsSummary.foodSecurity === 'RATIONED'
+                              ? 'text-amber-300'
+                              : 'text-emerald-300'
+                          }`}
+                        >
+                          {demographicsSummary.foodSecurity} ({demographicsSummary.foodReservesMonths} mo)
+                        </div>
+                      </div>
+                      <div className="rounded border border-stone-800 bg-stone-900/55 px-2.5 py-1.5">
+                        <div className="text-[10px] text-stone-400">Garrison &amp; Levies</div>
+                        <div className="text-xs font-mono tabular-nums font-semibold text-stone-100 mt-0.5">
+                          {demographicsSummary.garrisonCount}/{demographicsSummary.garrisonMax} · {demographicsSummary.levyPool} levy
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Social Strata Table */}
+                    <div className="space-y-1.5 pt-2 border-t border-stone-800">
+                      <div className="text-xs font-semibold text-stone-200">
+                        Population by Social Class
+                      </div>
+                      <div className="border border-stone-800 rounded divide-y divide-stone-800 bg-stone-900/35">
+                        {demographicsSummary.strataList.map((st) => (
+                          <div key={st.stratum} className="px-2.5 py-2 flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="text-xs font-medium text-stone-100">
+                                {st.stratum}
+                              </div>
+                              <div className="text-[11px] font-mono tabular-nums text-stone-400">
+                                SoL {st.standardOfLiving.toFixed(2)} · {st.sentiment} · {Math.round(st.unrest)}% unrest
+                              </div>
+                            </div>
+                            <div className="text-right font-mono tabular-nums shrink-0">
+                              <div className="text-xs font-semibold text-amber-200">
+                                {st.count.toLocaleString()}
+                              </div>
+                              <div className="text-[10px] text-stone-400">
+                                {st.averageIncome.toFixed(1)}g / {st.livingCost.toFixed(1)}g
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Selectable Districts & Quarters */}
+                    <div className="space-y-1.5 pt-2 border-t border-stone-800">
+                      <div className="text-xs font-semibold text-stone-200">
+                        City Districts &amp; Living Quarters
+                      </div>
+                      <div className="border border-stone-800 rounded divide-y divide-stone-800 bg-stone-900/35">
+                        {demographicsSummary.districtSummaries.map((dist) => (
+                          <button
+                            key={dist.id}
+                            type="button"
+                            onMouseEnter={() => setHoveredFeature({ kind: 'district', id: dist.id })}
+                            onMouseLeave={() => setHoveredFeature(null)}
+                            onClick={() => setSelectedFeature({ kind: 'district', id: dist.id })}
+                            className="w-full flex items-center justify-between gap-2 px-2.5 py-2 text-left hover:bg-stone-900 transition-colors cursor-pointer"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-medium text-stone-100 truncate">
+                                {dist.name}
+                              </div>
+                              <div className="text-[11px] text-stone-400 truncate">
+                                {dist.stratumLabel} · {dist.sentiment}
+                              </div>
+                            </div>
+                            <div className="text-right font-mono tabular-nums shrink-0">
+                              <div className="text-xs text-amber-300">
+                                ~{dist.residentCount.toLocaleString()}
+                              </div>
+                              <div className="text-[10px] text-stone-400">
+                                SoL {dist.sol.toFixed(2)}
+                              </div>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Notable Residents */}
+                    {demographicsSummary.notableResidents.length > 0 && (
+                      <div className="space-y-1.5 pt-2 border-t border-stone-800">
+                        <div className="text-xs font-semibold text-stone-200">
+                          Notable Residents &amp; Officeholders
+                        </div>
+                        <div className="border border-stone-800 rounded divide-y divide-stone-800 bg-stone-900/35">
+                          {demographicsSummary.notableResidents.map((ch) => (
+                            <div
+                              key={ch.id}
+                              className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <div className="font-medium text-stone-100 truncate">{ch.name}</div>
+                                <div className="text-[11px] text-stone-400 truncate">
+                                  {ch.title || ch.role}
+                                  {(() => {
+                                    const hLabel = formatHouseDisplayName(ch.houseName, ch.isNobleHouse);
+                                    return hLabel !== 'Commoner' ? ` · ${hLabel}` : '';
+                                  })()}
+                                </div>
+                              </div>
+                              <span className="text-[11px] font-mono tabular-nums text-stone-400 shrink-0">
+                                Age {ch.age}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : null
+              ) : isBuilderMode && rightTab === 'aesthetics' ? (
+                <div className="space-y-4">
+                  {/* Cartographic Theme Selector */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-300">
+                        Cartographic Style
+                      </h3>
+                      <span className="text-[11px] font-mono text-stone-500">
+                        Live Canvas & Export
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 gap-1.5">
+                      {(Object.keys(CITY_STYLE_THEMES) as CityMapStylePreset[]).map((presetKey) => {
+                        const th = CITY_STYLE_THEMES[presetKey];
+                        const active = stylePreset === presetKey;
+                        return (
+                          <button
+                            key={presetKey}
+                            type="button"
+                            disabled={!onUpdateWorld}
+                            onClick={() => patchCityConfig({ stylePreset: presetKey })}
+                            className={`flex items-center justify-between gap-2.5 rounded-lg border px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                              active
+                                ? 'border-amber-500/80 bg-amber-950/25'
+                                : 'border-stone-800 bg-stone-900/50 hover:bg-stone-900'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-stone-100">
+                                {th.name}
+                              </div>
+                              <div className="text-[11px] text-stone-400 truncate">
+                                {th.subtitle}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <span
+                                className="w-3.5 h-3.5 rounded-sm border border-black/30"
+                                style={{ backgroundColor: th.swatchGround }}
+                                title="Paper Ground"
+                              />
+                              <span
+                                className="w-3.5 h-3.5 rounded-sm border border-black/30"
+                                style={{ backgroundColor: th.swatchWater }}
+                                title="Water"
+                              />
+                              <span
+                                className="w-3.5 h-3.5 rounded-sm border border-black/30"
+                                style={{ backgroundColor: th.swatchRoof }}
+                                title="Roofs"
+                              />
+                              <span
+                                className="w-3.5 h-3.5 rounded-sm border border-white/20"
+                                style={{ backgroundColor: th.swatchInk }}
+                                title="Linework Ink"
+                              />
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Layout & Proportions Controls */}
+                  <div className="space-y-3 pt-3 border-t border-stone-800">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-300">
+                        Urban Layout & Proportions
+                      </h3>
+                      {onUpdateWorld && (
+                        <button
+                          type="button"
+                          onClick={handleRandomizeCity}
+                          className="flex items-center gap-1 rounded border border-amber-500/50 bg-amber-600/20 px-2 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-600/35 cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          <Shuffle className="w-3 h-3 shrink-0" />
+                          <span>Randomize City</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <label className="block space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-stone-300">Building Density</span>
+                        <span className="font-mono tabular-nums text-amber-300">
+                          {Math.round((planConfig.densityScale ?? 1) * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.6}
+                        max={1.45}
+                        step={0.05}
+                        disabled={!onUpdateWorld}
+                        value={planConfig.densityScale ?? 1}
+                        onChange={(e) =>
+                          patchCityConfig({ densityScale: Number(e.target.value) })
+                        }
+                        className="w-full accent-amber-500"
+                      />
+                    </label>
+
+                    <label className="block space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-stone-300">Street Organicity</span>
+                        <span className="font-mono tabular-nums text-amber-300">
+                          {Math.round((planConfig.organicity ?? 1) * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.45}
+                        max={1.7}
+                        step={0.05}
+                        disabled={!onUpdateWorld}
+                        value={planConfig.organicity ?? 1}
+                        onChange={(e) =>
+                          patchCityConfig({ organicity: Number(e.target.value) })
+                        }
+                        className="w-full accent-amber-500"
+                      />
+                    </label>
+
+                    {city.hasRiver && (
+                      <label className="block space-y-1">
+                        <div className="flex justify-between text-[11px]">
+                          <span className="text-stone-300">River Channel Width</span>
+                          <span className="font-mono tabular-nums text-amber-300">
+                            {Math.round((planConfig.riverWidthScale ?? 1) * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.6}
+                          max={1.8}
+                          step={0.1}
+                          disabled={!onUpdateWorld}
+                          value={planConfig.riverWidthScale ?? 1}
+                          onChange={(e) =>
+                            patchCityConfig({ riverWidthScale: Number(e.target.value) })
+                          }
+                          className="w-full accent-amber-500"
+                        />
+                      </label>
+                    )}
+
+                    <div className="space-y-1">
+                      <div className="text-[11px] text-stone-300">Wall & Fortification Style</div>
+                      <div className="grid grid-cols-5 gap-1">
+                        {(
+                          [
+                            ['auto', 'Auto'],
+                            ['open', 'Open'],
+                            ['palisade', 'Wood'],
+                            ['stone', 'Stone'],
+                            ['star', 'Star'],
+                          ] as const
+                        ).map(([val, lbl]) => {
+                          const active = (planConfig.wallStyleOverride || 'auto') === val;
+                          return (
+                            <button
+                              key={val}
+                              type="button"
+                              disabled={!onUpdateWorld}
+                              onClick={() => patchCityConfig({ wallStyleOverride: val })}
+                              className={`rounded border py-1 text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                                active
+                                  ? 'border-amber-500/70 bg-amber-600/25 text-amber-200'
+                                  : 'border-stone-800 bg-stone-900 text-stone-400 hover:text-stone-200'
+                              }`}
+                            >
+                              {lbl}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Cartographic Layer Toggles */}
+                  <div className="space-y-2 pt-3 border-t border-stone-800">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-300">
+                      Map Dressing & Labels
+                    </h3>
+                    <div className="space-y-1.5 text-xs">
+                      <label className="flex items-center justify-between rounded border border-stone-800 bg-stone-900/40 px-2.5 py-1.5 cursor-pointer">
+                        <span className="text-stone-200">District & Ward Names</span>
+                        <input
+                          type="checkbox"
+                          checked={showDistrictNames}
+                          disabled={!onUpdateWorld}
+                          onChange={(e) =>
+                            patchCityConfig({ showDistrictNames: e.target.checked })
+                          }
+                          className="accent-amber-500"
+                        />
+                      </label>
+                      <label className="flex items-center justify-between rounded border border-stone-800 bg-stone-900/40 px-2.5 py-1.5 cursor-pointer">
+                        <span className="text-stone-200">Street & Bridge Names</span>
+                        <input
+                          type="checkbox"
+                          checked={showStreetLabels}
+                          disabled={!onUpdateWorld}
+                          onChange={(e) =>
+                            patchCityConfig({ showStreetLabels: e.target.checked })
+                          }
+                          className="accent-amber-500"
+                        />
+                      </label>
+                      <label className="flex items-center justify-between rounded border border-stone-800 bg-stone-900/40 px-2.5 py-1.5 cursor-pointer">
+                        <span className="text-stone-200">Civic Waterworks & Canals</span>
+                        <input
+                          type="checkbox"
+                          checked={showWaterworks}
+                          disabled={!onUpdateWorld}
+                          onChange={(e) =>
+                            patchCityConfig({ showWaterworks: e.target.checked })
+                          }
+                          className="accent-amber-500"
+                        />
+                      </label>
+                      <label className="flex items-center justify-between rounded border border-stone-800 bg-stone-900/40 px-2.5 py-1.5 cursor-pointer">
+                        <span className="text-stone-200">Woodland Copses & Orchards</span>
+                        <input
+                          type="checkbox"
+                          checked={showFoliage}
+                          disabled={!onUpdateWorld}
+                          onChange={(e) =>
+                            patchCityConfig({ showFoliage: e.target.checked })
+                          }
+                          className="accent-amber-500"
+                        />
+                      </label>
+                      <label className="flex items-center justify-between rounded border border-stone-800 bg-stone-900/40 px-2.5 py-1.5 cursor-pointer">
+                        <span className="text-stone-200">Map Frame, Cartouche & Compass</span>
+                        <input
+                          type="checkbox"
+                          checked={showCartouche}
+                          disabled={!onUpdateWorld}
+                          onChange={(e) =>
+                            patchCityConfig({ showCartouche: e.target.checked })
+                          }
+                          className="accent-amber-500"
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  {onUpdateWorld && (customEditCount > 0 || (planConfig.layoutSeedOffset || 0) > 0) && (
+                    <div className="pt-2 border-t border-stone-800 flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-mono tabular-nums text-stone-400">
+                        {customEditCount} custom canvas items
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleResetCustomizations}
+                        className="flex items-center gap-1 rounded border border-rose-700/50 bg-rose-950/30 px-2.5 py-1 text-[11px] text-rose-200 hover:bg-rose-900/40 cursor-pointer whitespace-nowrap"
+                      >
+                        <Trash2 className="w-3 h-3 shrink-0" />
+                        <span>Reset Plan Edits</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : rightTab === 'blueprint' ? (
                 <SettlementBlueprintPanel
                   burg={liveBurg}
                   world={world}
                   onUpdateWorld={onUpdateWorld}
                   hoveredSlotId={hoveredSlotId}
-                  onHoverSlot={setHoveredSlotId}
+                  onHoverSlot={(slotId) =>
+                    setHoveredFeature(slotId ? { kind: 'slot', id: slotId } : null)
+                  }
                   selectedSlotId={selectedSlotId}
-                  onSelectSlot={setSelectedSlotId}
+                  onSelectSlot={(slotId) =>
+                    setSelectedFeature(slotId ? { kind: 'slot', id: slotId } : null)
+                  }
                 />
               ) : (
                 <div className="space-y-2.5">
                   <div className="text-xs text-stone-400 leading-snug">
-                    Built settlement slots (1–8) and nearby chronicle pins (up to 10) are keyed directly onto the parchment export.
+                    Built settlement slots, custom city markers, and chronicle pins are keyed directly onto the exported folio. Click any item or map area to inspect its residents.
                   </div>
 
                   {city.legend.length === 0 ? (
                     <div className="rounded border border-stone-800 bg-stone-900/40 p-4 text-center text-xs text-stone-500">
-                      No built landmarks or map pins yet. Construct a ward slot to populate the keyed legend.
+                      No built landmarks or map pins yet. Construct a ward slot or drop a Marker to populate the keyed legend.
                     </div>
                   ) : (
                     <div className="border border-stone-800 rounded divide-y divide-stone-800 bg-stone-900/35">
-                      {city.legend.map((item) => (
-                        <button
-                          key={`${item.kind}_${item.id}`}
-                          type="button"
-                          onMouseEnter={() => {
-                            if (item.kind === 'slot') setHoveredSlotId(item.id);
-                          }}
-                          onMouseLeave={() => setHoveredSlotId(null)}
-                          onClick={() => {
-                            if (item.kind === 'slot') {
-                              setSelectedSlotId(item.id);
-                            }
-                          }}
-                          className="w-full flex items-start gap-2.5 px-3 py-2.5 text-left hover:bg-stone-900 transition-colors cursor-pointer"
-                        >
-                          <span className="w-5 h-5 rounded-full bg-stone-950 border border-amber-500/60 text-amber-200 font-mono tabular-nums text-[11px] font-bold flex items-center justify-center shrink-0 mt-0.5">
-                            {item.number}
-                          </span>
-                          <div className="min-w-0 flex-1">
-                            <div className="text-xs font-semibold text-stone-100 truncate">
-                              {item.title}
+                      {city.legend.map((item) => {
+                        const isUserPin = (planConfig.customPins || []).some(
+                          (cp) => cp.id === item.id
+                        );
+                        const isCustomPin =
+                          isUserPin ||
+                          (city.customPins || []).some((cp) => cp.id === item.id);
+                        const featureTarget: CityFeatureSelection =
+                          item.kind === 'slot'
+                            ? { kind: 'slot', id: item.id }
+                            : isCustomPin
+                            ? { kind: 'custom_pin', id: item.id }
+                            : { kind: 'pin', id: item.id };
+                        return (
+                          <div
+                            key={`${item.kind}_${item.id}`}
+                            onMouseEnter={() => setHoveredFeature(featureTarget)}
+                            onMouseLeave={() => setHoveredFeature(null)}
+                            onClick={() => {
+                              setSelectedFeature(featureTarget);
+                              setRightTab('inspect');
+                            }}
+                            className="w-full flex items-start gap-2.5 px-3 py-2.5 text-left hover:bg-stone-900 transition-colors cursor-pointer"
+                          >
+                            <span className="w-5 h-5 rounded-full bg-stone-950 border border-amber-500/60 text-amber-200 font-mono tabular-nums text-[11px] font-bold flex items-center justify-center shrink-0 mt-0.5">
+                              {item.number}
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="text-xs font-semibold text-stone-100 truncate">
+                                {item.title}
+                              </div>
+                              <div className="text-[11px] text-stone-400 truncate">
+                                {item.subtitle}
+                              </div>
                             </div>
-                            <div className="text-[11px] text-stone-400 truncate">
-                              {item.subtitle}
-                            </div>
+                            {isUserPin && canEditCity && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  patchCityConfig({
+                                    customPins: (planConfig.customPins || []).filter(
+                                      (cp) => cp.id !== item.id
+                                    ),
+                                  });
+                                }}
+                                title="Remove Custom Marker"
+                                className="p-1 text-stone-500 hover:text-rose-400 shrink-0 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </div>
-                        </button>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -1130,4 +2232,6 @@ export const CityMapModal: React.FC<CityMapModalProps> = ({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
 };

@@ -19,19 +19,29 @@ export function cloneWorldState(world: WorldState): WorldState {
     return nonMilitaryKept <= 400;
   });
   const rawLore = world.loreEntities || [];
+  const cloneLore = (e: WorldState['loreEntities'][number]) => ({
+    ...e,
+    tags: e.tags ? [...e.tags] : undefined,
+    plates: e.plates ? e.plates.map((p) => ({ ...p })) : undefined,
+    linkedIds: e.linkedIds ? [...e.linkedIds] : undefined,
+  });
   const loreEntities =
     rawLore.length <= 450
-      ? [...rawLore]
+      ? rawLore.map(cloneLore)
       : [
-          ...rawLore.filter((e) => !e.id.startsWith('lore_dyn_')),
-          ...rawLore.filter((e) => e.id.startsWith('lore_dyn_')).slice(0, 60),
+          ...rawLore.filter((e) => !e.id.startsWith('lore_dyn_')).map(cloneLore),
+          ...rawLore.filter((e) => e.id.startsWith('lore_dyn_')).slice(0, 60).map(cloneLore),
         ];
 
   return {
     ...world,
+    compendiumConfig: world.compendiumConfig ? { ...world.compendiumConfig } : undefined,
     settings: {
       ...world.settings,
       terrainSim: { ...world.settings.terrainSim },
+      enabledOptionalPlugins: world.settings.enabledOptionalPlugins
+        ? { ...world.settings.enabledOptionalPlugins }
+        : undefined,
     },
     // Shallow-clone cell scalar fields while sharing static polygon arrays
     cells: cells.map((c) => ({ ...c })),
@@ -42,6 +52,9 @@ export function cloneWorldState(world: WorldState): WorldState {
       coatOfArms: r.coatOfArms ? cloneCoatOfArmsData(r.coatOfArms) : undefined,
       alliedRealmIds: r.alliedRealmIds ? [...r.alliedRealmIds] : undefined,
       enemyRealmIds: r.enemyRealmIds ? [...r.enemyRealmIds] : undefined,
+      tradePactRealmIds: r.tradePactRealmIds ? [...r.tradePactRealmIds] : undefined,
+      embargoedRealmIds: r.embargoedRealmIds ? [...r.embargoedRealmIds] : undefined,
+      councilTasks: r.councilTasks ? { ...r.councilTasks } : undefined,
       diplomaticRelations: r.diplomaticRelations ? { ...r.diplomaticRelations } : undefined,
       truceUntilYearByRealm: r.truceUntilYearByRealm ? { ...r.truceUntilYearByRealm } : undefined,
       budget: r.budget
@@ -76,33 +89,50 @@ export function cloneWorldState(world: WorldState): WorldState {
         ? Object.fromEntries(Object.entries(b.buildingSlots).map(([k, v]) => [k, { ...v }]))
         : undefined,
       coatOfArms: b.coatOfArms ? cloneCoatOfArmsData(b.coatOfArms) : undefined,
+      taverns: b.taverns
+        ? b.taverns.map((t) => ({
+            ...t,
+            rumorTags: [...(t.rumorTags || [])],
+          }))
+        : undefined,
     })),
-    characters: world.characters.map((ch) => ({
-      ...ch,
-      personalityTraits: [...(ch.personalityTraits || [])],
-      congenitalTraits: [...(ch.congenitalTraits || [])],
-      physicalHealthTraits: [...(ch.physicalHealthTraits || [])],
-      commanderTraits: [...(ch.commanderTraits || [])],
-      lifestyleTraits: [...(ch.lifestyleTraits || [])],
-      v17Traits: [...(ch.v17Traits || [])],
-      knownSecrets: [...(ch.knownSecrets || [])],
-      hooksHeld: (ch.hooksHeld || []).map((h) => ({ ...h })),
-      hooksOnMe: (ch.hooksOnMe || []).map((h) => ({ ...h })),
-      opinions: { ...(ch.opinions || {}) },
-      children: ch.children ? [...ch.children] : undefined,
-      claims: ch.claims ? ch.claims.map((cl) => ({ ...cl })) : undefined,
-      crimes: ch.crimes ? ch.crimes.map((cr) => ({ ...cr })) : undefined,
-      grudges: ch.grudges ? ch.grudges.map((g) => ({ ...g })) : undefined,
-      vassalIds: ch.vassalIds ? [...ch.vassalIds] : undefined,
-      heldHoldingIds: ch.heldHoldingIds ? [...ch.heldHoldingIds] : undefined,
-      activeScheme: ch.activeScheme ? { ...ch.activeScheme } : undefined,
-      courtPosition: ch.courtPosition ? { ...ch.courtPosition } : undefined,
-      organicGravitas: ch.organicGravitas ? { ...ch.organicGravitas } : undefined,
-      coatOfArms: ch.coatOfArms ? cloneCoatOfArmsData(ch.coatOfArms) : undefined,
-      lifestylePerks: ch.lifestylePerks ? [...ch.lifestylePerks] : undefined,
-      lifestyleXp: ch.lifestyleXp,
-      completedAmbitions: ch.completedAmbitions ? [...ch.completedAmbitions] : undefined,
-    })),
+    characters: world.characters.map((ch) =>
+      ch.isAlive === false
+        ? ch
+        : {
+            ...ch,
+            personalityTraits: [...(ch.personalityTraits || [])],
+            congenitalTraits: [...(ch.congenitalTraits || [])],
+            physicalHealthTraits: [...(ch.physicalHealthTraits || [])],
+            commanderTraits: [...(ch.commanderTraits || [])],
+            lifestyleTraits: [...(ch.lifestyleTraits || [])],
+            v17Traits: [...(ch.v17Traits || [])],
+            knownSecrets: [...(ch.knownSecrets || [])],
+            hooksHeld: (ch.hooksHeld || []).map((h) => ({ ...h })),
+            hooksOnMe: (ch.hooksOnMe || []).map((h) => ({ ...h })),
+            opinions: { ...(ch.opinions || {}) },
+            children: ch.children ? [...ch.children] : undefined,
+            claims: ch.claims ? ch.claims.map((cl) => ({ ...cl })) : undefined,
+            crimes: ch.crimes ? ch.crimes.map((cr) => ({ ...cr })) : undefined,
+            grudges: ch.grudges ? ch.grudges.map((g) => ({ ...g })) : undefined,
+            judicialStigmas: ch.judicialStigmas ? [...ch.judicialStigmas] : undefined,
+            vassalIds: ch.vassalIds ? [...ch.vassalIds] : undefined,
+            heldHoldingIds: ch.heldHoldingIds ? [...ch.heldHoldingIds] : undefined,
+            activeScheme: ch.activeScheme ? { ...ch.activeScheme } : undefined,
+            courtPosition: ch.courtPosition ? { ...ch.courtPosition } : undefined,
+            organicGravitas: ch.organicGravitas ? { ...ch.organicGravitas } : undefined,
+            coatOfArms: ch.coatOfArms ? cloneCoatOfArmsData(ch.coatOfArms) : undefined,
+            lifestylePerks: ch.lifestylePerks ? [...ch.lifestylePerks] : undefined,
+            lifestyleXp: ch.lifestyleXp,
+            completedAmbitions: ch.completedAmbitions ? [...ch.completedAmbitions] : undefined,
+            epithet: ch.epithet,
+            activeThoughts: ch.activeThoughts ? ch.activeThoughts.map((mt) => ({ ...mt })) : undefined,
+            memories: ch.memories ? ch.memories.map((mem) => ({ ...mem })) : undefined,
+            skillPassions: ch.skillPassions ? { ...ch.skillPassions } : undefined,
+            lastInspirationYear: ch.lastInspirationYear,
+            inspirationDiscountPct: ch.inspirationDiscountPct,
+          }
+    ),
     history,
     sagas: [...world.sagas],
     loreEntities,
@@ -133,6 +163,18 @@ export function cloneWorldState(world: WorldState): WorldState {
             ? {
                 ...a.lastBattleReport,
                 duelResult: a.lastBattleReport.duelResult ? { ...a.lastBattleReport.duelResult } : undefined,
+                retreatHazardNotes: a.lastBattleReport.retreatHazardNotes ? [...a.lastBattleReport.retreatHazardNotes] : undefined,
+                roundReport: a.lastBattleReport.roundReport
+                  ? {
+                      ...a.lastBattleReport.roundReport,
+                      environment: { ...a.lastBattleReport.roundReport.environment },
+                      retreatHazards: [...a.lastBattleReport.roundReport.retreatHazards],
+                      commanderNotes: [...a.lastBattleReport.roundReport.commanderNotes],
+                      duelReport: a.lastBattleReport.roundReport.duelReport
+                        ? { ...a.lastBattleReport.roundReport.duelReport }
+                        : undefined,
+                    }
+                  : undefined,
               }
             : undefined,
         }))
@@ -144,8 +186,25 @@ export function cloneWorldState(world: WorldState): WorldState {
           targetHoldingIds: [...(w.targetHoldingIds || [])],
           casusBellis: w.casusBellis ? w.casusBellis.map((cb) => ({ ...cb })) : undefined,
           alliedRealmIds: w.alliedRealmIds ? [...w.alliedRealmIds] : undefined,
+          battleLog: w.battleLog
+            ? w.battleLog.map((bl) => ({
+                ...bl,
+                traitNotes: bl.traitNotes ? [...bl.traitNotes] : undefined,
+                roundReport: bl.roundReport
+                  ? {
+                      ...bl.roundReport,
+                      environment: { ...bl.roundReport.environment },
+                      retreatHazards: [...bl.roundReport.retreatHazards],
+                      commanderNotes: [...bl.roundReport.commanderNotes],
+                      duelReport: bl.roundReport.duelReport ? { ...bl.roundReport.duelReport } : undefined,
+                    }
+                  : undefined,
+              }))
+            : undefined,
+          lastTacticByRealm: w.lastTacticByRealm ? { ...w.lastTacticByRealm } : undefined,
         }))
       : [],
+    recentBattles: world.recentBattles ? world.recentBattles.map((rb) => ({ ...rb })) : [],
     provinces: world.provinces
       ? world.provinces.map((p) => ({
           ...p,
@@ -179,6 +238,7 @@ export function cloneWorldState(world: WorldState): WorldState {
           ])
         )
       : {},
+    judicialSentences: world.judicialSentences ? world.judicialSentences.map((js) => ({ ...js })) : [],
     lockedDownProvinces: world.lockedDownProvinces ? [...world.lockedDownProvinces] : [],
     foreignNations: world.foreignNations ? world.foreignNations.map((fn) => ({ ...fn })) : [],
     realmLaws: world.realmLaws ? { ...world.realmLaws } : undefined,
@@ -253,6 +313,11 @@ export function cloneWorldState(world: WorldState): WorldState {
           ])
         )
       : undefined,
+    activePerksByRealm: world.activePerksByRealm
+      ? Object.fromEntries(
+          Object.entries(world.activePerksByRealm).map(([rid, perks]) => [rid, [...(perks || [])]])
+        )
+      : undefined,
     aggressiveExpansion: world.aggressiveExpansion
       ? Object.fromEntries(
           Object.entries(world.aggressiveExpansion).map(([k, v]) => [k, { ...v }])
@@ -279,8 +344,21 @@ export function cloneWorldState(world: WorldState): WorldState {
     pendingDiplomaticProposals: world.pendingDiplomaticProposals
       ? world.pendingDiplomaticProposals.map((p) => ({ ...p, reasons: [...(p.reasons || [])] }))
       : undefined,
+    pluginData: world.pluginData
+      ? Object.fromEntries(
+          Object.entries(world.pluginData).map(([k, v]) => [k, structuredCloneSafe(v)])
+        )
+      : undefined,
     mesh,
     sim,
     rivers,
   };
+}
+
+function structuredCloneSafe(obj: Record<string, unknown>): Record<string, unknown> {
+  try {
+    return JSON.parse(JSON.stringify(obj));
+  } catch {
+    return { ...obj };
+  }
 }

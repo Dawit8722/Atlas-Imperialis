@@ -40,16 +40,25 @@ import {
   Pencil,
   Palette,
   Check,
+  Dices,
 } from 'lucide-react';
 import { CHARACTER_TRAITS, computeCharacterStats, formatCharacterRoleLabel } from '../engine/fantasyTables';
 import { ChronicleEventModal } from './ChronicleEventModal';
 import { V17GrandStrategyPanels } from './V17GrandStrategyPanels';
 import { computeTotalGravitas, PlayerActionEngine } from '../engine/v17GrandStrategyEngine';
+import { getV17Trait } from '../engine/v17TraitDB';
 import { canBestowBanner, getCharacterHeraldStatus } from '../utils/heraldryBridge';
-import { updateRealm, updateCharacter, updateArmy } from '../engine/worldEditor';
+import { updateRealm, updateCharacter, updateArmy, randomizeEntityHeraldry } from '../engine/worldEditor';
 import { motion } from 'motion/react';
 import { CommodityType } from '../types/economy';
 import { takeBankLoan, debaseCurrency, ensureEconomy } from '../engine/economyEngine';
+import { formatHouseDisplayName, sanitizeHouseName } from '../engine/namingEngine';
+import {
+  computeCharacterInfluence,
+  getArchetypeBehavioralProfile,
+  getPrestigeRank,
+  getStatusTraitMechanics,
+} from '../engine/characterStandingEngine';
 
 export type MasterDomain = 'court' | 'war' | 'economy' | 'fief' | 'laws';
 
@@ -72,7 +81,7 @@ export interface CourtDossierProps {
   onClose?: () => void;
 }
 
-export const CourtDossier: React.FC<CourtDossierProps> = ({
+export const CourtDossier: React.FC<CourtDossierProps> = React.memo(({
   world,
   character,
   selectedCharacter,
@@ -98,52 +107,61 @@ export const CourtDossier: React.FC<CourtDossierProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [isEventModalOpen, setIsEventModalOpen] = useState(false);
   const [notificationMsg, setNotificationMsg] = useState<string | null>(null);
+  const isBuilderMode = world.appMode === 'builder';
   const [isEditingRealmName, setIsEditingRealmName] = useState(false);
   const [realmNameDraft, setRealmNameDraft] = useState('');
   const [editingArmyId, setEditingArmyId] = useState<string | null>(null);
   const [armyNameDraft, setArmyNameDraft] = useState('');
 
+  useEffect(() => {
+    if (!isBuilderMode) {
+      setIsEditingRealmName(false);
+      setEditingArmyId(null);
+    }
+  }, [isBuilderMode]);
+
   const realm = selectedRealm || world.realms[0];
+  const charById = useMemo(() => new Map(world.characters.map((c) => [c.id, c])), [world.characters]);
   const livingChars = useMemo(() => world.characters.filter((c) => c.isAlive !== false), [world.characters]);
-  const ruler = livingChars.find((c) => c.id === realm?.rulerId) || livingChars[0] || world.characters[0];
+  const ruler = (realm?.rulerId ? charById.get(realm.rulerId) : undefined) || livingChars[0] || world.characters[0];
   const capital = world.burgs.find((b) => b.id === realm?.capitalBurgId);
   const burg = selectedBurg || capital;
   const county = selectedCounty || (burg ? world.counties.find((c) => c.id === burg.countyId) : undefined);
-  const countyRuler = county ? livingChars.find((c) => c.id === county.rulerId) : undefined;
+  const countyRuler = county?.rulerId ? charById.get(county.rulerId) : undefined;
 
   useEffect(() => {
     const incomingId = character?.id || selectedCharacter?.id;
     if (incomingId) {
-      const target = livingChars.find((c) => c.id === incomingId);
-      if (target && (!realm || target.realmId === realm.id)) {
+      const target = charById.get(incomingId);
+      if (target && target.isAlive !== false && (!realm || target.realmId === realm.id)) {
         setInspectedCharId(incomingId);
         return;
       }
     }
     if (realm) {
       setInspectedCharId((prevId) => {
-        const prevChar = prevId ? livingChars.find((c) => c.id === prevId) : undefined;
-        if (prevChar && prevChar.realmId === realm.id) return prevId;
+        const prevChar = prevId ? charById.get(prevId) : undefined;
+        if (prevChar && prevChar.isAlive !== false && prevChar.realmId === realm.id) return prevId;
         return ruler?.id || null;
       });
     }
-  }, [character?.id, selectedCharacter?.id, realm?.id, ruler?.id, livingChars]);
+  }, [character?.id, selectedCharacter?.id, realm?.id, ruler?.id, charById]);
 
-  const realmChars = useMemo(() => livingChars.filter((c) => c.realmId === realm?.id), [livingChars, realm]);
+  const realmChars = useMemo(() => livingChars.filter((c) => c.realmId === realm?.id), [livingChars, realm?.id]);
   const activeChar = useMemo(() => {
     if (inspectedCharId) {
-      const found = world.characters.find((c) => c.id === inspectedCharId);
+      const found = charById.get(inspectedCharId);
       if (found) return found;
     }
     const propChar = character || selectedCharacter;
     if (propChar) return propChar;
     return ruler;
-  }, [inspectedCharId, world.characters, ruler, character, selectedCharacter]);
+  }, [inspectedCharId, charById, ruler, character, selectedCharacter]);
 
-  const spouse = activeChar?.spouseId ? livingChars.find((c) => c.id === activeChar.spouseId) : undefined;
-  const heir = activeChar?.heirId ? livingChars.find((c) => c.id === activeChar.heirId) : undefined;
-  const rival = activeChar?.rivalId ? livingChars.find((c) => c.id === activeChar.rivalId) : undefined;
-  const lover = activeChar?.loverId ? livingChars.find((c) => c.id === activeChar.loverId) : undefined;
+  const spouse = activeChar?.spouseId ? charById.get(activeChar.spouseId) : undefined;
+  const heir = activeChar?.heirId ? charById.get(activeChar.heirId) : undefined;
+  const rival = activeChar?.rivalId ? charById.get(activeChar.rivalId) : undefined;
+  const lover = activeChar?.loverId ? charById.get(activeChar.loverId) : undefined;
 
   const economy = useMemo(() => ensureEconomy(world), [world]);
   const currentBurgMarket = burg && economy ? economy.burgMarkets[burg.id] : undefined;
@@ -244,15 +262,15 @@ export const CourtDossier: React.FC<CourtDossierProps> = ({
               <div className="flex items-center gap-2.5 min-w-0 flex-1">
                 <button
                   type="button"
-                  onClick={() => onOpenHeraldryStudio?.({ kind: 'realm', id: realm.id, label: realm.name })}
-                  disabled={!onOpenHeraldryStudio}
-                  title={onOpenHeraldryStudio ? 'Edit Realm Coat of Arms' : undefined}
-                  className={onOpenHeraldryStudio ? 'cursor-pointer rounded-md hover:ring-2 hover:ring-amber-400/60 transition-all shrink-0' : 'shrink-0'}
+                  onClick={() => isBuilderMode && onOpenHeraldryStudio?.({ kind: 'realm', id: realm.id, label: realm.name })}
+                  disabled={!isBuilderMode || !onOpenHeraldryStudio}
+                  title={isBuilderMode && onOpenHeraldryStudio ? 'Edit Realm Coat of Arms' : undefined}
+                  className={isBuilderMode && onOpenHeraldryStudio ? 'cursor-pointer rounded-md hover:ring-2 hover:ring-amber-400/60 transition-all shrink-0' : 'shrink-0'}
                 >
                   <HeraldryShield coatOfArms={realm.heraldry} seed={`${realm.id}_${realm.name}`} size={38} />
                 </button>
                 <div className="min-w-0 flex-1">
-                  {isEditingRealmName ? (
+                  {isBuilderMode && isEditingRealmName ? (
                     <div className="flex items-center gap-1">
                       <input
                         type="text"
@@ -315,18 +333,33 @@ export const CourtDossier: React.FC<CourtDossierProps> = ({
               </div>
 
               <div className="flex items-center gap-0.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRealmNameDraft(realm.name);
-                    setIsEditingRealmName((v) => !v);
-                  }}
-                  className="p-1.5 hover:bg-stone-800/60 rounded-md text-stone-400 hover:text-amber-300 transition-colors cursor-pointer"
-                  title="Rename Realm"
-                >
-                  <Pencil className="w-3.5 h-3.5" />
-                </button>
-                {onOpenHeraldryStudio && (
+                {isBuilderMode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRealmNameDraft(realm.name);
+                      setIsEditingRealmName((v) => !v);
+                    }}
+                    className="p-1.5 hover:bg-stone-800/60 rounded-md text-stone-400 hover:text-amber-300 transition-colors cursor-pointer"
+                    title="Rename Realm"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                {isBuilderMode && onUpdateWorld && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onUpdateWorld(randomizeEntityHeraldry(world, 'realm', realm.id));
+                      setNotificationMsg(`Randomized coat of arms for ${realm.name}.`);
+                    }}
+                    className="p-1.5 hover:bg-stone-800/60 rounded-md text-stone-400 hover:text-amber-300 transition-colors cursor-pointer"
+                    title="Randomize Realm Coat of Arms"
+                  >
+                    <Dices className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                {isBuilderMode && onOpenHeraldryStudio && (
                   <button
                     type="button"
                     onClick={() => onOpenHeraldryStudio({ kind: 'realm', id: realm.id, label: realm.name })}
@@ -573,7 +606,7 @@ export const CourtDossier: React.FC<CourtDossierProps> = ({
                             onClick={() => { setInspectedCharId(ruler.id); onSelectCharacter(ruler); }}
                           />
                           {ruler.spouseId && (() => {
-                            const sp = world.characters.find((c) => c.id === ruler.spouseId);
+                            const sp = charById.get(ruler.spouseId);
                             if (!sp) return null;
                             return (
                               <>
@@ -765,13 +798,13 @@ export const CourtDossier: React.FC<CourtDossierProps> = ({
                         </div>
                       ) : (
                         world.armies.map((army) => {
-                          const commander = world.characters.find((c) => c.id === (army.commanderId || army.attackerId));
+                          const commander = charById.get(army.commanderId || army.attackerId);
                           const holding = world.holdings?.find((h) => h.id === army.targetHoldingId);
                           const displayArmyName = army.name || (commander?.name ? `${commander.name}'s Host` : 'Vanguard Army');
                           return (
                             <div key={army.id} className="p-3 rounded-lg border border-white/[0.08] bg-stone-900/50 space-y-1.5 text-[11px]">
                               <div className="flex items-center justify-between gap-2">
-                                {editingArmyId === army.id ? (
+                                {isBuilderMode && editingArmyId === army.id ? (
                                   <div className="flex items-center gap-1 flex-1 min-w-0">
                                     <input
                                       type="text"
@@ -805,17 +838,19 @@ export const CourtDossier: React.FC<CourtDossierProps> = ({
                                   <span className="font-semibold text-stone-200 text-xs flex items-center gap-1.5 min-w-0">
                                     <Swords className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                                     <span className="truncate">{displayArmyName}</span>
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setEditingArmyId(army.id);
-                                        setArmyNameDraft(army.name || displayArmyName);
-                                      }}
-                                      className="p-0.5 text-stone-400 hover:text-amber-300 cursor-pointer shrink-0"
-                                      title="Rename Army"
-                                    >
-                                      <Pencil className="w-3 h-3" />
-                                    </button>
+                                    {isBuilderMode && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingArmyId(army.id);
+                                          setArmyNameDraft(army.name || displayArmyName);
+                                        }}
+                                        className="p-0.5 text-stone-400 hover:text-amber-300 cursor-pointer shrink-0"
+                                        title="Rename Army"
+                                      >
+                                        <Pencil className="w-3 h-3" />
+                                      </button>
+                                    )}
                                   </span>
                                 )}
                                 <span className="font-mono tabular-nums text-amber-300 font-semibold shrink-0">{Math.round(army.strength)} men</span>
@@ -1048,7 +1083,7 @@ export const CourtDossier: React.FC<CourtDossierProps> = ({
       )}
     </>
   );
-};
+});
 
 // ==========================================
 // CHARACTER DETAIL CARD & FEUDAL ACTIONS
@@ -1084,13 +1119,35 @@ const CharacterDetailCard: React.FC<{
   onUpdateWorld,
   onOpenHeraldryStudio,
 }) => {
+  const isBuilderMode = world.appMode === 'builder';
   const [isEditingIdentity, setIsEditingIdentity] = useState(false);
   const [charNameDraft, setCharNameDraft] = useState(char.name);
   const [charTitleDraft, setCharTitleDraft] = useState(char.title);
   const [charHouseDraft, setCharHouseDraft] = useState(char.houseName || '');
   const stats = computeCharacterStats(char);
 
-  const monarch = world.characters.find((c) => c.id === world.monarchId && c.isAlive !== false) || world.characters[0];
+  useEffect(() => {
+    if (!isBuilderMode) {
+      setIsEditingIdentity(false);
+    }
+  }, [isBuilderMode]);
+
+  const resolveActiveRuler = (w: WorldState): Character | undefined => {
+    const targetRealmId = w.playerRealmId || char.realmId;
+    const targetRealm =
+      (targetRealmId ? w.realms.find((r) => r.id === targetRealmId) : undefined) || w.realms[0];
+    if (targetRealm?.rulerId) {
+      const rChar = w.characters.find((c) => c.id === targetRealm.rulerId && c.isAlive !== false);
+      if (rChar) return rChar;
+    }
+    return (
+      w.characters.find((c) => c.id === w.monarchId && c.isAlive !== false) ||
+      w.characters.find((c) => c.isAlive !== false) ||
+      w.characters[0]
+    );
+  };
+
+  const monarch = resolveActiveRuler(world);
   const gravitas = char.organicGravitas ? computeTotalGravitas(char.organicGravitas) : 120;
   const opinionOfMonarch = monarch && monarch.id !== char.id ? (char.opinions?.[monarch.id] ?? 0) : null;
   const heraldStatus = getCharacterHeraldStatus(char, world);
@@ -1098,7 +1155,7 @@ const CharacterDetailCard: React.FC<{
 
   const handleSendGift = () => {
     const updated = cloneWorldState(world);
-    const donor = updated.characters.find((c) => c.id === world.monarchId && c.isAlive !== false) || updated.characters[0];
+    const donor = resolveActiveRuler(updated);
     const target = updated.characters.find((c) => c.id === char.id);
     if (!donor || !target) return;
     PlayerActionEngine.sendGift(donor, target, 50, updated);
@@ -1107,7 +1164,7 @@ const CharacterDetailCard: React.FC<{
 
   const handleBefriend = () => {
     const updated = cloneWorldState(world);
-    const donor = updated.characters.find((c) => c.id === world.monarchId && c.isAlive !== false) || updated.characters[0];
+    const donor = resolveActiveRuler(updated);
     const target = updated.characters.find((c) => c.id === char.id);
     if (!donor || !target) return;
     PlayerActionEngine.befriendCharacter(donor, target, updated);
@@ -1116,7 +1173,7 @@ const CharacterDetailCard: React.FC<{
 
   const handleDenounce = () => {
     const updated = cloneWorldState(world);
-    const donor = updated.characters.find((c) => c.id === world.monarchId && c.isAlive !== false) || updated.characters[0];
+    const donor = resolveActiveRuler(updated);
     const target = updated.characters.find((c) => c.id === char.id);
     if (!donor || !target) return;
     PlayerActionEngine.denounceCharacter(donor, target, updated);
@@ -1125,7 +1182,7 @@ const CharacterDetailCard: React.FC<{
 
   const handleBestowBanner = () => {
     const updated = cloneWorldState(world);
-    const donor = updated.characters.find((c) => c.id === world.monarchId && c.isAlive !== false) || updated.characters[0];
+    const donor = resolveActiveRuler(updated);
     const target = updated.characters.find((c) => c.id === char.id);
     if (!donor || !target) return;
     PlayerActionEngine.bestowPersonalBanner(donor, target, updated);
@@ -1138,10 +1195,10 @@ const CharacterDetailCard: React.FC<{
       <div className="flex items-start gap-3">
         <button
           type="button"
-          onClick={() => onOpenHeraldryStudio?.({ kind: 'character', id: char.id, label: char.name })}
-          disabled={!onOpenHeraldryStudio}
-          title={onOpenHeraldryStudio ? 'Edit Personal Arms' : undefined}
-          className={onOpenHeraldryStudio ? 'cursor-pointer rounded-md hover:ring-2 hover:ring-amber-400/60 transition-all shrink-0' : 'shrink-0'}
+          onClick={() => isBuilderMode && onOpenHeraldryStudio?.({ kind: 'character', id: char.id, label: char.name })}
+          disabled={!isBuilderMode || !onOpenHeraldryStudio}
+          title={isBuilderMode && onOpenHeraldryStudio ? 'Edit Personal Arms' : undefined}
+          className={isBuilderMode && onOpenHeraldryStudio ? 'cursor-pointer rounded-md hover:ring-2 hover:ring-amber-400/60 transition-all shrink-0' : 'shrink-0'}
         >
           <HeraldryShield
             coatOfArms={char.coatOfArms}
@@ -1153,33 +1210,45 @@ const CharacterDetailCard: React.FC<{
         <div className="min-w-0 flex-1">
           <div className="flex items-center justify-between gap-1">
             <div className="font-serif font-bold text-stone-100 truncate text-xs">{char.name}</div>
-            <div className="flex items-center gap-0.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  setCharNameDraft(char.name);
-                  setCharTitleDraft(char.title);
-                  setCharHouseDraft(char.houseName || '');
-                  setIsEditingIdentity((v) => !v);
-                }}
-                className="p-1 text-stone-400 hover:text-amber-300 cursor-pointer"
-                title="Edit Name & Title"
-              >
-                <Pencil className="w-3 h-3" />
-              </button>
-              {onOpenHeraldryStudio && (
+            {isBuilderMode && (
+              <div className="flex items-center gap-0.5 shrink-0">
                 <button
                   type="button"
-                  onClick={() => onOpenHeraldryStudio({ kind: 'character', id: char.id, label: char.name })}
+                  onClick={() => {
+                    setCharNameDraft(char.name);
+                    setCharTitleDraft(char.title);
+                    setCharHouseDraft(char.houseName || '');
+                    setIsEditingIdentity((v) => !v);
+                  }}
                   className="p-1 text-stone-400 hover:text-amber-300 cursor-pointer"
-                  title="Edit Personal Arms"
+                  title="Edit Name & Title"
                 >
-                  <Palette className="w-3 h-3" />
+                  <Pencil className="w-3 h-3" />
                 </button>
-              )}
-            </div>
+                {onUpdateWorld && (
+                  <button
+                    type="button"
+                    onClick={() => onUpdateWorld(randomizeEntityHeraldry(world, 'character', char.id))}
+                    className="p-1 text-stone-400 hover:text-amber-300 cursor-pointer"
+                    title="Randomize Personal Arms"
+                  >
+                    <Dices className="w-3 h-3" />
+                  </button>
+                )}
+                {onOpenHeraldryStudio && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenHeraldryStudio({ kind: 'character', id: char.id, label: char.name })}
+                    className="p-1 text-stone-400 hover:text-amber-300 cursor-pointer"
+                    title="Edit Personal Arms"
+                  >
+                    <Palette className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            )}
           </div>
-          {isEditingIdentity ? (
+          {isBuilderMode && isEditingIdentity ? (
             <div className="mt-1.5 p-2 rounded bg-stone-950/90 border border-amber-500/40 space-y-1.5">
               <input
                 type="text"
@@ -1233,18 +1302,38 @@ const CharacterDetailCard: React.FC<{
             <>
               <div className="text-[11px] text-amber-300 font-medium truncate">{char.title}</div>
               <div className="text-[10px] text-stone-400">
-                <button
-                  type="button"
-                  onClick={() => char.houseName && onOpenHouse?.(char.houseName)}
-                  className="text-amber-300 hover:text-amber-200 underline decoration-amber-500/40 cursor-pointer"
-                >
-                  House {char.houseName}
-                </button>{' '}
+                {sanitizeHouseName(char.houseName) && char.isNobleHouse !== false ? (
+                  <button
+                    type="button"
+                    onClick={() => onOpenHouse?.(sanitizeHouseName(char.houseName))}
+                    className="text-amber-300 hover:text-amber-200 underline decoration-amber-500/40 cursor-pointer"
+                  >
+                    {formatHouseDisplayName(char.houseName, char.isNobleHouse)}
+                  </button>
+                ) : (
+                  <span className="text-stone-300">{formatHouseDisplayName(char.houseName, char.isNobleHouse)}</span>
+                )}{' '}
                 · Age <span className="font-mono tabular-nums">{char.age}</span> · Gravitas <strong className="text-amber-200 font-mono tabular-nums">{gravitas}</strong>
                 {opinionOfMonarch !== null && (
                   <span className="font-mono tabular-nums"> · Opinion {opinionOfMonarch >= 0 ? `+${opinionOfMonarch}` : opinionOfMonarch}</span>
                 )}
               </div>
+              {(() => {
+                const pRank = getPrestigeRank(char.prestige);
+                const inf = computeCharacterInfluence(char, world);
+                const stMech = getStatusTraitMechanics(char.statusTrait);
+                const arch = getArchetypeBehavioralProfile(char.aiArchetype);
+                return (
+                  <div className="text-[10px] text-stone-300/90 mt-0.5 space-y-0.5">
+                    <div className="font-mono tabular-nums text-sky-300/90 truncate" title={`${pRank.summary} | ${inf.summary}`}>
+                      Prestige: {pRank.rank} ({Math.round(char.prestige ?? 0)}) · Influence: {inf.score}/100 ({inf.rank} · {inf.councilVoteWeight}× Vote)
+                    </div>
+                    <div className="text-stone-400 truncate" title={stMech.traitName ? `${stMech.mechanicsSummary} · ${arch.mechanicsSummary}` : arch.mechanicsSummary}>
+                      {stMech.traitName ? `${stMech.traitName}: ${stMech.mechanicsSummary}` : `${arch.archetype}: ${arch.mechanicsSummary}`}
+                    </div>
+                  </div>
+                );
+              })()}
               <div className="text-[10px] text-amber-400/80 truncate mt-0.5" title={heraldStatus.subtitle}>
                 {heraldStatus.label}
               </div>
@@ -1281,6 +1370,92 @@ const CharacterDetailCard: React.FC<{
           <div className="font-bold text-stone-200 text-xs">{stats.learning}</div>
         </div>
       </div>
+
+      {/* Synchronized V17 Traits, Passions, Grudges & Memories */}
+      {(() => {
+        const rawTraits = [
+          ...(char.personalityTraits || []),
+          ...(char.congenitalTraits || []),
+          ...(char.physicalHealthTraits || []),
+          ...(char.educationTrait ? [char.educationTrait] : []),
+          ...(char.lifestyleTraits || []),
+          ...(char.commanderTraits || []),
+          ...(char.statusTrait ? [char.statusTrait] : []),
+          ...(char.v17Traits || []),
+        ];
+        const seen = new Set<string>();
+        const traits: string[] = [];
+        for (const raw of rawTraits) {
+          if (!raw) continue;
+          const key = raw.toLowerCase();
+          if (!seen.has(key)) {
+            seen.add(key);
+            traits.push(raw);
+          }
+        }
+        const passions = Object.entries(char.skillPassions || {}).filter(([, tier]) => Number(tier) > 0);
+        const grudges = char.grudges || [];
+        const memories = char.memories || [];
+        if (traits.length === 0 && passions.length === 0 && grudges.length === 0 && memories.length === 0) {
+          return null;
+        }
+        return (
+          <div className="space-y-2 pt-1 text-[10px]">
+            {traits.length > 0 && (
+              <div className="flex flex-wrap gap-1">
+                {traits.slice(0, 8).map((tId, idx) => {
+                  const def = CHARACTER_TRAITS.find(
+                    (t) => t.id === tId || t.name.toLowerCase() === tId.toLowerCase()
+                  );
+                  const v17Def = getV17Trait(tId);
+                  const label = (def?.name || v17Def?.name || tId).replace(/_/g, ' ');
+                  return (
+                    <span
+                      key={`${tId}_${idx}`}
+                      title={def?.description || v17Def?.description || label}
+                      className="px-1.5 py-0.5 rounded bg-stone-950/70 border border-white/[0.08] text-stone-300"
+                    >
+                      {label}
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+            {passions.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 text-amber-300/90">
+                <span className="uppercase font-semibold text-stone-400">Passions:</span>
+                {passions.map(([key, tier]) => (
+                  <span key={key} className="font-mono">
+                    {tier === 2 ? '🔥🔥' : '🔥'} {key}
+                  </span>
+                ))}
+              </div>
+            )}
+            {grudges.length > 0 && (
+              <div className="border border-rose-900/40 rounded bg-rose-950/20 px-2 py-1 space-y-0.5">
+                <div className="uppercase font-semibold text-rose-400">Active Grudges ({grudges.length})</div>
+                {grudges.slice(0, 2).map((g, i) => (
+                  <div key={i} className="flex justify-between gap-2 text-stone-300">
+                    <span className="truncate">{g.reason}</span>
+                    <span className="font-mono tabular-nums text-rose-400 shrink-0">{g.value}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {memories.length > 0 && (
+              <div className="border border-white/[0.07] rounded bg-stone-950/45 px-2 py-1 space-y-0.5">
+                <div className="uppercase font-semibold text-amber-400/90">Recent Memories ({memories.length})</div>
+                {memories.slice(0, 2).map((m) => (
+                  <div key={m.id} className="text-stone-300 truncate" title={m.detail || m.label}>
+                    <span className="font-mono tabular-nums text-amber-300 mr-1">[{m.year}]</span>
+                    <span>{m.detail || m.label}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Feudal Decrees Tray */}
       <div className="pt-2.5 border-t border-white/[0.08] space-y-2">

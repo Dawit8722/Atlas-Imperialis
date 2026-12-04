@@ -1,4 +1,5 @@
 import React, { useState, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { WorldState, Realm, EstateKind, TradeNodePolicy } from '../types/world';
 import {
   TradeNodeEngine,
@@ -93,7 +94,7 @@ export const EstatesTradeModal: React.FC<EstatesTradeModalProps> = ({
 
   const activeCoalition = (world.coalitions || []).find((c) => c.targetRealmId === realm.id);
 
-  return (
+  const modalNode = (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 select-none">
       <div className="w-full max-w-3xl max-h-[86vh] flex flex-col bg-stone-950 border border-stone-800 rounded-xl shadow-2xl overflow-hidden text-stone-100">
         {/* Header */}
@@ -435,4 +436,6 @@ export const EstatesTradeModal: React.FC<EstatesTradeModalProps> = ({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
 };

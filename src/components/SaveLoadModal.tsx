@@ -33,7 +33,7 @@ export const SaveLoadModal: React.FC<SaveLoadModalProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const worldTitle = world.settings.name || world.realms[0]?.name || 'RealmSmith Campaign';
+  const worldTitle = world.settings.name || world.realms[0]?.name || 'Atlas Imperialis Campaign';
   const worldTemplate = world.settings.template || 'Continents';
 
   useEffect(() => {

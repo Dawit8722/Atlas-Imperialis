@@ -43,6 +43,10 @@ import {
   getSettlementBlueprint,
 } from './settlementDevelopmentEngine';
 import { globalModRegistry } from './modSystem/registryManager';
+import { stepBurgTavernsMonthly } from './tavernEngine';
+import { getActiveOptionalPlugins } from './optionalModules/pluginHost';
+import { recordCharacterMemory, maybeAwardEpithet } from './personalityEngine';
+import { buildWorldIndex, resolveCellByIndex, WorldTickIndex } from '../utils/worldIndex';
 
 // ============================================================================
 // 1. MASTER 52-COMMODITY CATALOG & METADATA (BY GEOGRAPHY, PURPOSE, ACCESSIBILITY, DURABILITY)
@@ -1167,7 +1171,8 @@ export function createDefaultBanks(): BankInstitution[] {
 export function calculateFiscalProfile(
   ruler: Character,
   world: WorldState,
-  economy: EconomyState
+  economy: EconomyState,
+  idx?: WorldTickIndex
 ): FiscalProfile {
   const traits = Array.from(
     new Set([
@@ -1184,20 +1189,21 @@ export function calculateFiscalProfile(
   const stewBonus = computeV17StatModifier(traits, 'STEWARDSHIP');
   const econMultiplier = getHookMultiplier(traits, 'ECONOMY');
 
-  // 1. REAL DEMESNE EXTRACTION (Tied to real town revenues & coffer solvency)
-  const personallyHeld = (world.burgs || []).filter((b) => b.ownerId === ruler.id);
+  // 1. REAL DEMESNE EXTRACTION (Capped workingFloat so large capitals never zero out taxes)
+  const personallyHeld = idx
+    ? idx.burgsByOwner.get(ruler.id) || []
+    : (world.burgs || []).filter((b) => b.ownerId === ruler.id);
 
   let demesne = 0;
   let totalFiefCoffers = 0;
 
   for (const b of personallyHeld) {
-    // Sync town municipal treasury & protect working capital float
     const bMkt = economy.burgMarkets?.[b.id];
     const defaultFloat = Math.max(120, Math.round((b.developmentLevel || 30) * 8 + (b.population || 3000) * 0.018));
     if (b.treasury === undefined) {
       b.treasury = bMkt?.treasury ?? Math.max(180, Math.round((b.developmentLevel || 30) * 14 + (b.population || 5000) * 0.032));
     }
-    const workingFloat = bMkt?.workingCapitalFloat ?? defaultFloat;
+    const workingFloat = Math.min(480, bMkt?.workingCapitalFloat ?? defaultFloat);
     totalFiefCoffers += b.treasury;
 
     const isUnderSiege = (world.activeSieges || []).some(
@@ -1208,79 +1214,85 @@ export function calculateFiscalProfile(
     const strikeFactor = (b.unrest || 0) >= 75 ? 0.35 : 1.0;
     const devastationFactor = Math.max(0.25, 1 - (b.devastation || 0) * 0.0065);
 
-    // Real tax extracted from actual economic output + bespoke economic slot bonuses, never taxing workingCapitalFloat!
     const ledger = b.economicLedger || calculateBurgEconomicLedger(b, world);
     const bMaint = computeBurgBuildingMaintenance(b);
     const baseRev = ledger.totalRevenue + bMaint.taxBonus * 1.15;
     const townRev = baseRev * siegeFactor * famineFactor * strikeFactor * devastationFactor;
-    const targetTax = townRev * 0.085 * (1.0 + stewBonus) * econMultiplier;
+    const targetTax = townRev * 0.20 * (1.0 + stewBonus) * econMultiplier;
+    const minFloorTax = Math.min(Math.max(0, b.treasury) * 0.12, targetTax * 0.35);
 
     const taxableSurplus = Math.max(0, b.treasury - workingFloat);
-    const extractedTax = Math.min(taxableSurplus, targetTax);
+    const extractedTax = Math.max(minFloorTax, Math.min(taxableSurplus, targetTax));
     demesne += extractedTax;
   }
 
-  // Helper for single-vassal feudal tribute obligation (strictly landed fief holders; courtiers owe 0)
+  // 2. VASSAL TITHES (Fixes the 0.075 * 0.14 = 1.05% double-fraction bug)
   const computeSingleVassalTribute = (v: Character, liegeId: string): number => {
-    const vBurgs = (world.burgs || []).filter((b) => b.ownerId === v.id);
+    const vBurgs = idx
+      ? idx.burgsByOwner.get(v.id) || []
+      : (world.burgs || []).filter((b) => b.ownerId === v.id);
     if (vBurgs.length === 0) return 0;
     let vFiefYield = 0;
     for (const vb of vBurgs) {
       const vl = vb.economicLedger || calculateBurgEconomicLedger(vb, world);
-      vFiefYield += vl.totalRevenue * 0.075;
+      vFiefYield += vl.totalRevenue * 0.22;
     }
     const vTierFloor =
       v.titleTier === 'Duke'
-        ? 1.6
+        ? 2.4
         : v.titleTier === 'Count'
-        ? 0.85
+        ? 1.2
         : v.titleTier === 'Mayor'
-        ? 0.45
+        ? 0.6
         : v.titleTier === 'Baron'
-        ? 0.4
+        ? 0.5
         : 0;
     const vOp = v.opinions?.[liegeId] ?? 15;
     const compliance = vOp >= 40 ? 1.15 : vOp <= -30 ? 0.60 : vOp < 0 ? 0.85 : 1.0;
-    const targetTribute = (vFiefYield * 0.14 + vTierFloor) * compliance;
-    return Math.min(Math.max(0, (v.treasury || 0) * 0.24), targetTribute);
+    const targetTribute = (vFiefYield * 0.36 + vTierFloor) * compliance;
+    return Math.min(Math.max(0, ((v.treasury || 0) + vFiefYield) * 0.35), targetTribute);
   };
 
-  // 2. VASSAL TITHES (Transmitted from vassal coffers, not thin air)
-  const vassals = (world.characters || []).filter((c) => c.liegeId === ruler.id && c.isAlive);
+  const vassals = idx
+    ? idx.vassalsByLiege.get(ruler.id) || []
+    : (world.characters || []).filter((c) => c.liegeId === ruler.id && c.isAlive);
   let tribute = 0;
   for (const v of vassals) {
     tribute += computeSingleVassalTribute(v, ruler.id);
   }
 
-  // Tithe owed BY this ruler to their own liege (ensures closed cashflow on vassal ledgers)
-  const liegeChar = ruler.liegeId
-    ? (world.characters || []).find((c) => c.id === ruler.liegeId && c.isAlive)
+  const rawLiege = ruler.liegeId
+    ? idx
+      ? idx.charById.get(ruler.liegeId)
+      : (world.characters || []).find((c) => c.id === ruler.liegeId)
     : undefined;
+  const liegeChar = rawLiege && rawLiege.isAlive !== false ? rawLiege : undefined;
   const tributeOwedToLiege = liegeChar ? computeSingleVassalTribute(ruler, liegeChar.id) : 0;
 
-  // 3. MUNICIPAL TARIFFS & CUSTOMS (Strictly scoped to held fiefs / monarch customs; zero for prisoners/landless)
+  // 3. MUNICIPAL TARIFFS & CUSTOMS
   let tariffs = 0;
   if (!ruler.isImprisoned && !ruler.isBanished && economy.burgMarkets) {
     for (const b of personallyHeld) {
       const m = economy.burgMarkets[b.id];
       if (!m) continue;
-      const localTariff = Math.min(14, m.totalMarketVolume * (m.tariffRate || 0.05) * 0.012);
+      const localTariff = Math.min(18, m.totalMarketVolume * (m.tariffRate || 0.05) * 0.015);
       tariffs += Math.min(Math.max(0, (b.treasury || 0) * 0.18), localTariff);
     }
     if (ruler.role === 'Monarch' && ruler.realmId) {
       const heldIds = new Set(personallyHeld.map((b) => b.id));
-      const nonHeldCustoms = Object.values(economy.burgMarkets)
-        .filter((m) => {
-          if (heldIds.has(m.burgId)) return false;
-          const b = world.burgs?.find((x) => x.id === m.burgId);
-          return Boolean(b && b.stateId === ruler.realmId);
-        })
-        .reduce((acc, m) => acc + m.totalMarketVolume * (m.tariffRate || 0.05) * 0.005, 0);
-      tariffs += Math.min(20, nonHeldCustoms);
+      const realmBurgsList = idx
+        ? idx.burgsByRealm.get(ruler.realmId) || []
+        : (world.burgs || []).filter((x) => x.stateId === ruler.realmId);
+      let nonHeldCustoms = 0;
+      for (const b of realmBurgsList) {
+        if (heldIds.has(b.id)) continue;
+        const m = economy.burgMarkets[b.id];
+        if (m) nonHeldCustoms += m.totalMarketVolume * (m.tariffRate || 0.05) * 0.006;
+      }
+      tariffs += Math.min(28, nonHeldCustoms);
     }
   }
 
-  // Modest royal council stipend for unlanded active courtiers so they stay solvent at court
   const isCouncilOrGuard =
     [
       'Chancellor',
@@ -1302,12 +1314,10 @@ export function calculateFiscalProfile(
       ? 2.5
       : 0;
 
-  // Coin purity & monetary inflation index (computed before expenses so real costs inflate)
   const coinPurity = economy.realmCoinPurity?.[ruler.realmId || ''] ?? 1.0;
   const inflationFactor = Math.round((1.0 / Math.max(0.2, coinPurity)) * 100) / 100;
   const expenseInflationMult = Math.min(2.2, Math.sqrt(inflationFactor));
 
-  // Fiscal Stance & Trait-Based Lifestyle Spending Multiplier
   const fiscalStance = ruler.fiscalStance || 'Balanced';
   const stanceMult = fiscalStance === 'Austerity' ? 0.72 : fiscalStance === 'Lavish' ? 1.45 : 1.0;
   const allTraits = [
@@ -1325,28 +1335,26 @@ export function calculateFiscalProfile(
   }
   traitSpendMult = Math.max(0.65, Math.min(1.85, traitSpendMult));
 
-  // 4. MILITARY, NAVAL TRANSPORT & COURT EXPENSES (Rebalanced to eliminate peacetime bankruptcy spiral)
+  // 4. MILITARY, NAVAL TRANSPORT & COURT EXPENSES
   const hasRaisedLevies = personallyHeld.some((b) => b.leviesRaised);
-  const baseMaAUpkeep = (ruler.menAtArms ?? 0) * 0.018;
+  const baseMaAUpkeep = (ruler.menAtArms ?? 0) * 0.008;
   const ownActiveArmies = (world.armies || []).filter(
     (a) =>
       !a.isReturning &&
       (a.attackerId === ruler.id || (!a.attackerId && a.commanderId === ruler.id))
   );
   const fieldedSoldiers = ownActiveArmies.reduce((acc, a) => acc + Math.max(0, a.strength || 0), 0);
-  const activeFieldUpkeep = fieldedSoldiers * 0.012;
+  const activeFieldUpkeep = fieldedSoldiers * 0.009;
   const armyUpkeep =
     ((hasRaisedLevies ? baseMaAUpkeep * 1.35 : baseMaAUpkeep) + activeFieldUpkeep) *
     expenseInflationMult;
 
-  // Naval transport upkeep: +3.5g per 100 men per month while embarked on chartered ships
   const navalTransportUpkeep =
     ownActiveArmies
       .filter((a) => a.isEmbarked)
       .reduce((acc, a) => acc + (Math.max(0, a.strength || 0) / 100) * 3.5, 0) *
     expenseInflationMult;
 
-  // Automatic Fiscal Austerity & Retrenchment Safeguards (prevents rapid noble bankruptcy)
   const vaultCap = ruler.treasuryCap ?? getDefaultVaultCap(ruler);
   const currentReserves = Math.max(0, ruler.treasury || 0);
   const reserveRatio = currentReserves / Math.max(1, vaultCap);
@@ -1361,32 +1369,30 @@ export function calculateFiscalProfile(
 
   const baseTierCourt =
     ruler.titleTier === 'King' || ruler.titleTier === 'Emperor'
-      ? 9.8
+      ? 5.2
       : ruler.titleTier === 'Duke'
-      ? 4.4
+      ? 3.6
       : ruler.titleTier === 'Count'
-      ? 1.95
+      ? 1.75
       : ruler.titleTier === 'Baron' || ruler.titleTier === 'Mayor'
-      ? 0.9
+      ? 0.85
       : 0.3;
   const effectiveCourtBase =
     personallyHeld.length === 0 && vassals.length === 0 && ruler.role !== 'Monarch'
       ? Math.min(baseTierCourt, 0.8)
       : baseTierCourt;
-  // Royal/Noble Household Court: Great Hall food & drink, silks/furs/wool liveries, court staff wages & hospitality
   const courtSplendorCost =
     ruler.isImprisoned || ruler.isBanished
       ? 0.3
       : Math.max(
           0.3,
-          (effectiveCourtBase + Math.min(18, (ruler.prestige || 40) * 0.008)) *
+          (effectiveCourtBase + Math.min(10, (ruler.prestige || 40) * 0.005)) *
             stanceMult *
             traitSpendMult *
             austerityCourtMult *
             expenseInflationMult
         );
 
-  // 4B. ESTATE, CASTLE & MANORIAL INFRASTRUCTURE MAINTENANCE (Walls, roofs, watchmen, mills, barns, bridges)
   const season = world.currentSeason || 'Spring';
   const weatherWearMult =
     season === 'Winter'
@@ -1407,19 +1413,35 @@ export function calculateFiscalProfile(
     (fiscalStance === 'Austerity' ? 0.82 : fiscalStance === 'Lavish' ? 1.2 : 1.0) *
     expenseInflationMult;
 
-  // 4B-ii. ESTATE MANAGEMENT (Stewards, Bailiffs, Reeves & Manorial Legal Disputes)
   const estateAdministration =
     ruler.isImprisoned || ruler.isBanished || personallyHeld.length === 0
       ? 0
       : (0.2 + personallyHeld.length * 0.25 + Math.min(1.4, demesne * 0.035)) * expenseInflationMult;
 
-  // 4C. HOUSEHOLD, FAMILY & RETINUE UPKEEP
-  const allLivingChildren = (world.characters || []).filter(
-    (c) => c.isAlive && (c.knownFatherId === ruler.id || c.motherId === ruler.id)
-  );
+  const allLivingChildren: Character[] = [];
+  if (idx && ruler.children && ruler.children.length > 0) {
+    for (const cid of ruler.children) {
+      const ch = idx.charById.get(cid);
+      if (ch && ch.isAlive) allLivingChildren.push(ch);
+    }
+  } else if (idx) {
+    const scopeChars = ruler.realmId ? idx.livingByRealm.get(ruler.realmId) || [] : idx.livingChars;
+    for (const c of scopeChars) {
+      if (c.knownFatherId === ruler.id || c.motherId === ruler.id) allLivingChildren.push(c);
+    }
+  } else {
+    for (const c of world.characters || []) {
+      if (c.isAlive && (c.knownFatherId === ruler.id || c.motherId === ruler.id)) {
+        allLivingChildren.push(c);
+      }
+    }
+  }
   const livingChildrenCount = allLivingChildren.length;
   const hasLivingSpouse = Boolean(
-    ruler.spouseId && (world.characters || []).some((c) => c.id === ruler.spouseId && c.isAlive)
+    ruler.spouseId &&
+      (idx
+        ? idx.charById.get(ruler.spouseId)?.isAlive
+        : (world.characters || []).some((c) => c.id === ruler.spouseId && c.isAlive))
   );
   const tierFamilyUnit =
     ruler.titleTier === 'King' || ruler.titleTier === 'Emperor'
@@ -1441,7 +1463,6 @@ export function calculateFiscalProfile(
         austerityHouseholdMult *
         expenseInflationMult;
 
-  // 4C-ii. FEUDAL DUES UPWARD: SCUTAGE ("SHIELD MONEY") & ATTENDING LIEGE'S ROYAL COURT
   const isVassalOfRealm =
     Boolean(liegeChar) && ruler.role !== 'Monarch' && !(world.realms || []).some((r) => r.rulerId === ruler.id);
   const rulerRealmAtWar = Boolean(
@@ -1465,7 +1486,6 @@ export function calculateFiscalProfile(
         stanceMult *
         austerityCourtMult
       : 0;
-  // Scutage applies when the realm is at war and the landed vassal is not personally leading a field army
   const scutageDue =
     isVassalOfRealm &&
     rulerRealmAtWar &&
@@ -1483,13 +1503,12 @@ export function calculateFiscalProfile(
       : 0;
   const scutageAndAidsExpense = (attendingCourtCost + scutageDue) * expenseInflationMult;
 
-  // 4C-iii. YOUNGER SONS PROVISION, MARRIAGE DOWRY RESERVES, CHANTRIES/MONASTERIES & TOURNAMENTS
   const unlandedYoungerSons = allLivingChildren.filter(
     (c) =>
       c.gender !== 'female' &&
       c.age >= 16 &&
       c.id !== ruler.heirId &&
-      !(world.burgs || []).some((b) => b.ownerId === c.id)
+      !(idx ? (idx.burgsByOwner.get(c.id)?.length || 0) > 0 : (world.burgs || []).some((b) => b.ownerId === c.id))
   ).length;
   const unmarriedDaughters = allLivingChildren.filter(
     (c) => c.gender === 'female' && c.age >= 14 && !c.spouseId
@@ -1535,7 +1554,6 @@ export function calculateFiscalProfile(
         austerityCourtMult *
         expenseInflationMult;
 
-  // 4D. MONTHLY FLUCTUATING OUTLAYS & STOCHASTIC SHOCKS (Realistic swings without instant bankruptcy)
   const yearNum = world.currentYear || 1000;
   const monthNum = world.month || 1;
   let hash = 2166136261;
@@ -1582,7 +1600,6 @@ export function calculateFiscalProfile(
     seasonalShockExpense *= austerityShockMult * expenseInflationMult;
   }
 
-  // 4E. PROGRESSIVE VAULT HOARDING DRAG & RESERVE CAP (Prevents unbounded linear treasury growth)
   let vaultHoardingDrag = 0;
   if (currentReserves > vaultCap * 0.72) {
     const overSoft = currentReserves - vaultCap * 0.72;
@@ -1593,10 +1610,10 @@ export function calculateFiscalProfile(
     vaultHoardingDrag += overHard * 0.05;
   }
 
-  // 5. DEBT SERVICING
+  const rulerCrownRealm = idx ? idx.realmByRulerId.get(ruler.id) : (world.realms || []).find((r) => r.rulerId === ruler.id);
   const myLoans = economy.bankInstitutions
     .flatMap((b) => b.activeLoans)
-    .filter((l) => l.borrowerId === ruler.id && !l.isDefaulted);
+    .filter((l) => !l.isDefaulted && (l.borrowerId === ruler.id || (rulerCrownRealm && l.realmId === rulerCrownRealm.id)));
 
   const debtServicing = myLoans.reduce((acc, l) => {
     const monthlyInterest = (l.remainingBalance * l.annualInterestRate) / 12;
@@ -1655,7 +1672,6 @@ export function calculateFiscalProfile(
     austerityTier,
     coinPurity,
     inflationFactor,
-    // Closed circuit tracking
     retainedFiefReserves: Math.round(totalFiefCoffers),
     wagesInjectedLocally:
       Math.round(
@@ -1676,7 +1692,6 @@ export function calculateFiscalProfile(
     tributeOwedToLiege: Math.round(tributeOwedToLiege * 10) / 10,
   };
 }
-
 export function getDefaultVaultCap(char: Character): number {
   if (char.titleTier === 'Emperor') return 5000;
   if (char.titleTier === 'King' || char.role === 'Monarch') return 3200;
@@ -1801,24 +1816,24 @@ export function disburseTreasuryAction(
   };
 }
 
-export function getRealmGDP(realmId: string, world: WorldState): number {
-  const realmBurgs = (world.burgs || []).filter((b) => b.stateId === realmId);
-  if (realmBurgs.length === 0) return 120;
+export function getRealmGDP(realmId: string, world: WorldState, idx?: WorldTickIndex): number {
+  const realmBurgs = idx ? idx.burgsByRealm.get(realmId) || [] : (world.burgs || []).filter((b) => b.stateId === realmId);
+  if (realmBurgs.length === 0) return 0;
   return realmBurgs.reduce((acc, b) => {
     const rev = b.economicLedger?.totalRevenue ?? Math.max(20, (b.developmentLevel || 25) * 1.35);
     return acc + rev;
   }, 0);
 }
-
 export function getRealmChanceryEfficiency(
   realmId: string,
-  world: WorldState
+  world: WorldState,
+  idx?: WorldTickIndex
 ): { taxEfficiency: number; reformSpeedMult: number; paperCoverage: number } {
   const economy = world.economy;
   if (!economy?.burgMarkets) {
     return { taxEfficiency: 1.0, reformSpeedMult: 1.0, paperCoverage: 0.6 };
   }
-  const realmBurgs = (world.burgs || []).filter((b) => b.stateId === realmId);
+  const realmBurgs = idx ? idx.burgsByRealm.get(realmId) || [] : (world.burgs || []).filter((b) => b.stateId === realmId);
   if (realmBurgs.length === 0) {
     return { taxEfficiency: 1.0, reformSpeedMult: 1.0, paperCoverage: 0.6 };
   }
@@ -1912,23 +1927,61 @@ export function ensureRealmBudget(realm: Realm, world: WorldState): RealmBudgetS
   return realm.budget;
 }
 
+export function recordRealmJournalEntry(
+  realm: Realm | undefined,
+  world: WorldState,
+  entry: {
+    statementScope: 'Operating' | 'Investing' | 'Financing' | 'Balance Sheet';
+    debitAccount: string;
+    creditAccount: string;
+    amount: number;
+    memo: string;
+    counterparty?: string;
+  }
+): void {
+  if (!realm || !Number.isFinite(entry.amount) || entry.amount <= 0.05) return;
+  const budget = ensureRealmBudget(realm, world);
+  budget.financialJournal = budget.financialJournal || [];
+  budget.financialJournal.push({
+    id: `je-${realm.id}-${world.currentYear || 0}-${world.month || 1}-${budget.financialJournal.length + 1}`,
+    year: world.currentYear || 1042,
+    month: world.month || 1,
+    statementScope: entry.statementScope,
+    debitAccount: entry.debitAccount,
+    creditAccount: entry.creditAccount,
+    amount: Math.round(entry.amount * 10) / 10,
+    memo: entry.memo,
+    counterparty: entry.counterparty,
+  });
+  if (budget.financialJournal.length > 140) {
+    budget.financialJournal = budget.financialJournal.slice(-140);
+  }
+}
+
 export function recordRealmBudgetExtra(
   realm: Realm | undefined,
   world: WorldState,
   field:
     | 'scutageAndAidsIncome'
+    | 'customsTariffs'
     | 'ransomsPaid'
     | 'administrationAndJustice'
     | 'diplomacyAndPatronage'
     | 'religiousPatronage'
-    | 'buildingSubsidies',
+    | 'buildingSubsidies'
+    | 'debtIssued'
+    | 'debtRepaid'
+    | 'privyContribution'
+    | 'debasementProceeds',
   amount: number
 ): void {
   if (!realm || amount <= 0) return;
   const budget = ensureRealmBudget(realm, world);
   budget.pendingCycleTotals = budget.pendingCycleTotals || {};
   budget.pendingCycleTotals[field] = Math.round(((budget.pendingCycleTotals[field] || 0) + amount) * 10) / 10;
-  budget.lastReport[field] = Math.round(((budget.lastReport[field] || 0) + amount) * 10) / 10;
+  if (field in budget.lastReport) {
+    (budget.lastReport as any)[field] = Math.round((((budget.lastReport as any)[field] || 0) + amount) * 10) / 10;
+  }
 }
 
 export function executeCrownBudgetAction(
@@ -1954,6 +2007,14 @@ export function executeCrownBudgetAction(
     }
     if (monarch) monarch.prestige = (monarch.prestige || 100) + 20;
     recordRealmBudgetExtra(realm, world, 'administrationAndJustice', cost);
+    recordRealmJournalEntry(realm, world, {
+      statementScope: 'Operating',
+      debitAccount: 'Administration & Justice Expense',
+      creditAccount: 'Crown Fisc Cash Vault',
+      amount: cost,
+      memo: 'Dispatched Royal Judges & Circuit Assizes',
+      counterparty: `${realmBurgs.length} Settlements`,
+    });
     return {
       success: true,
       message: `Dispatched Royal Judges & Circuit Assizes across ${realm.name} for ${cost}g (-10 Unrest across fiefs, +20 Prestige).`,
@@ -1977,6 +2038,14 @@ export function executeCrownBudgetAction(
       }
     }
     recordRealmBudgetExtra(realm, world, 'religiousPatronage', cost);
+    recordRealmJournalEntry(realm, world, {
+      statementScope: 'Operating',
+      debitAccount: 'Ecclesiastical Patronage Expense',
+      creditAccount: 'Crown Fisc Cash Vault',
+      amount: cost,
+      memo: 'Endowed Royal Abbey & Chantry',
+      counterparty: 'Clergy Estate',
+    });
     return {
       success: true,
       message: `Endowed a Royal Abbey & Chantry in ${realm.name} for ${cost}g (+65 Piety, +18 Clergy Opinion).`,
@@ -2005,6 +2074,14 @@ export function executeCrownBudgetAction(
   }
   if (monarch) monarch.prestige = (monarch.prestige || 100) + 25;
   recordRealmBudgetExtra(realm, world, 'diplomacyAndPatronage', cost);
+  recordRealmJournalEntry(realm, world, {
+    statementScope: 'Operating',
+    debitAccount: 'Diplomacy & Noble Patronage Expense',
+    creditAccount: 'Crown Fisc Cash Vault',
+    amount: cost,
+    memo: 'Bestowed Royal Patronage & Warhorse Gifts',
+    counterparty: `${vassals.length || 'Court'} Vassals`,
+  });
   return {
     success: true,
     message: `Bestowed ${cost}g in Royal Patronage, Warhorses & Favors upon ${vassals.length || 'court'} noble(s) (+10 Loyalty, +14 Opinion).`,
@@ -2042,21 +2119,27 @@ export function takeDomesticRealmLoan(
   }
 
   const gdp = getRealmGDP(realmId, world);
+  if (gdp <= 0) {
+    return {
+      success: false,
+      message: `${realm.name} holds no taxable settlements to back sovereign bonds.`,
+      amountBorrowed: 0,
+    };
+  }
+
   const loanUnit = Math.max(60, Math.round(gdp * 0.45));
-  const maxLoans = Math.max(3, Math.floor(gdp / 40));
-  const creditLimit = loanUnit * maxLoans;
+  const creditLimit = Math.max(240, Math.round(gdp * 4.5));
   const availableHeadroom = Math.max(0, creditLimit - budget.domesticDebtOwed);
   const amount = Math.min(availableHeadroom, requestedAmount ? Math.max(10, Math.round(requestedAmount)) : loanUnit);
 
   if (amount <= 0) {
     return {
       success: false,
-      message: `Domestic Credit Exhausted (${Math.round(budget.domesticDebtOwed)}g / ${Math.round(creditLimit)}g limit across ${maxLoans} bonds).`,
+      message: `Domestic Credit Exhausted (${Math.round(budget.domesticDebtOwed)}g / ${Math.round(creditLimit)}g limit).`,
       amountBorrowed: 0,
     };
   }
 
-  // Draw real bullion from liquid municipal/merchant pools inside the realm
   const economy = ensureEconomy(world);
   const realmBurgs = (world.burgs || []).filter((b) => b.stateId === realmId);
   let mobilized = 0;
@@ -2064,7 +2147,7 @@ export function takeDomesticRealmLoan(
     if (mobilized >= amount) break;
     const bMkt = economy.burgMarkets?.[b.id];
     const mktTreasury = bMkt?.treasury ?? b.treasury ?? 0;
-    const reserveFloor = (bMkt?.workingCapitalFloat ?? 120) * 0.45;
+    const reserveFloor = Math.min(480, bMkt?.workingCapitalFloat ?? 120) * 0.90;
     const lendable = Math.max(0, mktTreasury - reserveFloor);
     const take = Math.min(amount - mobilized, lendable);
     if (take > 0) {
@@ -2075,10 +2158,30 @@ export function takeDomesticRealmLoan(
     }
   }
 
-  // If towns lack enough excess bullion, domestic merchant guilds underwrite up to remaining credit capacity
-  const granted = Math.max(mobilized, Math.round(amount * 0.85));
+  const guildUnderwrite =
+    budget.domesticDebtOwed < loanUnit
+      ? Math.min(Math.max(0, amount - mobilized), Math.round(loanUnit * 0.35))
+      : 0;
+  const granted = Math.round(Math.min(amount, mobilized + guildUnderwrite) * 10) / 10;
+  if (granted < 5) {
+    return {
+      success: false,
+      message: `Domestic towns in ${realm.name} lack liquid silver reserves above working capital to underwrite new Crown bonds.`,
+      amountBorrowed: 0,
+    };
+  }
   budget.domesticDebtOwed = Math.round((budget.domesticDebtOwed + granted) * 10) / 10;
+  budget.lastLoanMonth = world.month || 1;
   realm.treasury = Math.round(((realm.treasury || 0) + granted) * 10) / 10;
+  recordRealmBudgetExtra(realm, world, 'debtIssued', granted);
+  recordRealmJournalEntry(realm, world, {
+    statementScope: 'Financing',
+    debitAccount: 'Crown Fisc Cash Vault',
+    creditAccount: 'Domestic Crown Bonds Payable',
+    amount: granted,
+    memo: 'Issued Domestic Crown Bond',
+    counterparty: 'Domestic Burgher Guilds',
+  });
 
   return {
     success: true,
@@ -2086,7 +2189,6 @@ export function takeDomesticRealmLoan(
     amountBorrowed: granted,
   };
 }
-
 export function repayDomesticRealmLoan(
   realmId: string,
   world: WorldState,
@@ -2121,6 +2223,15 @@ export function repayDomesticRealmLoan(
       if (bMkt) bMkt.treasury = nextT;
     }
   }
+  recordRealmBudgetExtra(realm, world, 'debtRepaid', pay);
+  recordRealmJournalEntry(realm, world, {
+    statementScope: 'Financing',
+    debitAccount: 'Domestic Crown Bonds Payable',
+    creditAccount: 'Crown Fisc Cash Vault',
+    amount: pay,
+    memo: 'Repaid Domestic Crown Bond Principal',
+    counterparty: 'Domestic Burgher Guilds',
+  });
 
   return {
     success: true,
@@ -2146,6 +2257,15 @@ export function contributePersonalGoldToCrown(
   monarch.treasury = Math.round(((monarch.treasury || 0) - transfer) * 10) / 10;
   realm.treasury = Math.round(((realm.treasury || 0) + transfer) * 10) / 10;
   monarch.prestige = (monarch.prestige || 100) + Math.min(25, Math.round(transfer / 20));
+  recordRealmBudgetExtra(realm, world, 'privyContribution', transfer);
+  recordRealmJournalEntry(realm, world, {
+    statementScope: 'Financing',
+    debitAccount: 'Crown Fisc Cash Vault',
+    creditAccount: 'Paid-In Royal Privy Capital Equity',
+    amount: transfer,
+    memo: `${monarch.name} contributed personal Privy gold to Crown Fisc`,
+    counterparty: monarch.name,
+  });
   return {
     success: true,
     message: `${monarch.name} contributed ${transfer}g from Privy Purse to the Crown Fisc of ${realm.name}.`,
@@ -2284,18 +2404,51 @@ export function takeBankLoan(
     return { success: false, message: 'Invalid bank or borrower entity.' };
   }
 
+  const borrowerRealm = world.realms?.find((r) => r.rulerId === borrower.id);
+  const borrowerRealmBudget = borrowerRealm ? ensureRealmBudget(borrowerRealm, world) : undefined;
+  if (borrowerRealmBudget && borrowerRealmBudget.bankruptcyUntilYear > world.currentYear) {
+    return {
+      success: false,
+      message: `Credit Denied: ${borrowerRealm!.name} is under Crown Bankruptcy until ${borrowerRealmBudget.bankruptcyUntilYear}.`,
+    };
+  }
+
+  let activeBorrowerLoans = 0;
+  for (const bk of economy.bankInstitutions) {
+    for (const l of bk.activeLoans) {
+      const sameAccount =
+        l.borrowerId === borrowerId || (borrowerRealm && l.realmId === borrowerRealm.id);
+      if (!sameAccount) continue;
+      if (l.isDefaulted) {
+        return { success: false, message: `Credit Denied: ${borrower.name} has an unresolved loan default on record.` };
+      }
+      if (l.remainingBalance > 0) activeBorrowerLoans += 1;
+    }
+  }
+  if (activeBorrowerLoans >= 2) {
+    return { success: false, message: `Credit Denied: ${borrower.name} already carries ${activeBorrowerLoans} active bank indentures.` };
+  }
+
   if (bank.treasury < principal || !bank.isSolvent) {
     return { success: false, message: `${bank.name} does not hold sufficient vault bullion to underwrite this indenture.` };
   }
 
-  bank.treasury -= principal;
-  borrower.treasury = (borrower.treasury || 0) + principal;
+  bank.treasury = Math.round((bank.treasury - principal) * 10) / 10;
+  if (borrowerRealm) {
+    borrowerRealm.treasury = Math.round(((borrowerRealm.treasury || 0) + principal) * 10) / 10;
+    const budget = borrowerRealmBudget || ensureRealmBudget(borrowerRealm, world);
+    budget.lastLoanMonth = world.month || 1;
+  } else {
+    borrower.treasury = Math.round(((borrower.treasury || 0) + principal) * 10) / 10;
+    borrower.lastLoanMonth = world.month || 1;
+  }
 
   const loan: BankLoan = {
     id: generateUniqueId('loan'),
     bankName: bank.name,
     bankId: bank.id,
     borrowerId,
+    realmId: borrowerRealm?.id,
     principal,
     remainingBalance: principal,
     annualInterestRate: bank.baseInterestRate,
@@ -2323,12 +2476,34 @@ export interface SupplyDemandResult {
 
 export function calculateStructuralSupplyAndDemand(
   burg: Burg,
-  world: WorldState
+  world: WorldState,
+  tickCtx?: {
+    idx: WorldTickIndex;
+    siegedBurgIds: Set<string>;
+    armyColors: Set<string>;
+    infectedCountyIds: Set<string>;
+  }
 ): Record<CommodityType, SupplyDemandResult> {
   const result = {} as Record<CommodityType, SupplyDemandResult>;
 
-  // 1. Gather Municipal & Climate Context
-  const cell = world.cells?.find((c) => c.index === burg.cellIndex) || world.cells?.[0];
+  // 1. Gather Municipal & Climate Context (using cached static biome extraction flags when paintRevision matches)
+  const paintRev = world.paintRevision || 0;
+  let cli = burg.cachedExtractionProfile;
+  if (!cli || cli.paintRevision !== paintRev) {
+    const cell = resolveCellByIndex(world, burg.cellIndex, tickCtx?.idx.cellByIndex);
+    const computed = classifyClimateFlags({
+      biome: cell?.biome || '',
+      elevation: cell?.elevation ?? 0.35,
+      temperature: cell?.temperature,
+      moisture: cell?.moisture,
+      isCoast: Boolean(cell?.isCoast || burg.type.includes('Port')),
+      isRiver: cell?.isRiver,
+      reliefType: cell?.reliefType,
+    });
+    cli = { paintRevision: paintRev, ...computed };
+    burg.cachedExtractionProfile = cli;
+  }
+
   const dev = burg.developmentLevel || 30;
   const pop = burg.population < 50 ? Math.round(burg.population * 1000) : (burg.population || 2500);
   const popK = Math.max(0.25, pop / 1000);
@@ -2344,16 +2519,6 @@ export function calculateStructuralSupplyAndDemand(
 
   const season = world.currentSeason || 'Summer';
   const leviesRaised = Boolean(burg.leviesRaised);
-  const biomeStr = cell?.biome || '';
-  const cli = classifyClimateFlags({
-    biome: biomeStr,
-    elevation: cell?.elevation ?? 0.35,
-    temperature: cell?.temperature,
-    moisture: cell?.moisture,
-    isCoast: Boolean(cell?.isCoast || burg.type.includes('Port')),
-    isRiver: cell?.isRiver,
-    reliefType: cell?.reliefType,
-  });
   const isCoastal = Boolean(cli.isCoastal || burg.type.includes('Port'));
   const isMountain = Boolean(
     cli.isMountain ||
@@ -2371,18 +2536,27 @@ export function calculateStructuralSupplyAndDemand(
     burg.type === 'Capital Citadel' || burg.type === 'Royal Metropolis' || burg.type === 'Trade Port';
 
   // 2. Warfare & Siege Modifiers
-  const isUnderSiege = (world.activeSieges || []).some(
-    (s) => s.holdingId === burg.id || s.holdingName.includes(burg.name)
-  );
-  const realmColor = world.realms.find((r) => r.id === burg.stateId)?.color;
-  const realmArmies = (world.armies || []).filter((a) => a.color === realmColor);
-  const atWar = realmArmies.length > 0 || isUnderSiege;
+  const isUnderSiege = tickCtx
+    ? tickCtx.siegedBurgIds.has(burg.id)
+    : (world.activeSieges || []).some((s) => s.holdingId === burg.id || s.holdingName.includes(burg.name));
+  const realmColor = tickCtx
+    ? tickCtx.idx.realmById.get(burg.stateId)?.color
+    : world.realms.find((r) => r.id === burg.stateId)?.color;
+  const atWar = tickCtx
+    ? Boolean(isUnderSiege || (realmColor && tickCtx.armyColors.has(realmColor)))
+    : (world.armies || []).some((a) => a.color === realmColor) || isUnderSiege;
 
   // 3. Health & Plague Context
-  const hasPlague = (world.epidemics || []).some((e) => e.infectedProvinceIds.includes(burg.countyId));
+  const hasPlague = tickCtx
+    ? tickCtx.infectedCountyIds.has(burg.countyId)
+    : (world.epidemics || []).some((e) => e.infectedProvinceIds.includes(burg.countyId));
 
   // 4. Noble Court Splendor & Prestige
-  const ruler = world.characters?.find((c) => c.id === burg.ownerId);
+  const ruler = burg.ownerId
+    ? tickCtx
+      ? tickCtx.idx.charById.get(burg.ownerId)
+      : world.characters?.find((c) => c.id === burg.ownerId)
+    : undefined;
   const prestige = ruler?.prestige || 100;
   const isCapital = burg.isCapital;
   const weatherTradeMult = world.activeWeatherMod?.tradeFlowMult ?? 1.0;
@@ -2673,12 +2847,14 @@ export function syncBurgStructuralMarkets(
 
     if (isInit) {
       const isStaple = comm === 'Grain' || comm === 'Livestock' || comm === 'Dried Fish';
-      const targetMonths = isStaple ? 7.5 : 4.5;
+      const targetMonths = isStaple ? 6.5 : 1.8;
+      const capLimit = isStaple ? 1200 : 500;
+      market.maxStockpileCapacity = capLimit;
       const seededStock = Math.max(
-        isStaple ? 28 : 14,
-        Math.round(market.monthlyConsumption * targetMonths + market.monthlyProduction * 1.5)
+        isStaple ? 24 : 4,
+        Math.round(market.monthlyConsumption * targetMonths + market.monthlyProduction * 0.75)
       );
-      market.stockpile = Math.min(market.maxStockpileCapacity || 1200, seededStock);
+      market.stockpile = Math.min(capLimit, seededStock);
       market.currentPrice = calculateMarketPrice(market, inflationFactor, 0.85);
       market.lastMonthPrice = market.currentPrice;
     }
@@ -2690,7 +2866,6 @@ export function syncBurgStructuralMarkets(
   bMarket.totalMarketVolume = Math.round(monthlyTurnover);
   updateBurgFoodSecurity(bMarket, burg);
 }
-
 // ============================================================================
 // MASTER 27 ACYCLIC RECIPE CATALOG (STRICT TOPOLOGICAL ORDER: DEPTH 1 -> 2 -> 3)
 // ============================================================================
@@ -2890,12 +3065,43 @@ export function getActiveProductionRecipes(): Record<string, ProductionRecipe> {
   return out;
 }
 
-export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: number = 1): void {
+export function processDebtLeverageAndDefaults(
+  world: WorldState,
+  monthsDelta: number = 1,
+  sharedIdx?: WorldTickIndex
+): void {
+  const r1 = (n: number) => Math.round((Number.isFinite(n) ? n : 0) * 10) / 10;
   const economy = ensureEconomy(world);
   const activeRecipes = getActiveProductionRecipes();
+  const activeRecipesList = Object.values(activeRecipes);
   const activeCommodities = getActiveCommodities();
+  const idx = sharedIdx || buildWorldIndex(world);
 
-  // Track monthly Gold & Silver raw extraction per realm for Sovereign Minting
+  const siegedBurgIds = new Set<string>();
+  for (const s of world.activeSieges || []) {
+    if (s.holdingId) siegedBurgIds.add(s.holdingId);
+  }
+  const armyColors = new Set<string>();
+  const activeArmiesByColor = new Map<string, typeof world.armies>();
+  for (const a of world.armies || []) {
+    if (a.color) {
+      armyColors.add(a.color);
+      if (!a.isReturning) {
+        let arr = activeArmiesByColor.get(a.color);
+        if (!arr) {
+          arr = [];
+          activeArmiesByColor.set(a.color, arr);
+        }
+        arr.push(a);
+      }
+    }
+  }
+  const infectedCountyIds = new Set<string>();
+  for (const ep of world.epidemics || []) {
+    for (const pid of ep.infectedProvinceIds || []) infectedCountyIds.add(pid);
+  }
+  const tickCtx = { idx, siegedBurgIds, armyColors, infectedCountyIds };
+
   const realmGoldExtracted: Record<string, number> = {};
   const realmSilverExtracted: Record<string, number> = {};
 
@@ -2904,7 +3110,7 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
   // ========================================================================
   for (const burgId in economy.burgMarkets) {
     const bMarket = economy.burgMarkets[burgId];
-    const worldBurg = world.burgs?.find((b) => b.id === burgId);
+    const worldBurg = idx.burgById.get(burgId);
     const realmId = worldBurg?.stateId || '';
     const coinPurity = economy.realmCoinPurity?.[realmId] ?? 1.0;
     const inflationFactor = 1.0 / Math.max(0.2, coinPurity);
@@ -2914,10 +3120,9 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
     if (bMarket.treasury === undefined) bMarket.treasury = worldBurg?.treasury ?? defaultFloat;
     if (worldBurg) {
       if (worldBurg.treasury === undefined) worldBurg.treasury = bMarket.treasury;
-      // Keep municipal market treasury synchronized with burg coffer
       bMarket.treasury = worldBurg.treasury;
 
-      const flows = calculateStructuralSupplyAndDemand(worldBurg, world);
+      const flows = calculateStructuralSupplyAndDemand(worldBurg, world, tickCtx);
       for (const commKey in flows) {
         const comm = commKey as CommodityType;
         if (bMarket.markets[comm]) {
@@ -2928,36 +3133,39 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
       bMarket.tradeConnectivity = worldBurg.tradeConnectivity || bMarket.tradeConnectivity;
     }
 
-    // --- DRIVER 1: TOOLS MULTIPLIER ON RAW EXTRACTION ---
     const toolsMarket = bMarket.markets['Tools & Ironware'];
     const toolsStock = toolsMarket?.stockpile || 0;
     const toolsNeed = Math.max(1, toolsMarket?.monthlyConsumption || 6);
     const toolsRatio = Math.max(0.25, Math.min(1.25, toolsStock / toolsNeed));
     const toolsMultiplier = 0.80 + 0.45 * toolsRatio;
 
-    // --- STEP A: REAL RAW EXTRACTION (LAND -> SILO, CLIMATE-LOCKED) ---
+    // STEP A: RAW EXTRACTION WITH SATURATION THROTTLE (Prevents 1.3M dead inventory)
     for (const commKey in bMarket.markets) {
       const comm = commKey as CommodityType;
       const market = bMarket.markets[comm];
       const meta = activeCommodities[comm] || COMMODITIES[comm];
+      const isStaple = comm === 'Grain' || comm === 'Livestock' || comm === 'Dried Fish';
+      const capLimit = isStaple ? (market.maxStockpileCapacity || 1200) : Math.min(market.maxStockpileCapacity || 500, 500);
 
       if (meta && meta.spoilageRate > 0 && market.stockpile > 0) {
         market.stockpile = Math.max(0, market.stockpile - market.stockpile * meta.spoilageRate);
       }
 
       if (!activeRecipes[comm]) {
-        const extracted = market.monthlyProduction * toolsMultiplier;
-        market.stockpile = Math.min(
-          market.maxStockpileCapacity || 1200,
-          market.stockpile + extracted
-        );
+        const maxDesired = Math.max(12, market.monthlyConsumption * (isStaple ? 7 : 5));
+        const saturationThrottle =
+          market.stockpile > maxDesired
+            ? Math.max(0.05, 1.0 - (market.stockpile - maxDesired) / maxDesired)
+            : 1.0;
+        const extracted = market.monthlyProduction * toolsMultiplier * saturationThrottle;
+        market.stockpile = Math.min(capLimit, market.stockpile + extracted);
         if (comm === 'Gold') realmGoldExtracted[realmId] = (realmGoldExtracted[realmId] || 0) + extracted;
         if (comm === 'Silver') realmSilverExtracted[realmId] = (realmSilverExtracted[realmId] || 0) + extracted;
       }
     }
 
-    // --- STEP B: ACYCLIC WORKSHOP TRANSFORMATION (TOPOLOGICAL ORDER: DEPTH 1 -> 2 -> 3) ---
-    for (const recipe of Object.values(activeRecipes)) {
+    // STEP B: ACYCLIC WORKSHOP TRANSFORMATION
+    for (const recipe of activeRecipesList) {
       const outputMarket = bMarket.markets[recipe.outputGood];
       if (!outputMarket) continue;
 
@@ -2968,7 +3176,6 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
       }
 
       const targetProduction = baseOutProd * (dev / 30);
-
       let limitingRatio = 1.0;
       let worstBottleneck: CommodityType | undefined = undefined;
 
@@ -3000,13 +3207,20 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
         }
       }
 
-      outputMarket.stockpile = Math.min(
-        outputMarket.maxStockpileCapacity || 1200,
-        outputMarket.stockpile + actualProduced
-      );
+      const isOutStaple = recipe.outputGood === 'Dried Fish';
+      const outCap = isOutStaple ? (outputMarket.maxStockpileCapacity || 1200) : Math.min(outputMarket.maxStockpileCapacity || 500, 500);
+      outputMarket.stockpile = Math.min(outCap, outputMarket.stockpile + actualProduced);
     }
 
-    // --- STEP C: CONSUMER SUBSISTENCE & MARKET PRICE EQUILIBRIUM ---
+    if (worldBurg) {
+      stepBurgTavernsMonthly(worldBurg, bMarket, world, idx);
+      const activeBurgPlugins = getActiveOptionalPlugins(world);
+      for (const plugin of activeBurgPlugins) {
+        plugin.onMonthlyBurgTick?.(world, worldBurg);
+      }
+    }
+
+    // STEP C: CONSUMER SUBSISTENCE & MARKET PRICE EQUILIBRIUM
     let monthlyTurnover = 0;
 
     for (const commKey in bMarket.markets) {
@@ -3026,27 +3240,23 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
     if (worldBurg) {
       updateSocioeconomicStrata(worldBurg, bMarket, world);
 
-      const isUnderSiege = (world.activeSieges || []).some(
-        (s) => s.holdingId === worldBurg.id || s.holdingName.includes(worldBurg.name)
-      );
+      const isUnderSiege = siegedBurgIds.has(worldBurg.id);
       const isTaxStrike = (worldBurg.unrest || 0) >= 75;
       const faminePenalty = worldBurg.isStarving || worldBurg.foodSecurity === 'FAMINE' ? 0.55 : 1.0;
       const stepMonths = Math.max(1, monthsDelta);
       const ledger = worldBurg.economicLedger || calculateBurgEconomicLedger(worldBurg, world);
-      const baseCommerce = Math.min(34, ledger.totalRevenue * 0.22 + bMarket.totalMarketVolume * 0.00022);
-      const municipalUpkeep = Math.min(
-        28,
-        (ledger.garrisonUpkeep + ledger.civicMaintenance + ledger.adminOverhead) * 0.36
-      );
+      const baseCommerce = ledger.totalRevenue * 0.24 + bMarket.totalMarketVolume * 0.00025;
+      const municipalUpkeep = (ledger.garrisonUpkeep + ledger.civicMaintenance + ledger.adminOverhead) * 0.24;
       const grossInflow =
         baseCommerce *
         (isUnderSiege ? 0.12 : 1.0) *
         (isTaxStrike ? 0.15 : 1.0) *
         faminePenalty;
       const netMunicipalDelta = (grossInflow - municipalUpkeep) * stepMonths;
+      const maxTownCap = Math.max(3200, defaultFloat * 3);
       const nextBurgTreasury = Math.max(
         0,
-        Math.min(2000, Math.round(((bMarket.treasury || 0) + netMunicipalDelta) * 10) / 10)
+        Math.min(maxTownCap, r1((bMarket.treasury || 0) + netMunicipalDelta))
       );
       bMarket.treasury = nextBurgTreasury;
       worldBurg.treasury = nextBurgTreasury;
@@ -3068,24 +3278,42 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
     for (const loan of bank.activeLoans) {
       if (loan.isDefaulted || loan.monthsRemaining <= 0) continue;
 
-      const borrower = world.characters?.find((c) => c.id === loan.borrowerId);
+      const loanRealm =
+        (loan.realmId ? idx.realmById.get(loan.realmId) : undefined) ||
+        idx.realmByRulerId.get(loan.borrowerId);
+      const rawBorrower = idx.charById.get(loan.borrowerId);
+      const borrower =
+        rawBorrower && rawBorrower.isAlive !== false
+          ? rawBorrower
+          : loanRealm?.rulerId
+          ? idx.charById.get(loanRealm.rulerId)
+          : rawBorrower;
+      if (loanRealm && !loan.realmId) loan.realmId = loanRealm.id;
+
       const stepsToRun = Math.min(loanTicks, loan.monthsRemaining);
 
       for (let lt = 0; lt < stepsToRun; lt++) {
-        if (loan.isDefaulted || loan.monthsRemaining <= 0) break;
+        if (loan.isDefaulted || loan.monthsRemaining <= 0 || loan.remainingBalance <= 0.05) break;
 
         loan.monthsRemaining -= 1;
         const monthlyInterest = (loan.remainingBalance * loan.annualInterestRate) / 12;
-        const monthlyPrincipal = loan.remainingBalance / Math.max(1, loan.monthsRemaining);
-        const totalDue = monthlyInterest + monthlyPrincipal;
+        const monthlyPrincipal = loan.remainingBalance / Math.max(1, loan.monthsRemaining + 1);
+        const totalDue = Math.min(loan.remainingBalance + monthlyInterest, monthlyInterest + monthlyPrincipal);
 
-        if (borrower && (borrower.treasury || 0) >= totalDue) {
-          borrower.treasury = Math.max(0, (borrower.treasury || 0) - totalDue);
-          loan.remainingBalance = Math.max(0, loan.remainingBalance - monthlyPrincipal);
+        const crownCanPay = Boolean(loanRealm && (loanRealm.treasury || 0) >= totalDue);
+        const personalCanPay = Boolean(borrower && (borrower.treasury || 0) >= totalDue);
+
+        if (crownCanPay && loanRealm) {
+          loanRealm.treasury = r1(Math.max(0, (loanRealm.treasury || 0) - totalDue));
+          loan.remainingBalance = r1(Math.max(0, loan.remainingBalance - monthlyPrincipal));
+          bank.treasury += totalDue;
+        } else if (personalCanPay && borrower) {
+          borrower.treasury = r1(Math.max(0, (borrower.treasury || 0) - totalDue));
+          loan.remainingBalance = r1(Math.max(0, loan.remainingBalance - monthlyPrincipal));
           bank.treasury += totalDue;
         } else {
           if (loan.monthsRemaining > 0) {
-            loan.remainingBalance += monthlyInterest;
+            loan.remainingBalance = r1(loan.remainingBalance + monthlyInterest);
             bank.opinionOfCrown = Math.max(-100, (bank.opinionOfCrown || 0) - 3);
             if (borrower) {
               borrower.prestige = Math.max(0, (borrower.prestige || 100) - 5);
@@ -3094,6 +3322,11 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
             loan.isDefaulted = true;
             loan.patricianHookGranted = true;
             unrecoveredDebt += loan.remainingBalance;
+
+            if (loanRealm) {
+              const bgt = ensureRealmBudget(loanRealm, world);
+              bgt.bankruptcyUntilYear = Math.max(bgt.bankruptcyUntilYear || 0, world.currentYear + 3);
+            }
 
             if (borrower) {
               borrower.dread = Math.min(100, (borrower.dread || 0) + 20);
@@ -3115,9 +3348,15 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
           }
         }
       }
+
+      if (loan.remainingBalance <= 0.05 && !loan.isDefaulted) {
+        loan.remainingBalance = 0;
+        loan.monthsRemaining = 0;
+      }
     }
 
-    bank.treasury = Math.round(bank.treasury * 10) / 10;
+    bank.activeLoans = bank.activeLoans.filter((l) => l.isDefaulted || l.remainingBalance > 0.05);
+    bank.treasury = r1(bank.treasury);
     if (bank.treasury < 200 && unrecoveredDebt > 450) {
       bank.isSolvent = false;
     } else if (!bank.isSolvent && bank.treasury >= 900) {
@@ -3145,23 +3384,32 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
   }
   const pendingFiscalSteps: PendingCharFiscalStep[] = [];
 
-  for (const char of world.characters || []) {
-    if (!char.isAlive) continue;
-    const profile = calculateFiscalProfile(char, world, economy);
+  const chanceryCache = new Map<string, ReturnType<typeof getRealmChanceryEfficiency>>();
+  const getChanceryCached = (rId: string) => {
+    let hit = chanceryCache.get(rId);
+    if (!hit) {
+      hit = getRealmChanceryEfficiency(rId, world, idx);
+      chanceryCache.set(rId, hit);
+    }
+    return hit;
+  };
+
+  for (const char of idx.livingChars) {
+    const profile = calculateFiscalProfile(char, world, economy, idx);
     economy.fiscalProfiles[char.id] = profile;
 
-    const charRealm = char.realmId ? world.realms?.find((r) => r.id === char.realmId) : undefined;
+    const charRealm = char.realmId ? idx.realmById.get(char.realmId) : undefined;
     const isMonarchOfRealm = Boolean(charRealm && charRealm.rulerId === char.id);
     const charBudget = charRealm ? ensureRealmBudget(charRealm, world) : undefined;
     const policyMods = charBudget
       ? getTaxPolicyMultipliers(charBudget.taxPolicy)
       : { taxMult: 1.0, unrestDelta: 0, opinionDelta: 0 };
-    const chanceryEff = charRealm ? getRealmChanceryEfficiency(charRealm.id, world).taxEfficiency : 1.0;
+    const chanceryEff = charRealm ? getChanceryCached(charRealm.id).taxEfficiency : 1.0;
     const isRealmBankrupt = Boolean(charBudget && charBudget.bankruptcyUntilYear > world.currentYear);
     const bankruptcyTaxMult = isRealmBankrupt ? 0.5 : 1.0;
 
-    // --- STEP A: BURG TURNOVER TAX (PROTECTING workingCapitalFloat) & AUTO-BUY UPKEEP ---
-    const heldBurgs = (world.burgs || []).filter((b) => b.ownerId === char.id);
+    // STEP A: BURG TURNOVER TAX (Capped workingFloat + floor tax so big cities never pay 0)
+    const heldBurgs = idx.burgsByOwner.get(char.id) || [];
     const townTaxPerBurg =
       (profile.demesneIncome * policyMods.taxMult * chanceryEff * bankruptcyTaxMult * circuitMonths) /
       Math.max(1, heldBurgs.length);
@@ -3173,27 +3421,27 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
 
     for (const b of heldBurgs) {
       const mkt = economy.burgMarkets?.[b.id];
-      const workingFloat = mkt?.workingCapitalFloat ?? 120;
+      const workingFloat = Math.min(480, mkt?.workingCapitalFloat ?? 120);
       const currentCoffer = mkt?.treasury ?? b.treasury ?? 0;
 
-      // Net turnover tax NEVER taxes workingCapitalFloat!
+      const rawOutflow = townTaxPerBurg + townTariffPerBurg;
+      const floorOutflow = Math.min(Math.max(0, currentCoffer) * 0.12, rawOutflow * 0.35);
       const taxableSurplus = Math.max(0, currentCoffer - workingFloat);
-      const townOutflow = Math.min(taxableSurplus, townTaxPerBurg + townTariffPerBurg);
-      const postTaxCoffer = Math.round(Math.max(0, currentCoffer - townOutflow) * 10) / 10;
+      const townOutflow = Math.max(floorOutflow, Math.min(taxableSurplus, rawOutflow));
+      const postTaxCoffer = r1(Math.max(0, currentCoffer - townOutflow));
       b.treasury = postTaxCoffer;
       if (mkt) mkt.treasury = postTaxCoffer;
 
       realDomainCollected += townOutflow;
 
       if (policyMods.unrestDelta !== 0) {
-        b.unrest = Math.max(0, Math.min(100, Math.round(((b.unrest || 0) + policyMods.unrestDelta) * 10) / 10));
+        b.unrest = Math.max(0, Math.min(100, r1((b.unrest || 0) + policyMods.unrestDelta)));
       }
 
       if (b.economicLedger) {
         b.economicLedger.cofferBalance = Math.round(b.treasury);
       }
 
-      // --- DRIVER 4: MARKET-CLEARING AUTO-BUY BUILDING UPKEEP BEFORE DILAPIDATION ---
       const bSlots = ensureBurgBuildingSlots(b);
       const bMaint = computeBurgBuildingMaintenance(b);
       let commodityShortage = false;
@@ -3203,15 +3451,14 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
           const needed = (req || 0) * circuitMonths;
           if (cm && needed > 0) {
             if (cm.stockpile >= needed) {
-              cm.stockpile = Math.round((cm.stockpile - needed) * 10) / 10;
+              cm.stockpile = r1(cm.stockpile - needed);
             } else {
               const shortfall = needed - cm.stockpile;
-              const buyCost = Math.round(shortfall * cm.currentPrice * 1.15 * 10) / 10;
+              const buyCost = r1(shortfall * cm.currentPrice * 1.15);
               const spendableTownCash = Math.max(0, (mkt.treasury ?? b.treasury ?? 0) - workingFloat * 0.35);
               if (spendableTownCash >= buyCost) {
-                // Municipal coffer clears the upkeep shortage via traveling factors
                 const currentTownCash: number = mkt.treasury ?? b.treasury ?? 0;
-                const updatedTownCash: number = Math.round((currentTownCash - buyCost) * 10) / 10;
+                const updatedTownCash: number = r1(currentTownCash - buyCost);
                 mkt.treasury = updatedTownCash;
                 b.treasury = updatedTownCash;
                 cm.stockpile = 0;
@@ -3240,22 +3487,23 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
       realmCollectedDomainTax[charRealm.id] = (realmCollectedDomainTax[charRealm.id] || 0) + realDomainCollected;
     }
 
-    // Conservation of Feudal Tribute & Scutage: direct Crown vassals remit to Crown Fisc; sub-vassals remit strictly to their direct liege
     let paidTribute = 0;
     if (!isMonarchOfRealm && charRealm && char.realmId === charRealm.id) {
       const feudalTaxRate = policyMods.taxMult * chanceryEff * bankruptcyTaxMult;
       const baseTribute = Math.max(0, (profile.tributeOwedToLiege || 0) * feudalTaxRate * circuitMonths);
       const scutageOut = Math.max(0, (profile.scutageAndAidsExpense || 0) * circuitMonths);
       const rawTribute = baseTribute + scutageOut;
-      const maxPayable = Math.max(0, ((char.treasury || 0) + realDomainCollected) * 0.30);
-      paidTribute = Math.round(Math.min(maxPayable, rawTribute) * 10) / 10;
+      const maxPayable = Math.max(0, ((char.treasury || 0) + realDomainCollected) * 0.45);
+      paidTribute = r1(Math.min(maxPayable, rawTribute));
 
       if (paidTribute > 0) {
-        const scutageShare = rawTribute > 0 ? Math.round((paidTribute * (scutageOut / rawTribute)) * 10) / 10 : 0;
-        const regularShare = Math.round((paidTribute - scutageShare) * 10) / 10;
+        const scutageShare = rawTribute > 0 ? r1(paidTribute * (scutageOut / rawTribute)) : 0;
+        const regularShare = r1(paidTribute - scutageShare);
+        const directLiegeCandidate =
+          char.liegeId && char.liegeId !== charRealm.rulerId ? idx.charById.get(char.liegeId) : undefined;
         const directLiege =
-          char.liegeId && char.liegeId !== charRealm.rulerId
-            ? world.characters?.find((c) => c.id === char.liegeId && c.isAlive && c.realmId === charRealm.id)
+          directLiegeCandidate && directLiegeCandidate.isAlive && directLiegeCandidate.realmId === charRealm.id
+            ? directLiegeCandidate
             : undefined;
         if (directLiege) {
           liegeReceivedVassalTribute[directLiege.id] =
@@ -3293,13 +3541,10 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
   for (const step of pendingFiscalSteps) {
     const { char, profile, charRealm, isMonarchOfRealm, heldBurgs, realDomainCollected, paidTribute } = step;
 
-    // --- STEP B: DEPOSIT PERSONAL PRIVY PURSE CASHFLOW ---
-    // Note: Monarch's Domain Tax, Army Upkeep & 10% Civil List are settled in stepRealmBudgets (Step 3B).
-    // Vassals settle holding revenues + sub-vassal tribute minus Feudal Tax remitted to Crown Fisc / Liege.
     const homeBurg =
       heldBurgs[0] ||
-      (char.countyId ? world.burgs?.find((b) => b.countyId === char.countyId) : undefined) ||
-      (charRealm ? world.burgs?.find((b) => b.stateId === charRealm.id && b.isCapital) : undefined) ||
+      (char.countyId ? idx.burgById.get(idx.countyById.get(char.countyId)?.capitalBurgId || '') : undefined) ||
+      (charRealm ? idx.burgById.get(charRealm.capitalBurgId) : undefined) ||
       world.burgs?.[0];
     const homeMarket = homeBurg ? economy.burgMarkets?.[homeBurg.id] : undefined;
 
@@ -3307,25 +3552,24 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
       (profile.courtSplendorCost + (profile.householdUpkeep || 0) + (profile.seasonalShockExpense || 0)) *
       circuitMonths;
 
-    // Deposit Noble Court & Household Upkeep into home BurgMarket.strata (55% Artisans, 30% Merchants, 15% Peasants)
     if (homeBurg && householdCost > 0) {
       if (homeBurg.strata) {
         if (homeBurg.strata.Artisans) {
           homeBurg.strata.Artisans.averageIncome =
-            Math.round((homeBurg.strata.Artisans.averageIncome + (householdCost * 0.55) / circuitMonths * 0.08) * 10) / 10;
+            r1(homeBurg.strata.Artisans.averageIncome + (householdCost * 0.55) / circuitMonths * 0.08);
         }
         if (homeBurg.strata.Merchants) {
           homeBurg.strata.Merchants.averageIncome =
-            Math.round((homeBurg.strata.Merchants.averageIncome + (householdCost * 0.30) / circuitMonths * 0.06) * 10) / 10;
+            r1(homeBurg.strata.Merchants.averageIncome + (householdCost * 0.30) / circuitMonths * 0.06);
         }
         if (homeBurg.strata.Peasants) {
           homeBurg.strata.Peasants.averageIncome =
-            Math.round((homeBurg.strata.Peasants.averageIncome + (householdCost * 0.15) / circuitMonths * 0.04) * 10) / 10;
+            r1(homeBurg.strata.Peasants.averageIncome + (householdCost * 0.15) / circuitMonths * 0.04);
         }
       }
       if (homeMarket) {
-        const liquidityBoost = Math.round(householdCost * 0.45 * 10) / 10;
-        const nextHomeTreasury = Math.round(((homeMarket.treasury ?? homeBurg.treasury ?? 0) + liquidityBoost) * 10) / 10;
+        const liquidityBoost = r1(householdCost * 0.45);
+        const nextHomeTreasury = r1((homeMarket.treasury ?? homeBurg.treasury ?? 0) + liquidityBoost);
         homeMarket.treasury = nextHomeTreasury;
         homeBurg.treasury = nextHomeTreasury;
       }
@@ -3336,7 +3580,6 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
     let surplusReinvested = 0;
 
     if (isMonarchOfRealm) {
-      // Monarch Privy Purse pays Royal Household & Court (Food, Luxury Goods, Staff Wages, Daily Alms, Kin), funded by 10% Civil List Stipend
       const personalNet =
         -(
           profile.courtSplendorCost +
@@ -3349,13 +3592,13 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
       if (nextPrivy > vaultCap) {
         const overflow = nextPrivy - vaultCap;
         if (autoReinvest) {
-          surplusReinvested = Math.round(overflow * 0.85 * 10) / 10;
+          surplusReinvested = r1(overflow * 0.85);
           nextPrivy = vaultCap + overflow * 0.15;
         } else {
           nextPrivy = vaultCap + overflow * 0.45;
         }
       }
-      char.treasury = Math.max(0, Math.round(nextPrivy * 10) / 10);
+      char.treasury = Math.max(0, r1(nextPrivy));
     } else {
       const receivedFromSubVassals = liegeReceivedVassalTribute[char.id] || 0;
       const personalCashflow =
@@ -3377,14 +3620,13 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
       if (newTreasury > vaultCap) {
         const overflow = newTreasury - vaultCap;
         if (autoReinvest) {
-          surplusReinvested = Math.round(overflow * 0.85 * 10) / 10;
+          surplusReinvested = r1(overflow * 0.85);
           newTreasury = vaultCap + overflow * 0.15;
         } else {
           newTreasury = vaultCap + overflow * 0.45;
         }
       }
 
-      // AI noble fiscal stance adjustment
       const stance = char.fiscalStance || 'Balanced';
       if (stance === 'Lavish') {
         char.prestige = (char.prestige || 100) + 3 * circuitMonths;
@@ -3404,17 +3646,41 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
 
       if (newTreasury < 0) {
         char.treasury = 0;
-        if (char.menAtArms && char.menAtArms > 0) {
-          const desertion = Math.floor(char.menAtArms * 0.08);
-          char.menAtArms = Math.max(0, char.menAtArms - desertion);
+        const householdFloor =
+          char.titleTier === 'King' || char.titleTier === 'Emperor' ? 250 :
+          char.titleTier === 'Duke' ? 110 :
+          char.titleTier === 'Count' ? 45 : 15;
+        if (char.menAtArms && char.menAtArms > householdFloor) {
+          const desertion = Math.floor(char.menAtArms * 0.07);
+          char.menAtArms = Math.max(householdFloor, char.menAtArms - desertion);
         }
         char.prestige = Math.max(0, (char.prestige || 100) - 10);
         char.stress = Math.min(300, (char.stress || 0) + 8);
       } else {
-        char.treasury = Math.round(newTreasury * 10) / 10;
+        char.treasury = r1(newTreasury);
 
-        // --- AI NOBLE BUILDING REINVESTMENT (>220g) ---
-        if (char.id !== world.monarchId && char.treasury > 220 && heldBurgs.length > 0) {
+        const hasActiveDebt = economy.bankInstitutions.some((bk) =>
+          bk.activeLoans.some((l) => l.borrowerId === char.id && !l.isDefaulted && l.remainingBalance > 0)
+        );
+        if (hasActiveDebt && (char.treasury || 0) > 180) {
+          for (const bk of economy.bankInstitutions) {
+            const openLoan = bk.activeLoans.find((l) => l.borrowerId === char.id && !l.isDefaulted && l.remainingBalance > 0);
+            if (!openLoan) continue;
+            const payAmt = Math.min(openLoan.remainingBalance, Math.max(0, (char.treasury || 0) - 90));
+            if (payAmt > 0) {
+              char.treasury = r1((char.treasury || 0) - payAmt);
+              openLoan.remainingBalance = r1(openLoan.remainingBalance - payAmt);
+              bk.treasury = r1((bk.treasury || 0) + payAmt);
+              bk.isSolvent = bk.treasury >= 900;
+              if (openLoan.remainingBalance <= 0.05) {
+                openLoan.remainingBalance = 0;
+                openLoan.monthsRemaining = 0;
+                bk.activeLoans = bk.activeLoans.filter((l) => l.id !== openLoan.id);
+              }
+              break;
+            }
+          }
+        } else if (!hasActiveDebt && char.id !== world.monarchId && char.treasury > 220 && heldBurgs.length > 0) {
           const targetBurg = [...heldBurgs].sort((a, b) => (a.developmentLevel || 25) - (b.developmentLevel || 25))[0];
           const slots = ensureBurgBuildingSlots(targetBurg);
           const bp = getSettlementBlueprint(targetBurg.type);
@@ -3433,7 +3699,6 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
       }
     }
 
-    // Inject surplus reinvestment & estate upkeep into held burgs
     const wageStimulus =
       ((profile.estateMaintenance || 0) * 0.8 + (profile.seasonalShockExpense || 0) * 0.4) * circuitMonths +
       surplusReinvested;
@@ -3441,14 +3706,14 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
       const stimulusPerBurg = wageStimulus / heldBurgs.length;
       for (const b of heldBurgs) {
         const mkt = economy.burgMarkets?.[b.id];
-        const nextB = Math.round(((mkt?.treasury ?? b.treasury ?? 0) + stimulusPerBurg) * 10) / 10;
+        const nextB = r1((mkt?.treasury ?? b.treasury ?? 0) + stimulusPerBurg);
         b.treasury = nextB;
         if (mkt) mkt.treasury = nextB;
         if (surplusReinvested >= 60 && (b.developmentLevel || 25) < 95) {
-          b.developmentLevel = Math.min(95, Math.round(((b.developmentLevel || 25) + 0.4) * 10) / 10);
+          b.developmentLevel = Math.min(95, r1((b.developmentLevel || 25) + 0.4));
         }
         if (!b.economicLedger) b.economicLedger = calculateBurgEconomicLedger(b, world);
-        b.economicLedger.localWageInjection = Math.round((stimulusPerBurg / circuitMonths) * 10) / 10;
+        b.economicLedger.localWageInjection = r1(stimulusPerBurg / circuitMonths);
         b.economicLedger.cofferBalance = Math.round(b.treasury);
       }
     }
@@ -3458,16 +3723,72 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
   }
 
   // ========================================================================
-  // 3B. SOVEREIGN CROWN FISC SETTLEMENT (MINTING, CIVIL LIST, ARMY, CREDIT, BANKRUPTCY)
+  // 3B. SOVEREIGN CROWN FISC SETTLEMENT (ROUTE CUSTOMS, DEBT CAP, BANKRUPTCY, RECONCILIATION)
   // ========================================================================
+  const routeCustomsByRealm: Record<string, number> = {};
+  if (world.tradeNetwork?.routes && world.tradeNetwork.routes.length > 0) {
+    const lockedSet = new Set(world.lockedDownProvinces || []);
+    for (const route of world.tradeNetwork.routes) {
+      const bA = idx.burgById.get(route.fromBurgId);
+      const bB = idx.burgById.get(route.toBurgId);
+      if (!bA || !bB) continue;
+      if ((bA.countyId && lockedSet.has(bA.countyId)) || (bB.countyId && lockedSet.has(bB.countyId))) continue;
+
+      const sameRealm = bA.stateId === bB.stateId;
+      const rA = idx.realmById.get(bA.stateId);
+      const rB = idx.realmById.get(bB.stateId);
+      const atWar = !sameRealm && (world.activeWars || []).some(
+        (w) =>
+          (w.attackerRealmId === bA.stateId && w.defenderRealmId === bB.stateId) ||
+          (w.attackerRealmId === bB.stateId && w.defenderRealmId === bA.stateId)
+      );
+      const embargoed = !sameRealm && Boolean(
+        rA?.embargoedRealmIds?.includes(bB.stateId) || rB?.embargoedRealmIds?.includes(bA.stateId)
+      );
+      const tradeMult = (atWar || embargoed) ? 0.15 : 1.0;
+
+      const mA = economy.burgMarkets?.[bA.id];
+      const mB = economy.burgMarkets?.[bB.id];
+      const routeVolume = Math.min(12, route.trafficVolume || 1) * (route.isMaritime ? 3.2 : 1.8);
+      if (rA) {
+        const dutyA = routeVolume * (mA?.tariffRate || 0.05) * tradeMult;
+        routeCustomsByRealm[rA.id] = (routeCustomsByRealm[rA.id] || 0) + dutyA;
+      }
+      if (rB) {
+        const dutyB = routeVolume * (mB?.tariffRate || 0.05) * tradeMult;
+        routeCustomsByRealm[rB.id] = (routeCustomsByRealm[rB.id] || 0) + dutyB;
+      }
+    }
+  }
+
   for (const realm of world.realms || []) {
     const budget = ensureRealmBudget(realm, world);
-    const monarch = world.characters?.find((c) => c.id === realm.rulerId && c.isAlive);
-    const realmBurgs = (world.burgs || []).filter((b) => b.stateId === realm.id);
-    const gdp = getRealmGDP(realm.id, world);
+    const realmBurgs = idx.burgsByRealm.get(realm.id) || [];
+
+    // Zero out defunct 0-burg realms cleanly
+    if (realmBurgs.length === 0) {
+      realm.treasury = 0;
+      budget.domesticDebtOwed = 0;
+      budget.pendingCycleTotals = {};
+      continue;
+    }
+
+    const prevHistory = budget.periodHistory && budget.periodHistory.length > 0
+      ? budget.periodHistory[budget.periodHistory.length - 1]
+      : undefined;
+    const cashBeforeStep = r1(Math.max(0, realm.treasury || 0));
+    const trueOpeningCash = prevHistory ? prevHistory.closingCrownCash : cashBeforeStep;
+    const interTickCashDelta = r1(cashBeforeStep - trueOpeningCash);
+
+    let cycleDebtIssued = budget.pendingCycleTotals?.debtIssued || 0;
+    let cycleDebtRepaid = budget.pendingCycleTotals?.debtRepaid || 0;
+    let cyclePrivyInject = budget.pendingCycleTotals?.privyContribution || 0;
+    const cycleDebaseProceeds = budget.pendingCycleTotals?.debasementProceeds || 0;
+    const rawMonarch = realm.rulerId ? idx.charById.get(realm.rulerId) : undefined;
+    const monarch = rawMonarch && rawMonarch.isAlive !== false ? rawMonarch : undefined;
+    const gdp = getRealmGDP(realm.id, world, idx);
     const isBankrupt = budget.bankruptcyUntilYear > world.currentYear;
 
-    // AI Maintenance & TaxPolicy Autonomy
     const realmAtWar =
       (world.activeWars || []).some(
         (w) =>
@@ -3476,42 +3797,45 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
           (w.alliedRealmIds || []).includes(realm.id)
       ) ||
       (world.armies || []).some((a) => a.color === realm.color && !a.isReturning);
-    if (realm.rulerId !== world.monarchId) {
+    if (!Number.isFinite(budget.armyMaintenanceRate)) {
       budget.armyMaintenanceRate = realmAtWar ? 1.0 : 0.55;
-      if ((realm.treasury || 0) < 60 && budget.taxPolicy === 'Normal') {
-        budget.taxPolicy = 'High';
-      } else if ((realm.treasury || 0) > 650 && budget.taxPolicy !== 'Low') {
-        budget.taxPolicy = 'Normal';
-      }
     }
 
-    // 1. Crown Revenues (including Scutage & Feudal Aids collected from vassals)
+    // 1. Crown Revenues (including deterministic route customs minus any already logged by caravans)
     const pendingExtras = budget.pendingCycleTotals || {};
-    const domainTax = Math.round((realmCollectedDomainTax[realm.id] || 0) * 10) / 10;
-    const vassalTax = Math.round((realmCollectedVassalTax[realm.id] || 0) * 10) / 10;
-    const scutageAndAidsIncome =
-      Math.round(((realmCollectedScutage[realm.id] || 0) + (pendingExtras.scutageAndAidsIncome || 0)) * 10) / 10;
-    const customsTariffs = Math.round((budget.lastReport?.customsTariffs || 0) * 10) / 10;
-    // Sovereign Minting: capped bullion seigniorage + GDP coinage fee
+    const domainTax = r1(realmCollectedDomainTax[realm.id] || 0);
+    const vassalTax = r1(realmCollectedVassalTax[realm.id] || 0);
+    const scutageAndAidsIncome = r1((realmCollectedScutage[realm.id] || 0) + (pendingExtras.scutageAndAidsIncome || 0));
+    const caravanCustomsCollected = r1(pendingExtras.customsTariffs || 0);
+    const targetRouteCustoms = r1((routeCustomsByRealm[realm.id] || 0) * circuitMonths);
+    const extraRouteCustoms = Math.max(0, r1(targetRouteCustoms - caravanCustomsCollected));
+    const customsTariffs = r1(caravanCustomsCollected + extraRouteCustoms);
+
     const goldOut = realmGoldExtracted[realm.id] || 0;
     const silverOut = realmSilverExtracted[realm.id] || 0;
     const rawSeigniorage = goldOut * 1.35 + silverOut * 0.55 + 0.0009 * gdp;
-    const mintingIncome = Math.round(Math.min(14 + gdp * 0.004, rawSeigniorage) * circuitMonths * 10) / 10;
+    const mintingIncome = r1(Math.min(14 + gdp * 0.004, rawSeigniorage) * circuitMonths);
 
-    const grossCrownInflow = domainTax + vassalTax + (realmCollectedScutage[realm.id] || 0) + mintingIncome;
+    const grossCrownInflow =
+      domainTax +
+      vassalTax +
+      (realmCollectedScutage[realm.id] || 0) +
+      extraRouteCustoms +
+      mintingIncome;
 
-    // 2. 10% Monarch Civil List Stipend (Royal Household: Food, Luxury Goods, Staff Wages, Alms)
-    const totalGrossForCivilList = grossCrownInflow + customsTariffs * circuitMonths;
-    const civilListStipend = Math.round(totalGrossForCivilList * 0.10 * 10) / 10;
+    // 2. Royal Household Civil List Stipend (12% normally, 6% during Bankruptcy austerity)
+    const totalGrossForCivilList = domainTax + vassalTax + scutageAndAidsIncome + customsTariffs + mintingIncome;
+    const civilListRate = isBankrupt ? 0.06 : 0.12;
+    const civilListStipend = r1(totalGrossForCivilList * civilListRate);
 
-    // 3. Military & Defense: Army/Mercenary Maintenance + Castles & Permanent Garrisons + Weapons/Siege Supplies
-    const realmArmies = (world.armies || []).filter((a) => a.color === realm.color && !a.isReturning);
+    // 3. Military & Defense
+    const realmArmies = realm.color ? activeArmiesByColor.get(realm.color) || [] : [];
     const fieldedMen = realmArmies.reduce((acc, a) => acc + Math.max(0, a.strength || 0), 0);
     const embarkedMen = realmArmies.filter((a) => a.isEmbarked).reduce((acc, a) => acc + Math.max(0, a.strength || 0), 0);
     const monarchMaA = monarch?.menAtArms ?? 0;
     const rawArmyCost =
       (monarchMaA * 0.015 + fieldedMen * (realmAtWar ? 0.014 : 0.011) + (embarkedMen / 100) * 2.5) * circuitMonths;
-    const armyMaintenance = Math.round(rawArmyCost * budget.armyMaintenanceRate * 10) / 10;
+    const armyMaintenance = r1(rawArmyCost * budget.armyMaintenanceRate);
 
     let fortLevels = 0;
     let fortCastles = 0;
@@ -3532,72 +3856,70 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
       }
     }
     const castleAndGarrisonUpkeep =
-      Math.round((fortCastles * 0.4 + fortLevels * 0.12) * (0.7 + 0.3 * budget.armyMaintenanceRate) * circuitMonths * 10) / 10;
+      r1((fortCastles * 0.4 + fortLevels * 0.12) * (0.7 + 0.3 * budget.armyMaintenanceRate) * circuitMonths);
     const armsAndSuppliesUpkeep =
-      Math.round((monarchMaA * 0.003 + fieldedMen * 0.0045 * (realmAtWar ? 1.3 : 0.65)) * circuitMonths * 10) / 10;
+      r1((monarchMaA * 0.003 + fieldedMen * 0.0045 * (realmAtWar ? 1.3 : 0.65)) * circuitMonths);
 
-    // 4. Administration & Justice (Sheriffs, Bailiffs, Judges, Chancery Parchment/Wax, Itinerant Royal Travel)
-    const chanceryInfo = getRealmChanceryEfficiency(realm.id, world);
+    // 4. Administration & Justice
+    const chanceryInfo = getChanceryCached(realm.id);
     const realmCountiesCount = (realm.countyIds || []).length || Math.max(1, Math.ceil(realmBurgs.length / 2));
-    const administrationAndJustice =
-      Math.round(
-        (0.75 + realmBurgs.length * 0.22 + realmCountiesCount * 0.18) *
-          (1.1 - chanceryInfo.paperCoverage * 0.18) *
-          circuitMonths *
-          10
-      ) / 10;
+    const austerityScale = isBankrupt ? 0.5 : 1.0;
+    const administrationAndJustice = r1(
+      (0.75 + realmBurgs.length * 0.22 + realmCountiesCount * 0.18) *
+        (1.1 - chanceryInfo.paperCoverage * 0.18) *
+        austerityScale *
+        circuitMonths
+    );
 
-    // 5. Diplomacy & Patronage (Baron Gifts, Alliance Envoys, Hosting Foreign Dignitaries)
+    // 5. Diplomacy & Patronage
     const alliesCount = (realm.alliedRealmIds || []).length;
-    const directVassalsCount = (world.characters || []).filter(
-      (c) => c.isAlive && c.realmId === realm.id && c.id !== realm.rulerId && (c.titleTier === 'Duke' || c.titleTier === 'Count')
+    const directVassalsCount = (idx.livingByRealm.get(realm.id) || []).filter(
+      (c) => c.id !== realm.rulerId && (c.titleTier === 'Duke' || c.titleTier === 'Count')
     ).length;
-    const diplomacyAndPatronage =
-      Math.round((0.55 + alliesCount * 0.35 + directVassalsCount * 0.16) * circuitMonths * 10) / 10;
+    const diplomacyAndPatronage = r1(
+      (0.55 + alliesCount * 0.35 + directVassalsCount * 0.16) * austerityScale * circuitMonths
+    );
 
-    // 6. Religious Patronage (Monasteries, Abbeys, Crusades/Holy War Tithes)
+    // 6. Religious Patronage
     const atReligiousWar = (world.activeWars || []).some((w) => {
       if (w.attackerRealmId !== realm.id && w.defenderRealmId !== realm.id) return false;
       const foeId = w.attackerRealmId === realm.id ? w.defenderRealmId : w.attackerRealmId;
-      const foe = world.realms?.find((r) => r.id === foeId);
+      const foe = idx.realmById.get(foeId);
       return Boolean(foe && foe.religion !== realm.religion);
     });
     const monarchZealous = Boolean(monarch && (monarch.v17Traits || []).includes('Zealous'));
-    const religiousPatronage =
-      Math.round(
-        (0.45 + holySitesCount * 0.14) * (atReligiousWar ? 1.6 : 1.0) * (monarchZealous ? 1.25 : 1.0) * circuitMonths * 10
-      ) / 10;
+    const religiousPatronage = r1(
+      (0.45 + holySitesCount * 0.14) * (atReligiousWar ? 1.6 : 1.0) * (monarchZealous ? 1.25 : 1.0) * austerityScale * circuitMonths
+    );
 
     // 7. Infrastructure Building Subsidies (Vault Cap overflow)
     const crownCap = Math.max(1200, Math.round(gdp * 8));
     let buildingSubsidies = 0;
     if ((realm.treasury || 0) > crownCap && realmBurgs.length > 0) {
-      buildingSubsidies = Math.round(((realm.treasury || 0) - crownCap) * 0.12 * 10) / 10;
+      buildingSubsidies = r1(((realm.treasury || 0) - crownCap) * 0.12);
       const subShare = buildingSubsidies / realmBurgs.length;
       for (const b of realmBurgs) {
         const mkt = economy.burgMarkets?.[b.id];
-        const nextB = Math.round(((mkt?.treasury ?? b.treasury ?? 0) + subShare) * 10) / 10;
+        const nextB = r1((mkt?.treasury ?? b.treasury ?? 0) + subShare);
         b.treasury = nextB;
         if (mkt) mkt.treasury = nextB;
       }
     }
 
-    // Recirculate 55% of Castle Garrison, Arms/Supplies & Admin outlays into realm towns so closed-circuit liquidity stays healthy
     if (realmBurgs.length > 0) {
       const crownLocalStimulus = (castleAndGarrisonUpkeep + armsAndSuppliesUpkeep + administrationAndJustice) * 0.55;
       const sharePerBurg = crownLocalStimulus / realmBurgs.length;
       for (const b of realmBurgs) {
         const mkt = economy.burgMarkets?.[b.id];
-        const nextB = Math.round(((mkt?.treasury ?? b.treasury ?? 0) + sharePerBurg) * 10) / 10;
+        const nextB = r1((mkt?.treasury ?? b.treasury ?? 0) + sharePerBurg);
         b.treasury = nextB;
         if (mkt) mkt.treasury = nextB;
       }
     }
 
-    // 8. Domestic Debt Interest (~0.6% per month = 7.2% APR)
-    const loanInterest = Math.round(budget.domesticDebtOwed * 0.006 * circuitMonths * 10) / 10;
+    // 8. Domestic Debt Interest (~0.6% per month)
+    const loanInterest = r1(budget.domesticDebtOwed * 0.006 * circuitMonths);
 
-    // Settle Crown Fisc (note customsTariffs & one-off cycle extras already adjusted realm.treasury when enacted)
     const recurringStateExpenses =
       civilListStipend +
       armyMaintenance +
@@ -3608,35 +3930,134 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
       religiousPatronage +
       buildingSubsidies +
       loanInterest;
+
     let nextCrown = (realm.treasury || 0) + grossCrownInflow - recurringStateExpenses;
 
-    // Transfer 10% Civil List Stipend to Monarch Privy Purse
     if (monarch && civilListStipend > 0) {
       const actualPaidStipend = nextCrown >= 0 ? civilListStipend : Math.max(0, civilListStipend + nextCrown);
-      monarch.treasury = Math.round(((monarch.treasury || 0) + actualPaidStipend) * 10) / 10;
+      monarch.treasury = r1((monarch.treasury || 0) + actualPaidStipend);
     }
 
-    // 9. Domestic Credit Pool Auto-Loan & Crown Bankruptcy
+    // 8B. Auto-amortize domestic Crown debt ONLY from true surplus above interest
+    const primarySurplusAfterInterest = grossCrownInflow - recurringStateExpenses;
+    if (budget.domesticDebtOwed > 0 && primarySurplusAfterInterest > 5 && nextCrown > 70) {
+      const regularPaydown = Math.min(
+        primarySurplusAfterInterest * 0.65,
+        budget.domesticDebtOwed * Math.min(0.10, 0.015 * circuitMonths)
+      );
+      const flushSurplusPaydown = nextCrown > gdp * 1.5 ? (nextCrown - gdp * 1.5) * 0.4 : 0;
+      const repayAmt = Math.min(
+        budget.domesticDebtOwed,
+        Math.max(0, nextCrown - 55),
+        regularPaydown + flushSurplusPaydown
+      );
+      if (repayAmt > 0) {
+        const roundedRepay = r1(repayAmt);
+        budget.domesticDebtOwed = Math.max(0, r1(budget.domesticDebtOwed - roundedRepay));
+        nextCrown = r1(nextCrown - roundedRepay);
+        cycleDebtRepaid += roundedRepay;
+      }
+    }
+
+    // 9. Emergency Monarch Privy Injection, Shortfall-Only Credit & Interest-Coverage Bankruptcy
+    if (nextCrown < 0 && monarch && (monarch.treasury || 0) > 100) {
+      const inject = Math.min(Math.abs(nextCrown) + 25, (monarch.treasury || 0) - 60);
+      if (inject > 5) {
+        monarch.treasury = r1((monarch.treasury || 0) - inject);
+        nextCrown = r1(nextCrown + inject);
+        cyclePrivyInject += r1(inject);
+      }
+    }
+
     if (nextCrown < 0) {
       const deficit = Math.abs(nextCrown);
-      const loanUnit = Math.max(60, Math.round(gdp * 0.45));
-      const maxLoans = Math.max(3, Math.floor(gdp / 40));
-      const creditLimit = loanUnit * maxLoans;
+      const creditLimit = Math.max(240, Math.round(gdp * 4.5));
+      const totalMonthlyRev = Math.max(1, totalGrossForCivilList / circuitMonths);
+      const monthlyInterest = loanInterest / circuitMonths;
+      const debtServiceUnsustainable =
+        monthlyInterest > totalMonthlyRev * 0.65 && budget.domesticDebtOwed > gdp * 1.5;
 
-      if (!isBankrupt && budget.domesticDebtOwed + deficit <= creditLimit) {
-        const borrowAmt = Math.max(deficit, Math.min(loanUnit, creditLimit - budget.domesticDebtOwed));
-        budget.domesticDebtOwed = Math.round((budget.domesticDebtOwed + borrowAmt) * 10) / 10;
-        nextCrown = Math.round((nextCrown + borrowAmt) * 10) / 10;
+      const onRecentOverdraftCooldown =
+        budget.lastLoanMonth !== undefined && (world.month || 1) - budget.lastLoanMonth < 3;
+
+      if (isBankrupt) {
+        budget.armyMaintenanceRate = Math.min(budget.armyMaintenanceRate ?? 0.35, 0.25);
+        nextCrown = 0;
+      } else if (onRecentOverdraftCooldown && deficit < 35 && !realmAtWar) {
+        budget.armyMaintenanceRate = Math.min(budget.armyMaintenanceRate ?? 0.55, 0.35);
+        nextCrown = 0;
+      } else if (budget.domesticDebtOwed + deficit <= creditLimit && !debtServiceUnsustainable) {
+        const borrowAmt = Math.min(r1(deficit + 25), creditLimit - budget.domesticDebtOwed);
+        // Mobilize real municipal reserves above working float before creating guild debt
+        let mobilizedFromTowns = 0;
+        for (const b of realmBurgs) {
+          if (mobilizedFromTowns >= borrowAmt) break;
+          const bMkt = economy.burgMarkets?.[b.id];
+          const mktTreasury = bMkt?.treasury ?? b.treasury ?? 0;
+          const reserveFloor = Math.min(480, bMkt?.workingCapitalFloat ?? 120);
+          const take = Math.min(borrowAmt - mobilizedFromTowns, Math.max(0, mktTreasury - reserveFloor));
+          if (take > 0) {
+            const nextT = r1(mktTreasury - take);
+            b.treasury = nextT;
+            if (bMkt) bMkt.treasury = nextT;
+            mobilizedFromTowns += take;
+          }
+        }
+        budget.domesticDebtOwed = r1(budget.domesticDebtOwed + borrowAmt);
+        budget.lastLoanMonth = world.month || 1;
+        nextCrown = r1(nextCrown + borrowAmt);
+        cycleDebtIssued += borrowAmt;
       } else {
-        // CROWN BANKRUPTCY! (5-year / 60-month insolvency debuff, clears debt, halves morale & tax efficiency)
+        // CROWN BANKRUPTCY!
         nextCrown = 0;
         budget.domesticDebtOwed = 0;
         budget.bankruptcyUntilYear = world.currentYear + 5;
+        budget.lastLoanMonth = world.month || 1;
+        budget.armyMaintenanceRate = Math.min(budget.armyMaintenanceRate ?? 0.35, 0.25);
+
+        if (world.economy?.bankInstitutions) {
+          for (const bank of world.economy.bankInstitutions) {
+            if (!bank.activeLoans) continue;
+            for (const loan of bank.activeLoans) {
+              if (loan.realmId === realm.id || (monarch && loan.borrowerId === monarch.id)) {
+                loan.remainingBalance = r1(loan.remainingBalance * 0.5);
+                loan.principal = r1(loan.principal * 0.5);
+                if (loan.remainingBalance < 15) {
+                  loan.remainingBalance = 0;
+                  loan.isDefaulted = true;
+                }
+              }
+            }
+            bank.activeLoans = bank.activeLoans.filter((l) => l.remainingBalance > 0);
+          }
+        }
+
         if (monarch) {
           monarch.prestige = Math.max(0, (monarch.prestige || 100) - 80);
           monarch.stress = Math.min(300, (monarch.stress || 0) + 45);
+          recordCharacterMemory(monarch, {
+            year: world.currentYear,
+            type: 'trauma',
+            label: `Crown Bankruptcy in ${realm.name}`,
+            detail: `Declared Crown Bankruptcy in ${realm.name}, humbling royal creditors and soldiers alike.`,
+            opinionDelta: 0,
+          });
+          maybeAwardEpithet(monarch, 'bankruptcy', world);
+        }
+        if (world.armies) {
+          world.armies = world.armies.filter((army) => {
+            if (army.realmId !== realm.id) return true;
+            if ((army as any).isMercenary) return false;
+            if (army.regiments) {
+              army.regiments = army.regiments.filter((reg) => (reg.category as string) !== 'Mercenary');
+              if (army.regiments.length === 0) return false;
+              army.strength = Math.max(10, army.regiments.reduce((sum, reg) => sum + reg.count, 0));
+            }
+            return true;
+          });
         }
         for (const army of realmArmies) {
+          if (!world.armies?.includes(army)) continue;
           army.strength = Math.max(10, Math.round(army.strength * 0.85));
           if (army.regiments) {
             for (const reg of army.regiments) {
@@ -3650,62 +4071,236 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
           year: world.currentYear,
           title: `Crown Bankruptcy Declared in ${realm.name}`,
           category: 'Great Cataclysm',
-          description: `Exhausting all domestic credit lines, the Crown Fisc of ${realm.name} defaulted on sovereign obligations. Creditors liquidated royal bonds, halving army morale and tax collection efficiency until ${world.currentYear + 5}.`,
+          description: `Exhausting all sustainable debt service capacity, the Crown Fisc of ${realm.name} defaulted on sovereign obligations. Mercenary contracts were annulled, external debts restructured, and army morale and tax collection efficiency halved until ${world.currentYear + 5}.`,
           realmId: realm.id,
           primaryActorId: monarch?.id,
         });
       }
     }
 
-    realm.treasury = Math.max(0, Math.round(nextCrown * 10) / 10);
-    const totalAdminReported =
-      Math.round((administrationAndJustice + (pendingExtras.administrationAndJustice || 0)) * 10) / 10;
-    const totalDiplomacyReported =
-      Math.round((diplomacyAndPatronage + (pendingExtras.diplomacyAndPatronage || 0)) * 10) / 10;
-    const totalReligionReported =
-      Math.round((religiousPatronage + (pendingExtras.religiousPatronage || 0)) * 10) / 10;
-    const totalSubsidiesReported =
-      Math.round((buildingSubsidies + (pendingExtras.buildingSubsidies || 0)) * 10) / 10;
-    const totalRansomsReported = Math.round((pendingExtras.ransomsPaid || 0) * 10) / 10;
+    realm.treasury = Math.max(0, r1(nextCrown));
+    const totalAdminReported = r1(administrationAndJustice + (pendingExtras.administrationAndJustice || 0));
+    const totalDiplomacyReported = r1(diplomacyAndPatronage + (pendingExtras.diplomacyAndPatronage || 0));
+    const totalReligionReported = r1(religiousPatronage + (pendingExtras.religiousPatronage || 0));
+    const totalSubsidiesReported = r1(buildingSubsidies + (pendingExtras.buildingSubsidies || 0));
+    const totalRansomsReported = r1(pendingExtras.ransomsPaid || 0);
+
     budget.lastReport = {
-      domainTax: Math.round((domainTax / circuitMonths) * 10) / 10,
-      vassalTax: Math.round((vassalTax / circuitMonths) * 10) / 10,
-      scutageAndAidsIncome: Math.round((scutageAndAidsIncome / circuitMonths) * 10) / 10,
-      customsTariffs: Math.round(customsTariffs * 10) / 10,
-      mintingIncome: Math.round((mintingIncome / circuitMonths) * 10) / 10,
-      civilListStipend: Math.round((civilListStipend / circuitMonths) * 10) / 10,
-      armyMaintenance: Math.round((armyMaintenance / circuitMonths) * 10) / 10,
-      castleAndGarrisonUpkeep: Math.round((castleAndGarrisonUpkeep / circuitMonths) * 10) / 10,
-      armsAndSuppliesUpkeep: Math.round((armsAndSuppliesUpkeep / circuitMonths) * 10) / 10,
-      ransomsPaid: Math.round((totalRansomsReported / circuitMonths) * 10) / 10,
-      administrationAndJustice: Math.round((totalAdminReported / circuitMonths) * 10) / 10,
-      diplomacyAndPatronage: Math.round((totalDiplomacyReported / circuitMonths) * 10) / 10,
-      religiousPatronage: Math.round((totalReligionReported / circuitMonths) * 10) / 10,
-      buildingSubsidies: Math.round((totalSubsidiesReported / circuitMonths) * 10) / 10,
-      loanInterest: Math.round((loanInterest / circuitMonths) * 10) / 10,
-      netBalance:
-        Math.round(
-          ((grossCrownInflow - recurringStateExpenses) / circuitMonths + customsTariffs) * 10
-        ) / 10,
+      domainTax: r1(domainTax / circuitMonths),
+      vassalTax: r1(vassalTax / circuitMonths),
+      scutageAndAidsIncome: r1(scutageAndAidsIncome / circuitMonths),
+      customsTariffs: r1(customsTariffs / circuitMonths),
+      mintingIncome: r1(mintingIncome / circuitMonths),
+      civilListStipend: r1(civilListStipend / circuitMonths),
+      armyMaintenance: r1(armyMaintenance / circuitMonths),
+      castleAndGarrisonUpkeep: r1(castleAndGarrisonUpkeep / circuitMonths),
+      armsAndSuppliesUpkeep: r1(armsAndSuppliesUpkeep / circuitMonths),
+      ransomsPaid: r1(totalRansomsReported / circuitMonths),
+      administrationAndJustice: r1(totalAdminReported / circuitMonths),
+      diplomacyAndPatronage: r1(totalDiplomacyReported / circuitMonths),
+      religiousPatronage: r1(totalReligionReported / circuitMonths),
+      buildingSubsidies: r1(totalSubsidiesReported / circuitMonths),
+      loanInterest: r1(loanInterest / circuitMonths),
+      netBalance: r1((totalGrossForCivilList - recurringStateExpenses) / circuitMonths),
     };
+
+    const manualDebtIssued = budget.pendingCycleTotals?.debtIssued || 0;
+    const manualDebtRepaid = budget.pendingCycleTotals?.debtRepaid || 0;
     budget.pendingCycleTotals = {};
 
-    // Update Monarch FiscalProfile treasury mirror cleanly
+    // Reconcile Cash Flow & Balance Sheet identically with zero inter-tick drift
+    const closingCrownCash = realm.treasury;
+    const totalCycleDelta = r1(closingCrownCash - trueOpeningCash);
+    const loggedInterTickDelta = r1(
+      caravanCustomsCollected +
+        manualDebtIssued -
+        manualDebtRepaid +
+        (pendingExtras.privyContribution || 0) +
+        cycleDebaseProceeds -
+        (pendingExtras.administrationAndJustice || 0) -
+        (pendingExtras.diplomacyAndPatronage || 0) -
+        (pendingExtras.religiousPatronage || 0) -
+        (pendingExtras.buildingSubsidies || 0) -
+        totalRansomsReported
+    );
+    const unloggedInterTick = r1(interTickCashDelta - loggedInterTickDelta);
+
+    const cycleRev = r1(totalGrossForCivilList);
+    const cycleOpExp = r1(recurringStateExpenses - buildingSubsidies + totalRansomsReported);
+    const cycleInvestingCF = r1(-totalSubsidiesReported + (unloggedInterTick < 0 ? unloggedInterTick : 0));
+    const cycleFinancingCF = r1(cycleDebtIssued - cycleDebtRepaid + cyclePrivyInject + cycleDebaseProceeds);
+    const cycleOperatingCF = r1(totalCycleDelta - cycleInvestingCF - cycleFinancingCF);
+    const cycleNetCashChange = totalCycleDelta;
+
+    const cycleMuniCash = realmBurgs.reduce((s, b) => s + Math.max(0, b.treasury ?? 0), 0);
+    const estEstatesVal = realmCountiesCount * 420 + realmBurgs.length * 240;
+    const estTotalAssets = r1(closingCrownCash + (monarch?.treasury || 0) + cycleMuniCash + estEstatesVal);
+    const estTotalLiabilities = r1(budget.domesticDebtOwed);
+
+    budget.periodHistory = budget.periodHistory || [];
+    budget.periodHistory.push({
+      year: world.currentYear || 1042,
+      month: world.month || 1,
+      openingCrownCash: trueOpeningCash,
+      closingCrownCash,
+      operatingCashFlow: cycleOperatingCF,
+      investingCashFlow: cycleInvestingCF,
+      financingCashFlow: cycleFinancingCF,
+      netCashChange: cycleNetCashChange,
+      totalRevenue: cycleRev,
+      totalExpense: r1(recurringStateExpenses + totalRansomsReported),
+      netIncome: r1(cycleRev - recurringStateExpenses - totalRansomsReported),
+      totalAssets: estTotalAssets,
+      totalLiabilities: estTotalLiabilities,
+      netEquity: r1(estTotalAssets - estTotalLiabilities),
+      debtIssued: r1(cycleDebtIssued),
+      debtRepaid: r1(cycleDebtRepaid),
+      buildingCapex: totalSubsidiesReported,
+      privyTransfer: r1(cyclePrivyInject),
+    });
+    if (budget.periodHistory.length > 24) {
+      budget.periodHistory = budget.periodHistory.slice(-24);
+    }
+
+    if (domainTax + vassalTax > 0) {
+      recordRealmJournalEntry(realm, world, {
+        statementScope: 'Operating',
+        debitAccount: 'Crown Fisc Cash Vault',
+        creditAccount: 'Crown Domain & Vassal Tax Revenue',
+        amount: r1(domainTax + vassalTax),
+        memo: `Cycle tax settlement (${circuitMonths}m)`,
+        counterparty: 'Realm Vassals & Demesne',
+      });
+    }
+    if (scutageAndAidsIncome > 0) {
+      recordRealmJournalEntry(realm, world, {
+        statementScope: 'Operating',
+        debitAccount: 'Crown Fisc Cash Vault',
+        creditAccount: 'Scutage & Feudal Aids Revenue',
+        amount: scutageAndAidsIncome,
+        memo: 'Wartime scutage & succession reliefs',
+        counterparty: 'Realm Vassals',
+      });
+    }
+    if (customsTariffs > 0) {
+      recordRealmJournalEntry(realm, world, {
+        statementScope: 'Operating',
+        debitAccount: 'Crown Fisc Cash Vault',
+        creditAccount: 'Trade Node Customs Revenue',
+        amount: customsTariffs,
+        memo: 'Port duties & trade corridor customs',
+        counterparty: 'Trade Nodes',
+      });
+    }
+    if (mintingIncome > 0) {
+      recordRealmJournalEntry(realm, world, {
+        statementScope: 'Operating',
+        debitAccount: 'Crown Fisc Cash Vault',
+        creditAccount: 'Sovereign Minting & Seigniorage Revenue',
+        amount: mintingIncome,
+        memo: 'Royal Mint bullion & seigniorage cycle',
+        counterparty: 'Royal Mint',
+      });
+    }
+    if (armyMaintenance + castleAndGarrisonUpkeep + armsAndSuppliesUpkeep > 0) {
+      recordRealmJournalEntry(realm, world, {
+        statementScope: 'Operating',
+        debitAccount: 'Military, Garrison & Arsenal Expense',
+        creditAccount: 'Crown Fisc Cash Vault',
+        amount: r1(armyMaintenance + castleAndGarrisonUpkeep + armsAndSuppliesUpkeep),
+        memo: `Standing force & garrison pay (${Math.round(budget.armyMaintenanceRate * 100)}% readiness)`,
+        counterparty: 'Royal Marshalcy',
+      });
+    }
+    if (civilListStipend > 0) {
+      recordRealmJournalEntry(realm, world, {
+        statementScope: 'Operating',
+        debitAccount: 'Royal Household Civil List Expense',
+        creditAccount: 'Crown Fisc Cash Vault',
+        amount: civilListStipend,
+        memo: `${Math.round(civilListRate * 100)}% Monarch Civil List stipend disbursement`,
+        counterparty: monarch?.name || 'Royal Household',
+      });
+    }
+    const adminCourtOut = r1(administrationAndJustice + diplomacyAndPatronage + religiousPatronage);
+    if (adminCourtOut > 0) {
+      recordRealmJournalEntry(realm, world, {
+        statementScope: 'Operating',
+        debitAccount: 'Chancery, Diplomacy & Patronage Expense',
+        creditAccount: 'Crown Fisc Cash Vault',
+        amount: adminCourtOut,
+        memo: 'Assizes, foreign envoys & ecclesiastical grants',
+        counterparty: 'Realm Governance',
+      });
+    }
+    if (buildingSubsidies > 0) {
+      recordRealmJournalEntry(realm, world, {
+        statementScope: 'Investing',
+        debitAccount: 'Civic Infrastructure & Municipal CapEx',
+        creditAccount: 'Crown Fisc Cash Vault',
+        amount: buildingSubsidies,
+        memo: 'Treasury cap overflow reinvested into settlement infrastructure',
+        counterparty: `${realmBurgs.length} Settlements`,
+      });
+    }
+    if (loanInterest > 0) {
+      recordRealmJournalEntry(realm, world, {
+        statementScope: 'Operating',
+        debitAccount: 'Domestic Debt Interest Expense',
+        creditAccount: 'Crown Fisc Cash Vault',
+        amount: loanInterest,
+        memo: 'Monthly service on domestic Crown bonds',
+        counterparty: 'Domestic Bondholders',
+      });
+    }
+    const autoPrivyInject = r1(Math.max(0, cyclePrivyInject - (pendingExtras.privyContribution || 0)));
+    if (autoPrivyInject > 0) {
+      recordRealmJournalEntry(realm, world, {
+        statementScope: 'Financing',
+        debitAccount: 'Crown Fisc Cash Vault',
+        creditAccount: 'Paid-In Royal Privy Capital Equity',
+        amount: autoPrivyInject,
+        memo: 'Emergency Monarch Privy Purse bailout',
+        counterparty: monarch?.name || 'Monarch',
+      });
+    }
+    const autoDebtIssued = r1(Math.max(0, cycleDebtIssued - manualDebtIssued));
+    if (autoDebtIssued > 0) {
+      recordRealmJournalEntry(realm, world, {
+        statementScope: 'Financing',
+        debitAccount: 'Crown Fisc Cash Vault',
+        creditAccount: 'Domestic Crown Bonds Payable',
+        amount: autoDebtIssued,
+        memo: 'Shortfall overdraft Crown bond underwriting',
+        counterparty: 'Burgher Credit Pool',
+      });
+    }
+    const autoDebtRepaid = r1(Math.max(0, cycleDebtRepaid - manualDebtRepaid));
+    if (autoDebtRepaid > 0) {
+      recordRealmJournalEntry(realm, world, {
+        statementScope: 'Financing',
+        debitAccount: 'Domestic Crown Bonds Payable',
+        creditAccount: 'Crown Fisc Cash Vault',
+        amount: autoDebtRepaid,
+        memo: 'Surplus Crown bond principal amortization',
+        counterparty: 'Domestic Settlements',
+      });
+    }
+
     if (monarch && economy.fiscalProfiles[monarch.id]) {
       economy.fiscalProfiles[monarch.id].treasuryReserves = monarch.treasury || 0;
     }
   }
 
-  // 3C. Advance bespoke settlement development, peacetime devastation recovery & glacial organic urbanization
   advanceSettlementDevelopmentYear(world, circuitMonths / 12);
 
-  // 4. Synchronize Realm Currencies, Money Velocity & Monetary Inflation
+  // 4. Synchronize Realm Currencies
   if (economy.realmCurrencies) {
     for (const realm of world.realms || []) {
       const currency = economy.realmCurrencies[realm.id];
       if (!currency) continue;
       const vault = Math.max(0, Math.round(realm.treasury || 0));
-      const realmBurgs = (world.burgs || []).filter((b) => b.stateId === realm.id);
+      const realmBurgs = idx.burgsByRealm.get(realm.id) || [];
       const realmUrbanPop = realmBurgs.reduce((acc, b) => acc + (b.population < 50 ? b.population * 1000 : b.population), 0);
       const totalCoffers = realmBurgs.reduce((acc, b) => acc + (b.treasury || 0), 0);
       const realmTurnover = realmBurgs.reduce((acc, b) => acc + (economy.burgMarkets[b.id]?.totalMarketVolume || 0), 0);
@@ -3722,7 +4317,6 @@ export function processDebtLeverageAndDefaults(world: WorldState, monthsDelta: n
     }
   }
 }
-
 // ============================================
 // 6. GRESHAM'S LAW DEBASEMENT & INFLATION
 // ============================================
@@ -3746,6 +4340,15 @@ export function debaseCurrency(
     ensureRealmBudget(realm, world);
     realm.lastDebasementYear = world.currentYear;
     realm.treasury = Math.round(((realm.treasury || 0) + lumpSumGained) * 10) / 10;
+    recordRealmBudgetExtra(realm, world, 'debasementProceeds', lumpSumGained);
+    recordRealmJournalEntry(realm, world, {
+      statementScope: 'Financing',
+      debitAccount: 'Crown Fisc Cash Vault',
+      creditAccount: 'Extraordinary Seigniorage & Debasement Equity',
+      amount: lumpSumGained,
+      memo: `Currency debased to ${(newPurity * 100).toFixed(0)}% fineness`,
+      counterparty: 'Royal Mint',
+    });
   }
   const monarch = world.characters?.find((c) => c.id === realm?.rulerId);
   if (monarch) {
@@ -4011,10 +4614,15 @@ export function updateSocioeconomicStrata(
     winterFuelCost * 0.6 +
     plagueMedCost;
   const nobilityBasketCost =
-    winePrice * 0.4 +
-    silkPrice * 0.3 +
-    clothPrice * 0.2 +
-    getPrice('Crossbow Bolts', 38) * 0.1 +
+    winePrice * 0.3 +
+    silkPrice * 0.25 +
+    clothPrice * 0.15 +
+    getPrice('Crossbow Bolts', 38) * 0.08 +
+    getPrice('Jewelry & Regalia', 110) * 0.08 +
+    getPrice('Tapestries', 95) * 0.06 +
+    getPrice('Fine Saffron', 120) * 0.04 +
+    getPrice('Distilled Spirits', 52) * 0.06 +
+    getPrice('Pearls', 105) * 0.04 +
     plagueMedCost;
 
   // Coin shortage / hoarding dampens real local wages when town coffers run dry
@@ -4057,16 +4665,55 @@ export function updateSocioeconomicStrata(
 
   burg.unrest = Math.round(weightedUnrest);
 
-  // ORGANIC BREAD RIOT TRIGGER:
-  if (strataData.Peasants.unrest >= 75 && Math.random() < 0.25) {
+  // COMPOUND BREAD RIOT TRIGGER (requires genuine grain inflation, low SoL, and clear riot cooldown)
+  const baseGrainPrice = COMMODITIES['Grain']?.basePrice || 2.0;
+  const isFamineGrainPrice = grainPrice >= Math.max(3.2, baseGrainPrice * 1.6);
+  const isAcuteHardship =
+    (burg.foodSecurity === 'FAMINE' && Boolean(burg.isStarving) && (burg.starvingMonths || 0) >= 3) ||
+    strataData.Peasants.standardOfLiving < 0.70;
+  const granaryStock = world.economy?.burgMarkets?.[burg.id]?.markets?.['Grain']?.stockpile ?? 0;
+  const hasGranaryTarget = granaryStock > 0 || (burg.population || 0) >= 1200;
+  const riotCooldownClear = (burg.riotCooldownMonths || 0) <= 0;
+
+  if (
+    riotCooldownClear &&
+    strataData.Peasants.unrest >= 78 &&
+    isFamineGrainPrice &&
+    isAcuteHardship &&
+    hasGranaryTarget &&
+    Math.random() < 0.20
+  ) {
     burg.developmentLevel = Math.max(5, (burg.developmentLevel || 30) - 2);
+    burg.riotCooldownMonths = 12;
+    burg.starvingMonths = 0;
+    const armedRioters = Math.max(
+      45,
+      Math.min(2800, Math.round(strataData.Peasants.count * (0.04 + Math.random() * 0.04)))
+    );
     if (!world.history) world.history = [];
     world.history.unshift({
       id: generateUniqueId('hist_unrest_riot'),
       year: world.currentYear,
       title: `Bread Riot: Smallfolk Uprising in ${burg.name}`,
       category: 'Great Cataclysm',
-      description: `Spurred by soaring grain costs (${grainPrice.toFixed(1)}g) and a collapsing standard of living (SoL: ${strataData.Peasants.standardOfLiving.toFixed(2)}), ${strataData.Peasants.count.toLocaleString()} smallfolk took up scythes and ransacked municipal granaries!`,
+      description: `Spurred by soaring grain costs (${grainPrice.toFixed(1)}g) and a collapsing standard of living (SoL: ${strataData.Peasants.standardOfLiving.toFixed(2)}), ~${armedRioters.toLocaleString()} armed smallfolk took up scythes and ransacked municipal granaries!`,
+      realmId: burg.stateId,
+      primaryActorId: burg.ownerId,
+    });
+  } else if (riotCooldownClear && strataData.Peasants.unrest >= 85 && !isAcuteHardship && Math.random() < 0.06) {
+    // Non-famine civic unrest reflects taxes, conscription, or local misrule — never fake famine prose
+    burg.riotCooldownMonths = 10;
+    const protesters = Math.max(
+      35,
+      Math.min(1800, Math.round(strataData.Peasants.count * (0.03 + Math.random() * 0.03)))
+    );
+    if (!world.history) world.history = [];
+    world.history.unshift({
+      id: generateUniqueId('hist_tax_protest'),
+      year: world.currentYear,
+      title: `Tax & Toll Protest in ${burg.name}`,
+      category: 'Dynastic Drama',
+      description: `Angered by heavy dues and local grievances (Unrest ${Math.round(strataData.Peasants.unrest)}%, SoL ${strataData.Peasants.standardOfLiving.toFixed(2)}), roughly ${protesters.toLocaleString()} townsfolk and villagers gathered outside the bailiff's hall demanding relief.`,
       realmId: burg.stateId,
       primaryActorId: burg.ownerId,
     });
@@ -4087,16 +4734,19 @@ function createStratum(
 
   if (sol >= 1.35) {
     sentiment = 'Thriving';
-    unrestDelta = -8;
-  } else if (sol >= 0.95) {
+    unrestDelta = -10;
+  } else if (sol >= 1.0) {
     sentiment = 'Content';
-    unrestDelta = -3;
+    unrestDelta = -8;
+  } else if (sol >= 0.90) {
+    sentiment = 'Content';
+    unrestDelta = -4;
   } else if (sol >= 0.70) {
     sentiment = 'Struggling';
-    unrestDelta = +6;
+    unrestDelta = +5;
   } else {
     sentiment = 'Rebellious';
-    unrestDelta = +14;
+    unrestDelta = +10;
   }
 
   const existingUnrest = burg.strata?.[stratum]?.unrest ?? 10;

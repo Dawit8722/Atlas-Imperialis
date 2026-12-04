@@ -10,6 +10,7 @@ import {
   calculateMarketPrice,
   updateBurgFoodSecurity,
   ensureEconomy,
+  recordRealmBudgetExtra,
   COMMODITIES,
 } from './economyEngine';
 import { generateUniqueId } from './v17GrandStrategyEngine';
@@ -88,7 +89,7 @@ export class FlowEconomyEngine {
    * Delivers cargo into destination market, updates prices, food security,
    * commercial volume, and pays tariffs to the destination settlement lord & coffer.
    */
-  static deliverCaravanArrival(w: WorldState, c: TraderCaravan): void {
+static deliverCaravanArrival(w: WorldState, c: TraderCaravan): void {
     const destMarket = w.economy?.burgMarkets?.[c.toBurgId || ''];
     const originMarket = w.economy?.burgMarkets?.[c.fromBurgId || ''];
     const destBurg = w.burgs?.find((b) => b.id === c.toBurgId);
@@ -98,11 +99,9 @@ export class FlowEconomyEngine {
       const m = destMarket.markets[c.commodity as CommodityType];
       const deliveredUnits = c.cargoUnits || 10;
 
-      // 1. Deliver goods into destination stockpile
-      const maxCapacity = m.maxStockpileCapacity || 1200;
+      const maxCapacity = m.maxStockpileCapacity || 500;
       m.stockpile = Math.min(maxCapacity, m.stockpile + deliveredUnits);
 
-      // 2. Damped price equilibrium adjustment respecting realm inflation
       const realmId = destBurg?.stateId || '';
       const coinPurity = w.economy?.realmCoinPurity?.[realmId] ?? 1.0;
       const inflationFactor = 1.0 / Math.max(0.2, coinPurity);
@@ -110,19 +109,16 @@ export class FlowEconomyEngine {
       m.lastMonthPrice = m.currentPrice;
       m.currentPrice = calculateMarketPrice(m, inflationFactor, 0.25);
 
-      // 3. Immediately re-evaluate food security if food commodity arrived
       if (c.commodity === 'Grain' || c.commodity === 'Livestock' || c.commodity === 'Dried Fish') {
         updateBurgFoodSecurity(destMarket, destBurg);
       }
 
-      // 4. Record commercial turnover volume
       const tradeValue = Math.round(deliveredUnits * m.currentPrice * 10) / 10;
       destMarket.totalMarketVolume += Math.round(tradeValue);
       if (w.economy) {
         w.economy.totalTradeFlowVolume = (w.economy.totalTradeFlowVolume || 0) + Math.round(tradeValue);
       }
 
-      // 5. Physical settlement: destMarket.treasury -> originMarket.treasury + Crown Customs Tariff (zero fiat minting)
       const destCash = Math.max(0, destMarket.treasury ?? destBurg?.treasury ?? 0);
       const settledGold = Math.min(destCash, Math.max(0, tradeValue));
 
@@ -131,12 +127,11 @@ export class FlowEconomyEngine {
         const customsDuty = Math.round(settledGold * tariffRate * 10) / 10;
         const merchantProceeds = Math.round((settledGold - customsDuty) * 10) / 10;
 
-        // Debit destination municipal market & sync burg coffer
-        const nextDestCash = Math.round((destCash - settledGold) * 10) / 10;
+        // Destination retains local market customs toll; merchant proceeds go to origin
+        const nextDestCash = Math.round((destCash - merchantProceeds) * 10) / 10;
         destMarket.treasury = nextDestCash;
         if (destBurg) destBurg.treasury = nextDestCash;
 
-        // Credit origin municipal market & sync burg coffer
         if (originMarket) {
           const origCash = originMarket.treasury ?? originBurg?.treasury ?? 180;
           const nextOrigCash = Math.round((origCash + merchantProceeds) * 10) / 10;
@@ -145,16 +140,9 @@ export class FlowEconomyEngine {
         } else if (originBurg) {
           originBurg.treasury = Math.round(((originBurg.treasury || 0) + merchantProceeds) * 10) / 10;
         }
-
-        // Credit customs tariff into destination realm's Crown Fisc
-        const destRealm = destBurg ? w.realms?.find((r) => r.id === destBurg.stateId) : undefined;
-        if (destRealm && customsDuty > 0) {
-          destRealm.treasury = Math.round(((destRealm.treasury || 0) + customsDuty) * 10) / 10;
-        }
       }
     }
   }
-
   // ==========================================================================
   // 2. COMMERCIAL ARBITRAGE & CONDITIONAL CARAVAN SPAWNING
   // ==========================================================================
@@ -552,9 +540,18 @@ export class FlowEconomyEngine {
    * settles delivered goods into destination stockpiles, and removes arrived caravans
    * so spawnFlowCaravans can spawn new ones if conditions are met.
    */
-  static stepFlowCaravans(w: WorldState, skipProgressAdvance: boolean = false): void {
+  static stepFlowCaravans(
+    w: WorldState,
+    skipProgressAdvance: boolean = false,
+    charByIdMap?: Map<string, import('../types/world').Character>
+  ): void {
     if (!w.tradeNetwork || !w.tradeNetwork.caravans) return;
     const routeMap = getRouteMap(w.tradeNetwork.routes || []);
+    const charById =
+      charByIdMap ||
+      (w.armies && w.armies.length > 0
+        ? new Map((w.characters || []).map((ch) => [ch.id, ch]))
+        : undefined);
 
     for (let i = w.tradeNetwork.caravans.length - 1; i >= 0; i--) {
       const c = w.tradeNetwork.caravans[i];
@@ -588,7 +585,10 @@ export class FlowEconomyEngine {
               w.economy.lootedCaravansCount = (w.economy.lootedCaravansCount || 0) + 1;
             }
 
-            const commander = w.characters?.find((ch) => ch.id === army.commanderId || ch.id === army.attackerId);
+            const commander = charById
+              ? (army.commanderId ? charById.get(army.commanderId) : undefined) ||
+                charById.get(army.attackerId)
+              : w.characters?.find((ch) => ch.id === army.commanderId || ch.id === army.attackerId);
             const booty = Math.round((c.cargoValue || 50) * 0.75);
 
             if (commander) {

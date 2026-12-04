@@ -2,6 +2,8 @@ import React, { useMemo, useState } from 'react';
 import { WorldState, HistoricalEvent } from '../types/world';
 import { isNotableForDeathChronicle } from '../engine/v17GrandStrategyEngine';
 import { isElectronDesktop } from '../utils/runtimeEnv';
+import { formatCharacterDisplayName } from '../engine/personalityEngine';
+import { formatHouseDisplayName } from '../engine/namingEngine';
 import {
   Clock,
   Shield,
@@ -19,6 +21,7 @@ import {
   Handshake,
   AlertTriangle,
   Dices,
+  Scale,
 } from 'lucide-react';
 
 interface ChroniclesViewProps {
@@ -39,6 +42,7 @@ interface EpochSummary {
 export const ChroniclesView: React.FC<ChroniclesViewProps> = ({
   world,
   onSelectRealmById,
+  onOpenCompendiumForEntity,
   onSelectCharacterById,
   onTriggerCourtEvent,
 }) => {
@@ -56,6 +60,7 @@ export const ChroniclesView: React.FC<ChroniclesViewProps> = ({
     'War & Conquest',
     'Battle',
     'Diplomacy',
+    'Justice & Trials',
     'Dynastic Drama',
     'Coronation',
     'Death',
@@ -172,6 +177,8 @@ export const ChroniclesView: React.FC<ChroniclesViewProps> = ({
         return <Flame className="w-4 h-4 text-orange-400" />;
       case 'Diplomacy':
         return <Handshake className="w-4 h-4 text-emerald-400" />;
+      case 'Justice & Trials':
+        return <Scale className="w-4 h-4 text-amber-400" />;
       case 'Great Cataclysm':
         return <AlertTriangle className="w-4 h-4 text-amber-500" />;
       default:
@@ -393,12 +400,52 @@ export const ChroniclesView: React.FC<ChroniclesViewProps> = ({
                     </div>
                   )}
 
+                  {ev.meta?.courtType && !wr && (
+                    <div className="pt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-stone-400 tabular-nums">
+                      <span className="text-amber-300 font-medium">{ev.meta.courtType} Court</span>
+                      {ev.meta.evidenceStrength && (
+                        <>
+                          <span className="text-stone-600">·</span>
+                          <span>{ev.meta.evidenceStrength} Evidence</span>
+                        </>
+                      )}
+                      {ev.meta.sentence && (
+                        <>
+                          <span className="text-stone-600">·</span>
+                          <span className="text-stone-200 font-medium">{ev.meta.sentence}</span>
+                        </>
+                      )}
+                      {ev.meta.legalityVerdict && (
+                        <>
+                          <span className="text-stone-600">·</span>
+                          <span
+                            className={
+                              ev.meta.legalityVerdict === 'Lawful'
+                                ? 'text-emerald-400'
+                                : ev.meta.legalityVerdict === 'Tyrannical'
+                                ? 'text-rose-400'
+                                : 'text-amber-400'
+                            }
+                          >
+                            {ev.meta.legalityVerdict}
+                          </span>
+                        </>
+                      )}
+                      {ev.meta.rollSummary && (
+                        <>
+                          <span className="text-stone-600">·</span>
+                          <span className="font-mono text-[10px] text-stone-400">{ev.meta.rollSummary}</span>
+                        </>
+                      )}
+                    </div>
+                  )}
+
                   {actor && !wr && (
                     <div className="text-[11px] text-stone-400 pt-1 flex items-center gap-2">
                       <span>Primary Figure:</span>
-                      <span className="font-medium text-stone-200">{actor.name}</span>
+                      <span className="font-medium text-stone-200">{formatCharacterDisplayName(actor)}</span>
                       <span className="text-stone-600">·</span>
-                      <span>House {actor.houseName}</span>
+                      <span>{formatHouseDisplayName(actor.houseName, actor.isNobleHouse)}</span>
                     </div>
                   )}
                 </div>
@@ -446,13 +493,29 @@ export const ChroniclesView: React.FC<ChroniclesViewProps> = ({
                     : `Year ${openWarEvent.year} AC · ${openWarEvent.category}`}
                 </p>
               </div>
-              <button
-                onClick={() => setOpenWarEvent(null)}
-                className="p-1.5 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 transition-colors cursor-pointer"
-                title="Close War Chronicle"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {openWarEvent.warRecord && onOpenCompendiumForEntity && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetId = `lore_war_${openWarEvent.warRecord!.warId}`;
+                      setOpenWarEvent(null);
+                      onOpenCompendiumForEntity(targetId);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-600 text-white text-xs font-medium transition-colors cursor-pointer"
+                  >
+                    <BookOpen className="w-3.5 h-3.5" />
+                    <span>Open in Scriptorium</span>
+                  </button>
+                )}
+                <button
+                  onClick={() => setOpenWarEvent(null)}
+                  className="p-1.5 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 transition-colors cursor-pointer"
+                  title="Close War Chronicle"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
             {/* Modal Body */}
@@ -583,6 +646,36 @@ export const ChroniclesView: React.FC<ChroniclesViewProps> = ({
                   <div className="p-4 rounded-lg bg-stone-900 border border-stone-800 font-serif text-sm text-stone-200 leading-relaxed">
                     {openWarEvent.description}
                   </div>
+                  {openWarEvent.meta?.courtType && (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 divide-x divide-white/[0.07] rounded-xl bg-stone-900/70 border border-white/[0.08] tabular-nums">
+                      <div className="p-3">
+                        <div className="text-[11px] uppercase tracking-wider text-stone-400">Court</div>
+                        <div className="text-xs font-semibold text-amber-200 mt-0.5">{openWarEvent.meta.courtType}</div>
+                      </div>
+                      <div className="p-3">
+                        <div className="text-[11px] uppercase tracking-wider text-stone-400">Evidence</div>
+                        <div className="text-xs font-semibold text-stone-100 mt-0.5">{openWarEvent.meta.evidenceStrength || 'Proven'}</div>
+                      </div>
+                      <div className="p-3">
+                        <div className="text-[11px] uppercase tracking-wider text-stone-400">Verdict</div>
+                        <div className="text-xs font-semibold text-stone-100 mt-0.5">{openWarEvent.meta.sentence || 'Recorded'}</div>
+                      </div>
+                      <div className="p-3">
+                        <div className="text-[11px] uppercase tracking-wider text-stone-400">Legality</div>
+                        <div
+                          className={`text-xs font-semibold mt-0.5 ${
+                            openWarEvent.meta.legalityVerdict === 'Lawful'
+                              ? 'text-emerald-300'
+                              : openWarEvent.meta.legalityVerdict === 'Tyrannical'
+                              ? 'text-rose-300'
+                              : 'text-amber-300'
+                          }`}
+                        >
+                          {openWarEvent.meta.legalityVerdict || 'Lawful'}
+                        </div>
+                      </div>
+                    </div>
+                  )}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                     {openWarEvent.primaryActorId && charById.get(openWarEvent.primaryActorId) && (() => {
                       const p = charById.get(openWarEvent.primaryActorId!)!;
@@ -598,10 +691,10 @@ export const ChroniclesView: React.FC<ChroniclesViewProps> = ({
                               }}
                               className="font-semibold text-amber-200 hover:underline mt-0.5 text-left cursor-pointer"
                             >
-                              {p.name} ({p.title})
+                              {formatCharacterDisplayName(p)} ({p.title})
                             </button>
                           ) : (
-                            <div className="font-semibold text-amber-200 mt-0.5">{p.name}</div>
+                            <div className="font-semibold text-amber-200 mt-0.5">{formatCharacterDisplayName(p)}</div>
                           )}
                         </div>
                       );
@@ -620,10 +713,10 @@ export const ChroniclesView: React.FC<ChroniclesViewProps> = ({
                               }}
                               className="font-semibold text-stone-200 hover:text-amber-200 hover:underline mt-0.5 text-left cursor-pointer"
                             >
-                              {s.name} ({s.title})
+                              {formatCharacterDisplayName(s)} ({s.title})
                             </button>
                           ) : (
-                            <div className="font-semibold text-stone-200 mt-0.5">{s.name}</div>
+                            <div className="font-semibold text-stone-200 mt-0.5">{formatCharacterDisplayName(s)}</div>
                           )}
                         </div>
                       );

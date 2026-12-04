@@ -73,9 +73,9 @@
 
   body {
     background: #ffffff !important;
-    color: #1a1a1a !important;
-    font-family: 'Georgia', serif !important;
-    line-height: 1.6 !important;
+    color: #1c1917 !important;
+    font-family: 'Lora', 'Georgia', serif !important;
+    line-height: 1.65 !important;
   }
 
   .print-only {
@@ -89,33 +89,79 @@
     margin: 0 !important;
   }
 
+  .book-cover {
+    text-align: center !important;
+    padding: 3cm 1cm 2cm !important;
+    border-bottom: 2px solid #78350f !important;
+    margin-bottom: 1.5cm !important;
+    page-break-after: always !important;
+    break-after: page !important;
+  }
+
+  .book-cover .subtitle {
+    font-style: italic !important;
+    color: #57534e !important;
+    margin-bottom: 1rem !important;
+  }
+
+  .book-cover .meta {
+    font-family: system-ui, sans-serif !important;
+    font-size: 9pt !important;
+    text-transform: uppercase !important;
+    letter-spacing: 0.14em !important;
+    color: #78350f !important;
+  }
+
+  .toc-page {
+    page-break-after: always !important;
+    break-after: page !important;
+  }
+
+  .toc-volume {
+    font-family: system-ui, sans-serif !important;
+    font-size: 9.5pt !important;
+    text-transform: uppercase !important;
+    letter-spacing: 0.1em !important;
+    color: #78350f !important;
+    border-bottom: 1px solid #d6cebe !important;
+    margin: 1rem 0 0.4rem !important;
+    padding-bottom: 0.2rem !important;
+  }
+
+  .toc-list {
+    list-style: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    font-size: 10pt !important;
+  }
+
   h1.compendium-title {
     text-align: center !important;
-    color: #2c3e50 !important;
+    color: #1c1917 !important;
     font-size: 26pt !important;
-    margin-bottom: 1.5cm !important;
-    font-family: 'Georgia', serif !important;
+    margin-bottom: 0.6cm !important;
+    font-family: 'Cinzel', 'Georgia', serif !important;
   }
 
   .pdf-chapter {
-    page-break-inside: avoid !important;
-    break-inside: avoid !important;
+    break-inside: avoid-page !important;
     margin-bottom: 2em !important;
     padding-bottom: 1.5em !important;
-    border-bottom: 1px solid #ccc !important;
+    border-bottom: 1px solid #d6cebe !important;
   }
 
   .category-tag {
-    font-size: 0.8em !important;
+    font-size: 0.78em !important;
     text-transform: uppercase !important;
-    color: #7f8c8d !important;
-    letter-spacing: 0.05em !important;
+    color: #78350f !important;
+    letter-spacing: 0.08em !important;
     display: block !important;
     margin-bottom: 0.3em !important;
   }
 
   .pdf-chapter h2 {
-    color: #2c3e50 !important;
+    color: #1c1917 !important;
+    font-family: 'Cinzel', 'Georgia', serif !important;
     font-size: 16pt !important;
     margin-top: 0.2em !important;
     margin-bottom: 0.4em !important;
@@ -123,8 +169,45 @@
 
   .pdf-chapter p.summary {
     font-style: italic !important;
-    color: #4a5568 !important;
+    color: #57534e !important;
     margin-bottom: 0.8em !important;
+  }
+
+  .epigraph {
+    padding: 0.6em 1em !important;
+    border-top: 1px solid #d6cebe !important;
+    border-bottom: 1px solid #d6cebe !important;
+    font-style: italic !important;
+    color: #44403c !important;
+    margin: 0.7em 0 1em !important;
+  }
+
+  .plates-grid {
+    display: flex !important;
+    flex-wrap: wrap !important;
+    gap: 1rem !important;
+    margin: 1rem 0 !important;
+    break-inside: avoid !important;
+  }
+
+  .plate-figure {
+    border: 1px solid #d6cebe !important;
+    padding: 0.5rem !important;
+    break-inside: avoid !important;
+    max-width: 100% !important;
+  }
+
+  .plate-figure img {
+    max-width: 100% !important;
+    height: auto !important;
+  }
+
+  .plate-caption {
+    font-size: 8.5pt !important;
+    font-style: italic !important;
+    color: #57534e !important;
+    margin-top: 0.35rem !important;
+    text-align: center !important;
   }
 }
 

@@ -1,8 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Layers,
-  Map as MapIcon,
-  Sparkles,
   Sliders,
   Wind,
   CloudRain,
@@ -13,43 +11,19 @@ import {
   Mountain,
   Maximize2,
   Copy,
-  Paintbrush,
-  Undo2,
-  Redo2,
-  RotateCcw,
-  MousePointer,
-  ArrowUp,
-  ArrowDown,
-  Minus,
-  Waves,
-  Trees,
-  Sun,
-  Snowflake,
-  Droplets,
-  Eraser,
-  Shield,
-  PenTool,
-  Navigation,
-  Anchor,
-  Lock,
-  Unlock,
   Check,
 } from 'lucide-react';
 import {
-  BorderKind,
-  BrushFalloff,
   ClimateTemplate,
   ContinentConfig,
   ContinentSummary,
   County,
   TerrainSimConfig,
-  PaintBrushMode,
   Realm,
   WorldSettings,
   WorldTemplate,
   CartographyStyle,
 } from '../types/world';
-import { getForestBrushPreviewUrl } from '../engine/reliefAtlas';
 import { MapLayer } from './MapCanvas';
 
 interface FloatingToolbarProps {
@@ -76,8 +50,6 @@ interface FloatingToolbarProps {
   onResetBrushEdits?: () => void;
   onReseedFromTerrain?: () => void;
   appMode?: 'builder' | 'game';
-  sandboxBrushUnlocked?: boolean;
-  onToggleSandboxBrush?: () => void;
   onRegenerateRoutes?: (scope: 'all' | 'overland' | 'maritime') => void;
 }
 
@@ -205,26 +177,14 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
   isGenerating,
   onToggleCourt,
   isCourtOpen,
-  brushConfig,
-  onUpdateBrushConfig,
-  onUndoBrush,
-  onRedoBrush,
-  canUndoBrush,
-  canRedoBrush,
-  onResetBrushEdits,
-  onReseedFromTerrain,
   appMode = 'game',
-  sandboxBrushUnlocked = false,
-  onToggleSandboxBrush,
-  onRegenerateRoutes,
 }) => {
-  const [activeFlyout, setActiveFlyout] = useState<'layers' | 'settings' | 'brush' | null>(null);
-  const [confirmReseed, setConfirmReseed] = useState(false);
+  const [activeFlyout, setActiveFlyout] = useState<'layers' | 'settings' | null>(null);
   const [draft, setDraft] = useState<WorldSettings>(settings);
-  const brushesEnabled = appMode === 'builder' || sandboxBrushUnlocked;
+  const brushesEnabled = appMode === 'builder';
 
   useEffect(() => {
-    if (!brushesEnabled && activeFlyout === 'brush') {
+    if (!brushesEnabled && activeFlyout === 'settings') {
       setActiveFlyout(null);
     }
   }, [brushesEnabled, activeFlyout]);
@@ -232,27 +192,6 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
   useEffect(() => {
     setDraft(settings);
   }, [settings]);
-
-  const activeBrush = brushConfig || settings.terrainSim;
-  const brushMode: PaintBrushMode = activeBrush?.brushMode || 'inspect';
-  const brushSize = activeBrush?.brushSize ?? 40;
-  const brushStrength = activeBrush?.brushStrength ?? 0.5;
-  const brushFalloff: BrushFalloff = activeBrush?.brushFalloff || 'medium';
-  const targetRealmId =
-    activeBrush?.targetRealmId === '__unclaimed__' ||
-    realms.some((r) => r.id === activeBrush?.targetRealmId)
-      ? activeBrush.targetRealmId!
-      : realms[0]?.id || '__unclaimed__';
-  const duchyCounties = counties.filter((c) => c.tier === 'Duchy' || c.name.includes('Duchy'));
-  const targetDuchyId =
-    activeBrush?.targetDuchyId &&
-    duchyCounties.some((d) => (d.duchyId || d.id) === activeBrush.targetDuchyId)
-      ? activeBrush.targetDuchyId
-      : duchyCounties[0]?.duchyId || duchyCounties[0]?.id || counties[0]?.id || '';
-  const targetCountyId = counties.some((c) => c.id === activeBrush?.targetCountyId)
-    ? activeBrush!.targetCountyId!
-    : counties[0]?.id || '';
-  const targetBorderKind: BorderKind = activeBrush?.targetBorderKind || 'inter_duchy';
 
   const templates: WorldTemplate[] = [
     'Continents',
@@ -394,7 +333,6 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
         {/* 1. Layers Toggle Popover */}
         <button
           onClick={() => {
-            if (activeFlyout === 'brush' && onUpdateBrushConfig) onUpdateBrushConfig({ brushMode: 'inspect' });
             setActiveFlyout(activeFlyout === 'layers' ? null : 'layers');
           }}
           title="Map Overlays & Strategic Views"
@@ -407,83 +345,36 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
           <Layers className="w-4 h-4" />
         </button>
 
-        {/* 2. Map Brush Studio (Builder Mode or optional Simulator Sandbox unlock) */}
-        {onUpdateBrushConfig && brushesEnabled && (
-          <button
-            onClick={() => {
-              setConfirmReseed(false);
-              if (activeFlyout === 'brush') {
-                onUpdateBrushConfig({ brushMode: 'inspect' });
-                setActiveFlyout(null);
-              } else {
-                setActiveFlyout('brush');
-              }
-            }}
-            title="Map Brush Studio (Sculpt Terrain, Biomes & Borders)"
-            className={`p-2.5 rounded-xl transition-all cursor-pointer ${
-              activeFlyout === 'brush'
-                ? 'bg-amber-600 text-white shadow-md'
-                : brushMode !== 'inspect'
-                ? 'bg-amber-950/90 text-amber-300 ring-1 ring-amber-500/70'
-                : 'hover:bg-stone-800/80 hover:text-white'
-            }`}
-          >
-            <Paintbrush className="w-4 h-4" />
-          </button>
+        {/* 2. World Generation & Procedural Sliders (Builder Mode Only) */}
+        {brushesEnabled && (
+          <>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveFlyout(activeFlyout === 'settings' ? null : 'settings');
+              }}
+              title="World Generation & Landmass Settings"
+              className={`p-2.5 rounded-xl transition-all cursor-pointer ${
+                activeFlyout === 'settings'
+                  ? 'bg-amber-600 text-white shadow-md'
+                  : 'hover:bg-stone-800/80 hover:text-white'
+              }`}
+            >
+              <Sliders className="w-4 h-4" />
+            </button>
+
+            {/* 5. Quick New Seed Button */}
+            <button
+              type="button"
+              onClick={onRegenerate}
+              disabled={isGenerating}
+              title="Generate New Random World"
+              className="p-2.5 rounded-xl hover:bg-stone-800/80 hover:text-amber-400 transition-all cursor-pointer"
+            >
+              <RefreshCw className={`w-4 h-4 ${isGenerating ? 'animate-spin text-amber-400' : ''}`} />
+            </button>
+          </>
         )}
-
-        {onUpdateBrushConfig && appMode !== 'builder' && onToggleSandboxBrush && (
-          <button
-            type="button"
-            onClick={() => {
-              if (sandboxBrushUnlocked) {
-                onUpdateBrushConfig({ brushMode: 'inspect' });
-                if (activeFlyout === 'brush') setActiveFlyout(null);
-              }
-              onToggleSandboxBrush();
-            }}
-            title={
-              sandboxBrushUnlocked
-                ? 'Lock Simulator Brushes'
-                : 'Unlock Sandbox Brushes'
-            }
-            className={`p-2.5 rounded-xl transition-colors cursor-pointer ${
-              sandboxBrushUnlocked
-                ? 'bg-amber-950/80 text-amber-300 border border-amber-600/50'
-                : 'text-stone-400 hover:bg-stone-800/80 hover:text-stone-200'
-            }`}
-          >
-            {sandboxBrushUnlocked ? <Unlock className="w-4 h-4" /> : <Lock className="w-4 h-4" />}
-          </button>
-        )}
-
-        {/* 4. World Generation & Procedural Sliders */}
-        <button
-          type="button"
-          onClick={() => {
-            if (activeFlyout === 'brush' && onUpdateBrushConfig) onUpdateBrushConfig({ brushMode: 'inspect' });
-            setActiveFlyout(activeFlyout === 'settings' ? null : 'settings');
-          }}
-          title="World Generation & Landmass Settings"
-          className={`p-2.5 rounded-xl transition-all cursor-pointer ${
-            activeFlyout === 'settings'
-              ? 'bg-amber-600 text-white shadow-md'
-              : 'hover:bg-stone-800/80 hover:text-white'
-          }`}
-        >
-          <Sliders className="w-4 h-4" />
-        </button>
-
-        {/* 5. Quick New Seed Button */}
-        <button
-          type="button"
-          onClick={onRegenerate}
-          disabled={isGenerating}
-          title="Generate New Random World"
-          className="p-2.5 rounded-xl hover:bg-stone-800/80 hover:text-amber-400 transition-all cursor-pointer"
-        >
-          <RefreshCw className={`w-4 h-4 ${isGenerating ? 'animate-spin text-amber-400' : ''}`} />
-        </button>
 
         <div className="w-5 h-px bg-white/10 my-0.5" />
 
@@ -506,7 +397,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
 
       {/* Flyout 1: Map Layers Panel */}
       {activeFlyout === 'layers' && (
-        <div className="absolute right-14 top-0 w-72 p-4 glass-panel rounded-xl shadow-2xl text-xs space-y-3 z-40">
+        <div className="fixed inset-x-3 top-24 sm:inset-auto sm:absolute sm:right-14 sm:top-0 w-auto sm:w-72 p-4 glass-panel rounded-xl shadow-2xl text-xs space-y-3 z-40 max-h-[calc(100vh-11.5rem)] overflow-y-auto">
           <div className="flex items-center justify-between pb-2.5 border-b border-white/[0.08]">
             <span className="font-cinzel text-amber-100 font-semibold tracking-wide text-sm">
               Map Layers
@@ -593,9 +484,9 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
         </div>
       )}
 
-      {/* Flyout 2: World Generation, Continents & Feudal Hierarchy */}
-      {activeFlyout === 'settings' && (
-        <div className="absolute right-14 top-0 w-80 sm:w-96 p-4 bg-stone-950/95 backdrop-blur-2xl border border-stone-800 rounded-2xl shadow-2xl text-xs space-y-3 z-40 max-h-[calc(100vh-11.5rem)] overflow-y-auto">
+      {/* Flyout 2: World Generation, Continents & Feudal Hierarchy (Builder Mode Only) */}
+      {brushesEnabled && activeFlyout === 'settings' && (
+        <div className="fixed inset-x-3 top-24 sm:inset-auto sm:absolute sm:right-14 sm:top-0 w-auto sm:w-80 md:w-96 p-4 bg-stone-950/95 backdrop-blur-2xl border border-stone-800 rounded-2xl shadow-2xl text-xs space-y-3 z-40 max-h-[calc(100vh-11.5rem)] overflow-y-auto">
           <div className="flex items-center justify-between pb-2 border-b border-stone-800/80">
             <span className="font-cinzel text-amber-200 font-semibold tracking-wide">
               Landmass, Continents & States
@@ -1204,492 +1095,6 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
           >
             Generate World
           </button>
-        </div>
-      )}
-
-      {/* Flyout 3: Map Brush Studio */}
-      {activeFlyout === 'brush' && onUpdateBrushConfig && (
-        <div className="absolute right-14 top-0 w-80 sm:w-96 p-4 bg-stone-950/95 backdrop-blur-2xl border border-stone-800 rounded-2xl shadow-2xl text-xs space-y-3.5 z-40 max-h-[calc(100vh-11.5rem)] overflow-y-auto">
-          <div className="flex items-center justify-between pb-2 border-b border-stone-800/80">
-            <span className="font-cinzel text-amber-200 font-semibold tracking-wide flex items-center gap-1.5">
-              <Paintbrush className="w-3.5 h-3.5 text-amber-400" />
-              <span>Map Brush Studio</span>
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                onUpdateBrushConfig({ brushMode: 'inspect' });
-                setActiveFlyout(null);
-              }}
-              title="Close Brush Studio & Return to Normal Pointer"
-              className="text-stone-400 hover:text-white p-0.5 cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-
-          {/* Mode / History Action Bar */}
-          <div className="grid grid-cols-4 gap-1.5">
-            <button
-              type="button"
-              onClick={() => onUpdateBrushConfig({ brushMode: 'inspect' })}
-              className={`flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg text-[11px] font-medium transition-colors cursor-pointer border ${
-                brushMode === 'inspect'
-                  ? 'bg-amber-600 border-amber-500 text-white shadow-sm'
-                  : 'bg-stone-900 border-stone-800 text-stone-300 hover:bg-stone-800'
-              }`}
-              title="Navigate & Select Map Entities (Esc)"
-            >
-              <MousePointer className="w-3 h-3" />
-              <span>Navigate</span>
-            </button>
-            <button
-              type="button"
-              onClick={onUndoBrush}
-              disabled={!canUndoBrush}
-              className="flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg bg-stone-900 border border-stone-800 text-stone-300 hover:bg-stone-800 hover:text-white disabled:opacity-35 text-[11px] font-medium cursor-pointer transition-colors"
-              title="Undo Last Stroke (Ctrl+Z)"
-            >
-              <Undo2 className="w-3 h-3" />
-              <span>Undo</span>
-            </button>
-            <button
-              type="button"
-              onClick={onRedoBrush}
-              disabled={!canRedoBrush}
-              className="flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg bg-stone-900 border border-stone-800 text-stone-300 hover:bg-stone-800 hover:text-white disabled:opacity-35 text-[11px] font-medium cursor-pointer transition-colors"
-              title="Redo Stroke (Ctrl+Y)"
-            >
-              <Redo2 className="w-3 h-3" />
-              <span>Redo</span>
-            </button>
-            <button
-              type="button"
-              onClick={onResetBrushEdits}
-              className="flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg bg-stone-900 border border-stone-800 text-stone-300 hover:bg-stone-800 hover:text-amber-300 text-[11px] font-medium cursor-pointer transition-colors"
-              title="Clear Manual Terrain & Climate Brush Edits"
-            >
-              <RotateCcw className="w-3 h-3" />
-              <span>Reset</span>
-            </button>
-          </div>
-
-          {/* 1. Terrain Sculpting */}
-          <div className="space-y-1.5">
-            <div className="text-[10px] font-bold uppercase tracking-wider text-amber-400">
-              Terrain Sculpting
-            </div>
-            <div className="grid grid-cols-5 gap-1">
-              {(
-                [
-                  { id: 'mountain' as PaintBrushMode, label: 'Raise', icon: ArrowUp },
-                  { id: 'valley' as PaintBrushMode, label: 'Lower', icon: ArrowDown },
-                  { id: 'plateau' as PaintBrushMode, label: 'Plateau', icon: Minus },
-                  { id: 'smooth' as PaintBrushMode, label: 'Smooth', icon: Mountain },
-                  { id: 'ocean' as PaintBrushMode, label: 'Ocean', icon: Waves },
-                ] as const
-              ).map((tool) => {
-                const Icon = tool.icon;
-                const active = brushMode === tool.id;
-                return (
-                  <button
-                    key={tool.id}
-                    type="button"
-                    onClick={() => onUpdateBrushConfig({ brushMode: active ? 'inspect' : tool.id })}
-                    className={`flex flex-col items-center justify-center gap-1 py-2 px-1 rounded-lg border text-[10px] font-medium transition-colors cursor-pointer ${
-                      active
-                        ? 'bg-amber-600/25 border-amber-500 text-amber-200'
-                        : 'bg-stone-900/70 border-stone-800 text-stone-400 hover:text-stone-100 hover:bg-stone-800'
-                    }`}
-                  >
-                    <Icon className="w-3.5 h-3.5" />
-                    <span>{tool.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* 2. Reliefs & Biomes */}
-          <div className="space-y-1.5">
-            <div className="text-[10px] font-bold uppercase tracking-wider text-amber-400">
-              Reliefs, Trees &amp; Biomes
-            </div>
-            <div className="grid grid-cols-4 gap-1">
-              {(
-                [
-                  { id: 'hill' as PaintBrushMode, label: 'Hill', icon: Mountain },
-                  { id: 'forest' as PaintBrushMode, label: 'Forest', icon: Trees },
-                  { id: 'tree' as PaintBrushMode, label: 'Tree', icon: Trees },
-                  { id: 'swamp' as PaintBrushMode, label: 'Wetland', icon: Droplets },
-                  { id: 'desert' as PaintBrushMode, label: 'Desert', icon: Sun },
-                  { id: 'snow' as PaintBrushMode, label: 'Snow', icon: Snowflake },
-                  { id: 'clear_relief' as PaintBrushMode, label: 'Clear Art', icon: Eraser },
-                  { id: 'clear_biome' as PaintBrushMode, label: 'Natural', icon: RotateCcw },
-                ] as const
-              ).map((tool) => {
-                const Icon = tool.icon;
-                const active = brushMode === tool.id;
-                return (
-                  <button
-                    key={tool.id}
-                    type="button"
-                    onClick={() => onUpdateBrushConfig({ brushMode: active ? 'inspect' : tool.id })}
-                    className={`flex flex-col items-center justify-center gap-1 py-2 px-1 rounded-lg border text-[10px] font-medium transition-colors cursor-pointer ${
-                      active
-                        ? 'bg-amber-600/25 border-amber-500 text-amber-200'
-                        : 'bg-stone-900/70 border-stone-800 text-stone-400 hover:text-stone-100 hover:bg-stone-800'
-                    }`}
-                  >
-                    {tool.id === 'forest' ? (
-                      <img
-                        src={getForestBrushPreviewUrl()}
-                        alt="Forest"
-                        className="w-4 h-4 object-contain"
-                      />
-                    ) : (
-                      <Icon className="w-3.5 h-3.5" />
-                    )}
-                    <span className="truncate">{tool.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* 3. Borders & Territories */}
-          <div className="space-y-2">
-            <div className="text-[10px] font-bold uppercase tracking-wider text-amber-400">
-              Borders &amp; Territories
-            </div>
-            <div className="grid grid-cols-3 gap-1.5">
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateBrushConfig({
-                    brushMode: brushMode === 'realm' ? 'inspect' : 'realm',
-                    targetRealmId,
-                  })
-                }
-                className={`flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg border text-[10px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                  brushMode === 'realm'
-                    ? 'bg-amber-600/25 border-amber-500 text-amber-200'
-                    : 'bg-stone-900/70 border-stone-800 text-stone-300 hover:bg-stone-800'
-                }`}
-              >
-                <Crown className="w-3 h-3 text-amber-400 shrink-0" />
-                <span>Interstate</span>
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateBrushConfig({
-                    brushMode: brushMode === 'duchy' ? 'inspect' : 'duchy',
-                    targetDuchyId,
-                  })
-                }
-                className={`flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg border text-[10px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                  brushMode === 'duchy'
-                    ? 'bg-amber-600/25 border-amber-500 text-amber-200'
-                    : 'bg-stone-900/70 border-stone-800 text-stone-300 hover:bg-stone-800'
-                }`}
-              >
-                <Shield className="w-3 h-3 text-amber-300 shrink-0" />
-                <span>Inter-Duchy</span>
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateBrushConfig({
-                    brushMode: brushMode === 'county' ? 'inspect' : 'county',
-                    targetCountyId,
-                  })
-                }
-                className={`flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg border text-[10px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                  brushMode === 'county'
-                    ? 'bg-amber-600/25 border-amber-500 text-amber-200'
-                    : 'bg-stone-900/70 border-stone-800 text-stone-300 hover:bg-stone-800'
-                }`}
-              >
-                <Shield className="w-3 h-3 text-purple-400 shrink-0" />
-                <span>County</span>
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 gap-1.5">
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateBrushConfig({
-                    brushMode: brushMode === 'draw_border' ? 'inspect' : 'draw_border',
-                    targetBorderKind,
-                  })
-                }
-                className={`flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg border text-[10px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                  brushMode === 'draw_border'
-                    ? 'bg-rose-600/25 border-rose-500 text-rose-200'
-                    : 'bg-stone-900/70 border-stone-800 text-stone-300 hover:bg-stone-800'
-                }`}
-              >
-                <PenTool className="w-3 h-3 text-rose-400 shrink-0" />
-                <span>Border Style Pen</span>
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateBrushConfig({
-                    brushMode: brushMode === 'clear_border' ? 'inspect' : 'clear_border',
-                  })
-                }
-                className={`flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg border text-[10px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                  brushMode === 'clear_border'
-                    ? 'bg-rose-600/25 border-rose-500 text-rose-200'
-                    : 'bg-stone-900/70 border-stone-800 text-stone-300 hover:bg-stone-800'
-                }`}
-              >
-                <Eraser className="w-3 h-3 text-rose-300 shrink-0" />
-                <span>Erase Border</span>
-              </button>
-            </div>
-
-            {brushMode === 'realm' && (
-              <div>
-                <label className="block text-stone-400 mb-1 text-[10px] font-medium">
-                  Active Kingdom Target
-                </label>
-                <select
-                  value={targetRealmId}
-                  onChange={(e) =>
-                    onUpdateBrushConfig({ brushMode: 'realm', targetRealmId: e.target.value })
-                  }
-                  className="w-full px-2.5 py-1.5 bg-stone-900 border border-stone-800 rounded-lg text-stone-200 text-xs focus:outline-none focus:border-amber-500 cursor-pointer"
-                >
-                  {realms.map((r) => (
-                    <option key={r.id} value={r.id}>
-                      {r.name}
-                    </option>
-                  ))}
-                  <option value="__unclaimed__">Unclaimed Wilderness</option>
-                </select>
-              </div>
-            )}
-
-            {brushMode === 'duchy' && duchyCounties.length > 0 && (
-              <div>
-                <label className="block text-stone-400 mb-1 text-[10px] font-medium">
-                  Active Duchy Target
-                </label>
-                <select
-                  value={targetDuchyId}
-                  onChange={(e) =>
-                    onUpdateBrushConfig({ brushMode: 'duchy', targetDuchyId: e.target.value })
-                  }
-                  className="w-full px-2.5 py-1.5 bg-stone-900 border border-stone-800 rounded-lg text-stone-200 text-xs focus:outline-none focus:border-amber-500 cursor-pointer"
-                >
-                  {duchyCounties.map((d) => {
-                    const r = realms.find((rm) => rm.id === d.realmId);
-                    return (
-                      <option key={d.id} value={d.duchyId || d.id}>
-                        {d.duchyName || d.name} {r ? `(${r.name})` : ''}
-                      </option>
-                    );
-                  })}
-                </select>
-              </div>
-            )}
-
-            {brushMode === 'county' && (
-              <div>
-                <label className="block text-stone-400 mb-1 text-[10px] font-medium">
-                  Active County Target
-                </label>
-                <select
-                  value={targetCountyId}
-                  onChange={(e) =>
-                    onUpdateBrushConfig({ brushMode: 'county', targetCountyId: e.target.value })
-                  }
-                  className="w-full px-2.5 py-1.5 bg-stone-900 border border-stone-800 rounded-lg text-stone-200 text-xs focus:outline-none focus:border-amber-500 cursor-pointer"
-                >
-                  {counties.map((c) => {
-                    const r = realms.find((rm) => rm.id === c.realmId);
-                    return (
-                      <option key={c.id} value={c.id}>
-                        {c.name} {r ? `(${r.name})` : ''}
-                      </option>
-                    );
-                  })}
-                </select>
-              </div>
-            )}
-
-            {brushMode === 'draw_border' && (
-              <div>
-                <label className="block text-stone-400 mb-1 text-[10px] font-medium">
-                  Border Classification
-                </label>
-                <select
-                  value={targetBorderKind}
-                  onChange={(e) =>
-                    onUpdateBrushConfig({
-                      brushMode: 'draw_border',
-                      targetBorderKind: e.target.value as BorderKind,
-                    })
-                  }
-                  className="w-full px-2.5 py-1.5 bg-stone-900 border border-stone-800 rounded-lg text-rose-200 text-xs focus:outline-none focus:border-rose-500 cursor-pointer"
-                >
-                  <option value="interstate">Interstate Frontier (Sovereign)</option>
-                  <option value="inter_duchy">Inter-Duchy Boundary</option>
-                  <option value="county">County Line</option>
-                  <option value="barony">Barony / Estate Divide</option>
-                  <option value="march">Fortified March Border</option>
-                  <option value="disputed">Disputed Claim Frontier</option>
-                  <option value="ecclesiastical">Ecclesiastical See Boundary</option>
-                </select>
-              </div>
-            )}
-          </div>
-
-          {onRegenerateRoutes && (
-            <div className="pt-2 border-t border-stone-800/80 space-y-1.5">
-              <div className="text-[10px] font-bold uppercase tracking-wider text-amber-400">
-                Trade &amp; Sea Route Generator
-              </div>
-              <div className="grid grid-cols-3 gap-1">
-                <button
-                  type="button"
-                  onClick={() => onRegenerateRoutes('all')}
-                  className="flex items-center justify-center gap-1 py-1.5 px-1.5 rounded-lg bg-stone-900 hover:bg-stone-800 border border-stone-800 text-[10px] text-amber-200 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Navigation className="w-3 h-3 shrink-0" />
-                  <span>Gen All</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onRegenerateRoutes('overland')}
-                  className="flex items-center justify-center gap-1 py-1.5 px-1.5 rounded-lg bg-stone-900 hover:bg-stone-800 border border-stone-800 text-[10px] text-stone-200 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Navigation className="w-3 h-3 shrink-0" />
-                  <span>Overland</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onRegenerateRoutes('maritime')}
-                  className="flex items-center justify-center gap-1 py-1.5 px-1.5 rounded-lg bg-stone-900 hover:bg-stone-800 border border-stone-800 text-[10px] text-sky-300 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Anchor className="w-3 h-3 shrink-0" />
-                  <span>Maritime</span>
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* 4. Brush Geometry */}
-          <div className="pt-2 border-t border-stone-800/80 space-y-2.5">
-            <div className="space-y-1">
-              <div className="flex justify-between text-[11px] text-stone-300">
-                <span>Brush Size</span>
-                <span className="font-mono text-amber-300 font-bold tabular-nums">
-                  {brushSize}px
-                </span>
-              </div>
-              <input
-                type="range"
-                min={10}
-                max={120}
-                step={2}
-                value={brushSize}
-                onChange={(e) =>
-                  onUpdateBrushConfig({ brushSize: parseInt(e.target.value, 10) })
-                }
-                className="w-full accent-amber-500 cursor-pointer h-1.5 bg-stone-800 rounded"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <div className="flex justify-between text-[11px] text-stone-300">
-                <span>Strength</span>
-                <span className="font-mono text-amber-300 font-bold tabular-nums">
-                  {Math.round(brushStrength * 100)}%
-                </span>
-              </div>
-              <input
-                type="range"
-                min={0.1}
-                max={1.0}
-                step={0.05}
-                value={brushStrength}
-                onChange={(e) =>
-                  onUpdateBrushConfig({ brushStrength: parseFloat(e.target.value) })
-                }
-                className="w-full accent-amber-500 cursor-pointer h-1.5 bg-stone-800 rounded"
-              />
-            </div>
-
-            <div>
-              <div className="flex justify-between text-[11px] text-stone-300 mb-1">
-                <span>Falloff Profile</span>
-              </div>
-              <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-stone-900 border border-stone-800">
-                {(['soft', 'medium', 'hard'] as BrushFalloff[]).map((shape) => (
-                  <button
-                    key={shape}
-                    type="button"
-                    onClick={() => onUpdateBrushConfig({ brushFalloff: shape })}
-                    className={`py-1 rounded-md text-[11px] font-medium capitalize transition-colors cursor-pointer ${
-                      brushFalloff === shape
-                        ? 'bg-amber-600 text-white shadow-sm'
-                        : 'text-stone-400 hover:text-stone-200'
-                    }`}
-                  >
-                    {shape}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          {/* 5. Rebuild World on Sculpted Terrain */}
-          {onReseedFromTerrain && (
-            <div className="pt-2.5 border-t border-stone-800/80 space-y-2">
-              {!confirmReseed ? (
-                <button
-                  type="button"
-                  onClick={() => setConfirmReseed(true)}
-                  className="w-full py-2 px-3 rounded-lg bg-stone-900 hover:bg-stone-800 border border-stone-700 hover:border-amber-500/60 text-amber-300 font-medium text-[11px] transition-colors cursor-pointer"
-                >
-                  Rebuild Kingdoms & Cities on Terrain
-                </button>
-              ) : (
-                <div className="p-2.5 rounded-xl bg-stone-900 border border-amber-500/50 space-y-2">
-                  <p className="text-[11px] text-stone-300 leading-snug">
-                    Keep your sculpted terrain and climate while generating fresh realms, cities, and trade routes onto the new geography?
-                  </p>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setConfirmReseed(false);
-                        onReseedFromTerrain();
-                      }}
-                      className="py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-medium text-[11px] cursor-pointer"
-                    >
-                      Confirm Rebuild
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmReseed(false)}
-                      className="py-1.5 rounded-lg bg-stone-800 hover:bg-stone-700 text-stone-300 font-medium text-[11px] cursor-pointer"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                </div>
-              )}
-              <p className="text-[10px] text-stone-500 leading-snug">
-                Hold Space or Right-drag to pan while painting. Press [ or ] to resize, Ctrl+Z to undo.
-              </p>
-            </div>
-          )}
         </div>
       )}
     </div>

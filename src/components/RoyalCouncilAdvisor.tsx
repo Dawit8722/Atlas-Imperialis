@@ -1,7 +1,9 @@
-import React, { useState } from 'react';
-import { Realm, WorldState } from '../types/world';
+import React, { useMemo, useState } from 'react';
+import { Character, Realm, WorldState } from '../types/world';
 import { MessageSquareText, Send } from 'lucide-react';
 import { isElectronDesktop } from '../utils/runtimeEnv';
+import { collectAllCharacterTraits } from '../engine/v17TraitDB';
+import { formatCharacterDisplayName, getPersonalityProfile } from '../engine/personalityEngine';
 
 interface RoyalCouncilAdvisorProps {
   world: WorldState;
@@ -16,6 +18,8 @@ interface CouncilAdvice {
   source: 'ai' | 'local';
 }
 
+const COUNCIL_OFFICE_ORDER = ['Chancellor', 'Marshal', 'Steward', 'Spymaster', 'Court Chaplain'] as const;
+
 export const RoyalCouncilAdvisor: React.FC<RoyalCouncilAdvisorProps> = ({ world, realm }) => {
   const [question, setQuestion] = useState('');
   const [isAsking, setIsAsking] = useState(false);
@@ -25,6 +29,34 @@ export const RoyalCouncilAdvisor: React.FC<RoyalCouncilAdvisorProps> = ({ world,
     world.characters.find((c) => c.id === realm.rulerId && c.isAlive) ||
     world.characters.find((c) => c.id === world.monarchId) ||
     world.characters[0];
+
+  const councilors = useMemo(() => {
+    const realmCourt = (world.characters || []).filter(
+      (c) => c.isAlive !== false && c.realmId === realm.id && c.id !== monarch?.id
+    );
+    const ordered: Character[] = [];
+    for (const office of COUNCIL_OFFICE_ORDER) {
+      const found = realmCourt.find((c) => c.role === office);
+      if (found) ordered.push(found);
+    }
+    if (ordered.length === 0 && realmCourt.length > 0) {
+      ordered.push(realmCourt[0]);
+    }
+    return ordered;
+  }, [world.characters, realm.id, monarch?.id]);
+
+  const [selectedAdvisorId, setSelectedAdvisorId] = useState<string>('');
+  const activeAdvisor = useMemo(
+    () => councilors.find((c) => c.id === selectedAdvisorId) || councilors[0],
+    [councilors, selectedAdvisorId]
+  );
+
+  const advisorProfile = useMemo(
+    () => (activeAdvisor ? getPersonalityProfile(activeAdvisor) : null),
+    [activeAdvisor]
+  );
+  const advisorOpinion =
+    activeAdvisor && monarch ? Math.round(activeAdvisor.opinions?.[monarch.id] ?? 0) : 0;
 
   const gatherContext = () => {
     const realmBurgs = world.burgs.filter((b) => b.stateId === realm.id);
@@ -70,13 +102,108 @@ export const RoyalCouncilAdvisor: React.FC<RoyalCouncilAdvisorProps> = ({ world,
       return `vs ${other} (${w.casusBelli}, Score ${Math.round(w.warScore)}%${lastRep ? `; ${lastRep}` : ''})`;
     });
 
-    const treasuryGold = monarch?.treasury ?? 0;
+    const treasuryGold = realm.treasury ?? monarch?.treasury ?? 0;
     return {
       pendingBills,
       shortages: shortages.slice(0, 8),
       unrestList: unrestList.slice(0, 6),
       warSummaries,
       treasuryGold,
+    };
+  };
+
+  const buildLocalTraitDrivenAdvice = (
+    ctxData: ReturnType<typeof gatherContext>,
+    query: string
+  ): CouncilAdvice => {
+    const advisor = activeAdvisor;
+    const role = advisor?.role || 'Chancellor';
+    const traits = advisor ? collectAllCharacterTraits(advisor) : [];
+    const traitSet = new Set(traits.map((t) => t.toLowerCase()));
+    const advisorTitle = advisor
+      ? `${role} ${formatCharacterDisplayName(advisor)}${advisorProfile ? ` — ${advisorProfile.headline}` : ''}`
+      : 'Lord Chancellor of the Realm';
+
+    const grudgeTexts = (advisor?.grudges || []).slice(0, 3).map(
+      (g) => `${g.reason} (vs ${world.characters.find((c) => c.id === g.targetId)?.name || 'court rival'})`
+    );
+
+    const hasGreedy = traitSet.has('greedy') || traitSet.has('avaricious') || traitSet.has('profligate');
+    const hasSadistic = traitSet.has('sadistic') || traitSet.has('callous') || traitSet.has('deceitful') || traitSet.has('vengeful');
+    const hasZealous = traitSet.has('zealous') || traitSet.has('theologian');
+    const hasBrave = traitSet.has('brave') || traitSet.has('wrathful') || traitSet.has('gallant');
+    const hasCompassionate = traitSet.has('compassionate') || traitSet.has('just') || traitSet.has('forgiving');
+
+    let openingTone = '';
+    if (advisor && (advisorOpinion <= -25 || (advisor.grudges || []).some((g) => g.targetId === monarch?.id))) {
+      openingTone = `I give this counsel strictly out of oath, Your Grace—not fondness. `;
+    } else if (hasSadistic && role === 'Spymaster') {
+      openingTone = `A sharp knife solves what parchment merely scribbles, Sire. `;
+    } else if (hasGreedy && role === 'Steward') {
+      openingTone = `Every silver penny left uncollected is a sin against the Crown purse. `;
+    } else if (hasZealous && role === 'Court Chaplain') {
+      openingTone = `Heaven watches the ledger as closely as the altar, Sovereign. `;
+    } else if (hasBrave && role === 'Marshal') {
+      openingTone = `Hesitation costs more blood than a bold charge, Your Grace. `;
+    } else if (hasCompassionate) {
+      openingTone = `Mind the hearth-fires of the commons, and their loyalty will hold the walls. `;
+    }
+
+    const actionItems: string[] = [];
+    if (role === 'Steward' && hasGreedy) {
+      actionItems.push(`Raise TaxPolicy tolls or charter guild excises immediately—the treasury sits at ${Math.round(ctxData.treasuryGold)}g.`);
+    }
+    if (role === 'Spymaster' && hasSadistic) {
+      actionItems.push(
+        grudgeTexts.length > 0
+          ? `Turn our informants loose on ${grudgeTexts[0]} before treason ripens in the corridors.`
+          : `Compile blackmail hooks on dissenting vassals and break any wavering council seats.`
+      );
+    }
+    if (ctxData.shortages.length > 0) {
+      actionItems.push(
+        hasGreedy
+          ? `Corner and tax the shortfall in ${ctxData.shortages[0]} before smugglers pocket the margin.`
+          : `Relieve ${ctxData.shortages[0]} by chartering caravans or expanding local artisan guilds.`
+      );
+    }
+    if (ctxData.pendingBills.length > 0) {
+      actionItems.push(
+        hasSadistic
+          ? `Leverage hooks to force passage of "${ctxData.pendingBills[0]}" without soft concessions.`
+          : `Build consensus around "${ctxData.pendingBills[0]}" in Privy Council chambers.`
+      );
+    }
+    if (ctxData.warSummaries.length > 0) {
+      actionItems.push(
+        hasBrave
+          ? `Strike hard on ${ctxData.warSummaries[0]} and break the foe's vanguard before winter.`
+          : `Guard supply lines and garrison border keeps along ${ctxData.warSummaries[0]}.`
+      );
+    }
+    if (ctxData.unrestList.length > 0) {
+      actionItems.push(
+        hasCompassionate
+          ? `Remit grain relief and lower levies to calm ${ctxData.unrestList[0]}.`
+          : `Dispatch bailiffs and watchmen to contain ${ctxData.unrestList[0]} before tax strikes spread.`
+      );
+    }
+    if (actionItems.length === 0) {
+      actionItems.push(
+        hasZealous
+          ? 'Endow parish alms and uphold canonical peace across the Crownlands.'
+          : 'Maintain Crown Land above 40% and steer regional trade downstream.'
+      );
+    }
+
+    const counsel = `${openingTone}Regarding "${query}": the Crown purse holds ${Math.round(ctxData.treasuryGold)}g across ${ctxData.pendingBills.length} open bills, ${ctxData.shortages.length} market bottlenecks, and ${ctxData.warSummaries.length} active war fronts.`;
+
+    return {
+      advisorTitle,
+      verdictHeadline: `${role}'s Counsel for ${realm.name} (${world.currentYear} AC)`,
+      counsel,
+      actionItems,
+      source: 'local',
     };
   };
 
@@ -87,6 +214,13 @@ export const RoyalCouncilAdvisor: React.FC<RoyalCouncilAdvisorProps> = ({ world,
     setIsAsking(true);
 
     const ctxData = gatherContext();
+    const advisorTraits = activeAdvisor ? collectAllCharacterTraits(activeAdvisor) : [];
+    const advisorGrudges = (activeAdvisor?.grudges || []).slice(0, 5).map((g) => {
+      const targetName = world.characters.find((c) => c.id === g.targetId)?.name || 'Unknown';
+      return `${g.reason} against ${targetName}`;
+    });
+    const advisorPassions = Object.keys(activeAdvisor?.skillPassions || {});
+
     try {
       if (!isElectronDesktop()) {
         const resp = await fetch('/api/ai/council', {
@@ -95,13 +229,20 @@ export const RoyalCouncilAdvisor: React.FC<RoyalCouncilAdvisorProps> = ({ world,
           body: JSON.stringify({
             question: query,
             realmName: realm.name,
-            monarchName: monarch?.name || 'Your Grace',
+            monarchName: monarch ? formatCharacterDisplayName(monarch) : 'Your Grace',
             year: world.currentYear,
             treasuryGold: ctxData.treasuryGold,
             pendingBills: ctxData.pendingBills,
             marketShortages: ctxData.shortages,
             stratumUnrest: ctxData.unrestList,
             activeWars: ctxData.warSummaries,
+            advisorName: activeAdvisor ? formatCharacterDisplayName(activeAdvisor) : 'Lord Privy Envoy',
+            advisorRole: activeAdvisor?.role || 'Chancellor',
+            advisorTraits,
+            advisorArchetype: activeAdvisor?.aiArchetype || advisorProfile?.headline || 'Pragmatic Statesman',
+            advisorOpinion: activeAdvisor && monarch ? advisorOpinion : null,
+            advisorGrudges,
+            advisorPassions,
           }),
         });
         if (resp.ok) {
@@ -119,50 +260,60 @@ export const RoyalCouncilAdvisor: React.FC<RoyalCouncilAdvisorProps> = ({ world,
         }
       }
     } catch {
-      // Deterministic steward heuristic fallback
+      // Personality-colored offline council fallback below
     } finally {
       setIsAsking(false);
     }
 
-    const actionItems: string[] = [];
-    if (ctxData.shortages.length > 0) {
-      actionItems.push(`Relieve ${ctxData.shortages[0]} by expanding caravans or production guilds.`);
-    }
-    if (ctxData.pendingBills.length > 0) {
-      actionItems.push(`Whip votes on "${ctxData.pendingBills[0]}" in Privy Council chambers.`);
-    }
-    if (ctxData.warSummaries.length > 0) {
-      actionItems.push(`Focus field armies on ${ctxData.warSummaries[0]}.`);
-    }
-    if (ctxData.unrestList.length > 0) {
-      actionItems.push(`Stabilize ${ctxData.unrestList[0]} through Estate concessions or grain relief.`);
-    }
-    if (actionItems.length === 0) {
-      actionItems.push('Maintain Crown Land above 40% and steer regional trade downstream.');
-    }
-
-    setAdvice({
-      advisorTitle: 'Lord Chancellor of the Realm',
-      verdictHeadline: `Council Brief for ${realm.name} (${world.currentYear} AC)`,
-      counsel: `Treasury stands at ${Math.round(ctxData.treasuryGold)}g with ${ctxData.pendingBills.length} pending council bills, ${ctxData.shortages.length} acute market shortages, and ${ctxData.warSummaries.length} active war fronts.`,
-      actionItems,
-      source: 'local',
-    });
+    setAdvice(buildLocalTraitDrivenAdvice(ctxData, query));
   };
 
   return (
     <div className="p-3 rounded-xl bg-stone-900/65 border border-white/[0.08] space-y-2.5">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-2">
         <span className="text-[11px] uppercase font-semibold tracking-wider text-amber-400 flex items-center gap-1.5">
           <MessageSquareText className="w-3.5 h-3.5" />
-          <span>Ask Royal Council Envoy</span>
+          <span>Consult Privy Councilor</span>
         </span>
         {advice && (
           <span className="text-[10px] text-stone-400 font-mono">
-            {advice.source === 'ai' ? 'AI Envoy' : 'Privy Heuristic'}
+            {advice.source === 'ai' ? 'AI Envoy' : 'Councilor Voice'}
           </span>
         )}
       </div>
+
+      {councilors.length > 0 && (
+        <div className="flex items-center justify-between gap-2">
+          <select
+            value={activeAdvisor?.id || ''}
+            onChange={(e) => {
+              setSelectedAdvisorId(e.target.value);
+              setAdvice(null);
+            }}
+            className="flex-1 min-w-0 bg-stone-950 border border-stone-800 rounded-lg px-2 py-1 text-[11px] text-stone-100 focus:outline-none focus:border-amber-500 cursor-pointer"
+          >
+            {councilors.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.role}: {formatCharacterDisplayName(c)} ({c.aiArchetype})
+              </option>
+            ))}
+          </select>
+          {activeAdvisor && (
+            <span
+              className={`text-[10px] font-mono tabular-nums shrink-0 ${
+                advisorOpinion >= 20
+                  ? 'text-emerald-400'
+                  : advisorOpinion <= -20
+                  ? 'text-rose-400'
+                  : 'text-stone-400'
+              }`}
+              title="Councilor opinion of Sovereign"
+            >
+              Op {advisorOpinion >= 0 ? `+${advisorOpinion}` : advisorOpinion}
+            </span>
+          )}
+        </div>
+      )}
 
       <div className="flex gap-1.5">
         <input
@@ -170,14 +321,18 @@ export const RoyalCouncilAdvisor: React.FC<RoyalCouncilAdvisorProps> = ({ world,
           value={question}
           onChange={(e) => setQuestion(e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && handleAsk()}
-          placeholder="Ask about shortages, bills, unrest, or wars..."
+          placeholder={
+            activeAdvisor
+              ? `Ask ${activeAdvisor.role} ${activeAdvisor.name} about treasury, plots, or war...`
+              : 'Ask about shortages, bills, unrest, or wars...'
+          }
           className="flex-1 bg-stone-950 border border-stone-800 rounded-lg px-2.5 py-1.5 text-xs text-stone-100 placeholder-stone-500 focus:outline-none focus:border-amber-500"
         />
         <button
           type="button"
           onClick={() => handleAsk()}
           disabled={isAsking || !question.trim()}
-          className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-stone-950 font-semibold text-xs flex items-center gap-1 transition-colors cursor-pointer"
+          className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-stone-950 font-semibold text-xs flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"
         >
           <Send className="w-3 h-3" />
           <span>{isAsking ? '...' : 'Ask'}</span>

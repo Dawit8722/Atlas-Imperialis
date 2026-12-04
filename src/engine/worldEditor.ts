@@ -13,9 +13,14 @@ import {
   WorldState,
 } from '../types/world';
 import { cloneWorldState } from '../utils/cloneWorldState';
-import { canAddTrait, syncCharacterTraits } from './v17TraitDB';
+import { canAddTrait, collectAllCharacterTraits, syncCharacterTraits } from './v17TraitDB';
 import { CHARACTER_TRAITS, getLowerTitleTier, getRealmSovereignRank } from './fantasyTables';
-import { syncWorldBanners } from '../utils/heraldryBridge';
+import {
+  generateNobleArms,
+  generateRealmHeraldry,
+  generateUniqueHouseHeraldry,
+  syncWorldBanners,
+} from '../utils/heraldryBridge';
 import { buildCustomTradeRoute, regenerateTradeRoutes } from './tradeRouteEngine';
 
 export function resolvePlayerRealm(world: WorldState): Realm | undefined {
@@ -292,6 +297,7 @@ export interface BurgEditPatch {
   lore?: string;
   culture?: string;
   coatOfArms?: CoatOfArmsData;
+  cityPlanConfig?: import('../types/world').CityPlanConfig;
 }
 
 export function updateBurg(
@@ -322,9 +328,17 @@ export function updateBurg(
     burg.coatOfArms = patch.coatOfArms;
     burg.customHeraldry = true;
   }
+  if (patch.cityPlanConfig !== undefined) {
+    burg.cityPlanConfig = {
+      ...(burg.cityPlanConfig || {}),
+      ...patch.cityPlanConfig,
+    };
+  }
 
   // Sync Holding
-  const holding = (next.holdings || []).find((h) => h.id === burg.id || h.name === oldName);
+  const holding = (next.holdings || []).find(
+    (h) => h.id === `holding_${burg.id}` || h.id === burg.id || h.name === oldName
+  );
   if (holding) {
     holding.name = burg.name;
     if (patch.developmentLevel !== undefined) holding.dev = burg.developmentLevel ?? holding.dev;
@@ -370,6 +384,64 @@ export function updateBurg(
   return next;
 }
 
+export function deleteBurg(world: WorldState, burgId: string): WorldState {
+  const target = world.burgs.find((b) => b.id === burgId);
+  if (!target) return world;
+  const next = cloneWorldState(world);
+  next.burgs = next.burgs.filter((b) => b.id !== burgId);
+
+  // Reassign realm/county capitalBurgId if deleted
+  for (const r of next.realms) {
+    if (r.capitalBurgId === burgId) {
+      const replacement =
+        next.burgs.find((b) => b.stateId === r.id && b.isCapital) ||
+        next.burgs.find((b) => b.stateId === r.id);
+      if (replacement) {
+        replacement.isCapital = true;
+        r.capitalBurgId = replacement.id;
+      } else {
+        r.capitalBurgId = '';
+      }
+    }
+  }
+  for (const c of next.counties) {
+    if (c.capitalBurgId === burgId) {
+      const replacement = next.burgs.find((b) => b.countyId === c.id);
+      c.capitalBurgId = replacement ? replacement.id : '';
+    }
+  }
+
+  if (next.holdings) {
+    next.holdings = next.holdings.filter((h) => h.id !== burgId && h.id !== `holding_${burgId}`);
+  }
+  if (next.provinces) {
+    for (const p of next.provinces) {
+      if (p.holdingIds) {
+        p.holdingIds = p.holdingIds.filter((hid) => hid !== burgId && hid !== `holding_${burgId}`);
+      }
+    }
+  }
+  if (next.loreEntities) {
+    next.loreEntities = next.loreEntities.filter((e) => e.id !== `lore_${burgId}`);
+  }
+  if (next.tradeNetwork) {
+    const removedRouteIds = new Set(
+      next.tradeNetwork.routes
+        .filter((rt) => rt.fromBurgId === burgId || rt.toBurgId === burgId)
+        .map((rt) => rt.id)
+    );
+    next.tradeNetwork = {
+      ...next.tradeNetwork,
+      routes: next.tradeNetwork.routes.filter((rt) => !removedRouteIds.has(rt.id)),
+      caravans: next.tradeNetwork.caravans.filter((cv) => !removedRouteIds.has(cv.routeId)),
+    };
+  }
+
+  next.burgRevision = (next.burgRevision || 0) + 1;
+  next.paintRevision = (next.paintRevision || 0) + 1;
+  return next;
+}
+
 export interface CharacterEditPatch {
   name?: string;
   age?: number;
@@ -405,30 +477,28 @@ export function updateCharacter(
   if (!char) return { world: next, error: 'Character not found.' };
 
   if (patch.addTrait) {
-    if (patch.addTrait === 'Pregnant' && char.gender !== 'female') {
-      return { world, error: 'Only female characters can carry the Pregnant trait.' };
-    }
-    const existing = Array.from(
-      new Set([
-        ...(char.v17Traits || []),
-        ...(char.personalityTraits || []),
-        ...(char.congenitalTraits || []),
-        ...(char.physicalHealthTraits || []),
-        ...(char.commanderTraits || []),
-        ...(char.lifestyleTraits || []),
-      ])
-    );
-    const check = canAddTrait(existing, patch.addTrait);
+    const existing = collectAllCharacterTraits(char);
+    const check = canAddTrait(existing, patch.addTrait, char.gender);
     if (!check.valid) {
       return { world, error: check.conflict || `Cannot add trait "${patch.addTrait}".` };
     }
-    const toRemoveSet = new Set(check.toRemove);
-    char.personalityTraits = (char.personalityTraits || []).filter((t) => !toRemoveSet.has(t));
-    char.congenitalTraits = (char.congenitalTraits || []).filter((t) => !toRemoveSet.has(t));
-    char.physicalHealthTraits = (char.physicalHealthTraits || []).filter((t) => !toRemoveSet.has(t));
-    char.commanderTraits = (char.commanderTraits || []).filter((t) => !toRemoveSet.has(t));
-    char.lifestyleTraits = (char.lifestyleTraits || []).filter((t) => !toRemoveSet.has(t));
-    char.v17Traits = (char.v17Traits || []).filter((t) => !toRemoveSet.has(t));
+    const toRemoveSet = new Set(check.toRemove.map((t) => t.toLowerCase()));
+    const shouldKeep = (t: string) => !toRemoveSet.has(t.toLowerCase());
+    char.personalityTraits = (char.personalityTraits || []).filter(shouldKeep);
+    char.congenitalTraits = (char.congenitalTraits || []).filter(shouldKeep);
+    char.physicalHealthTraits = (char.physicalHealthTraits || []).filter(shouldKeep);
+    char.commanderTraits = (char.commanderTraits || []).filter(shouldKeep);
+    char.lifestyleTraits = (char.lifestyleTraits || []).filter(shouldKeep);
+    char.v17Traits = (char.v17Traits || []).filter(shouldKeep);
+    if (char.educationTrait && toRemoveSet.has(char.educationTrait.toLowerCase())) {
+      char.educationTrait = undefined;
+    }
+    if (char.statusTrait && toRemoveSet.has(char.statusTrait.toLowerCase())) {
+      char.statusTrait = undefined;
+    }
+    if (char.stressCopingMechanism && toRemoveSet.has(char.stressCopingMechanism.toLowerCase())) {
+      char.stressCopingMechanism = undefined;
+    }
     char.v17Traits.push(patch.addTrait);
     const matchedCatalog = CHARACTER_TRAITS.find(
       (t) => t.name.toLowerCase() === patch.addTrait!.toLowerCase() || t.id === patch.addTrait
@@ -935,3 +1005,106 @@ export function renameMapPin(
   next.paintRevision = (next.paintRevision || 0) + 1;
   return next;
 }
+
+let heraldryRandCounter = 1;
+
+export function randomizeEntityHeraldry(
+  world: WorldState,
+  kind: 'realm' | 'county' | 'burg' | 'character' | 'house',
+  id: string
+): WorldState {
+  heraldryRandCounter = (heraldryRandCounter + 1) % 1_000_000;
+  const seed = `rand_${kind}_${id}_${Date.now()}_${heraldryRandCounter}_${Math.floor(Math.random() * 99999)}`;
+  if (kind === 'realm') {
+    const arms = generateRealmHeraldry(seed);
+    return updateRealm(world, id, { heraldry: arms });
+  }
+  if (kind === 'county') {
+    const arms = generateNobleArms(seed, { isLanded: true });
+    return updateCounty(world, id, { coatOfArms: arms });
+  }
+  if (kind === 'burg') {
+    const arms = generateNobleArms(seed, { isLanded: true, shape: 'heater' });
+    return updateBurg(world, id, { coatOfArms: arms });
+  }
+  if (kind === 'house') {
+    const arms = generateNobleArms(seed, { isLanded: true });
+    return updateHouse(world, id, undefined, { coatOfArms: arms });
+  }
+  const ch = world.characters.find((c) => c.id === id);
+  const arms = generateNobleArms(seed, {
+    gender: ch?.gender,
+    isLanded: true,
+  });
+  return updateCharacter(world, id, { coatOfArms: arms }).world;
+}
+
+export function randomizeAllWorldHeraldry(world: WorldState): WorldState {
+  const next = cloneWorldState(world);
+  heraldryRandCounter = (heraldryRandCounter + 1) % 1_000_000;
+  const salt = `${Date.now()}_${heraldryRandCounter}_${Math.floor(Math.random() * 99999)}`;
+  const usedSignatures = new Set<string>();
+
+  const houseArmsByKey = new Map<string, CoatOfArmsData>();
+
+  for (const realm of next.realms || []) {
+    const arms = generateUniqueHouseHeraldry(`realm_${realm.id}_${salt}`, usedSignatures, {
+      isSovereign: true,
+    });
+    realm.heraldry = arms;
+    realm.coatOfArms = arms;
+    realm.customHeraldry = true;
+    const monarch = (next.characters || []).find((c) => c.id === realm.rulerId);
+    if (monarch) {
+      monarch.coatOfArms = arms;
+      monarch.customHeraldry = false;
+      if (monarch.houseName) {
+        houseArmsByKey.set(`${realm.id}::${monarch.houseName.toLowerCase()}`, arms);
+      }
+    }
+  }
+
+  for (const ch of next.characters || []) {
+    if (!ch.houseName) continue;
+    const key = `${ch.realmId}::${ch.houseName.toLowerCase()}`;
+    let arms = houseArmsByKey.get(key);
+    if (!arms) {
+      arms = generateUniqueHouseHeraldry(`house_${key}_${salt}`, usedSignatures, {
+        gender: ch.gender,
+        isLanded: true,
+      });
+      houseArmsByKey.set(key, arms);
+    }
+    ch.customHeraldry = false;
+    ch.coatOfArms = arms;
+  }
+
+  if (next.cadetHouses) {
+    for (const [key, cadet] of Object.entries(next.cadetHouses)) {
+      if (!cadet) continue;
+      cadet.coatOfArms = generateUniqueHouseHeraldry(`cadet_${key}_${salt}`, usedSignatures, {
+        isLanded: true,
+      });
+    }
+  }
+
+  for (const county of next.counties || []) {
+    county.customHeraldry = false;
+    county.coatOfArms = undefined;
+  }
+
+  for (const burg of next.burgs || []) {
+    burg.coatOfArms = generateUniqueHouseHeraldry(`burg_${burg.id}_${salt}`, usedSignatures, {
+      isLanded: true,
+      shape: 'heater',
+    });
+    burg.customHeraldry = true;
+  }
+
+  syncWorldBanners(next);
+  next.paintRevision = (next.paintRevision || 0) + 1;
+  next.territoryRevision = (next.territoryRevision || 0) + 1;
+  next.burgRevision = (next.burgRevision || 0) + 1;
+  return next;
+}
+

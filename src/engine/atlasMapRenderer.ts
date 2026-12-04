@@ -29,6 +29,7 @@ import {
   BorderKind,
   CustomBorderEdge,
 } from '../types/world';
+import type { ActiveWar, RecentBattleMarker, SiegeState } from '../types/warfare';
 import { getCachedHeraldryCanvasImage } from '../utils/heraldryBridge';
 import { computeSeasonalState, blend4Colors, lerpColorHex } from './weatherSimulation';
 import {
@@ -49,6 +50,7 @@ import {
   ReliefAtlasStyle,
 } from './reliefAtlas';
 import { getArmyPositionAtProgress } from './armyPathfinding';
+import { getFormationDoctrine } from './battleStrategy';
 import { resolveSelectedTerritoryMask, SelectionFocus, SelectedTerritoryMask } from './territorySelection';
 import { drawStateAndDuchyBanners } from './mapBanners';
 
@@ -109,6 +111,9 @@ export interface AtlasRenderOptions {
   lockedDownProvinces?: string[];
   characters?: Character[];
   armies?: Army[];
+  activeSieges?: SiegeState[];
+  activeWars?: ActiveWar[];
+  recentBattles?: RecentBattleMarker[];
   cultures?: Culture[];
   religions?: Religion[];
   mapMode?: MapMode;
@@ -768,7 +773,8 @@ function getSmoothTerrainCanvases(
         cells.reduce((acc, c, idx) => acc + (idx % 17 === 0 ? c.populationDensity || 0 : 0), 0)
       )
     : 0;
-  const cacheKey = `${mesh.numRegions}|${Math.round(mesh.r_x[0] * 10)}|${layerMode}|${theme.id}|${options.seaLevel.toFixed(3)}|${seasonal.currentSeason}|${Math.round(seasonal.transitionProgress * 10)}|${seasonal.packIceAlpha.toFixed(2)}|${densitySig}|${elevSig}|${climateSig}|p${options.paintRevision || 0}`;
+  const seasonBucket = seasonal.currentSeason || 'Summer';
+  const cacheKey = `${mesh.numRegions}|${Math.round(mesh.r_x[0] * 10)}|${layerMode}|${theme.id}|${options.seaLevel.toFixed(3)}|${seasonBucket}|${densitySig}|${elevSig}|${climateSig}|p${options.paintRevision || 0}`;
 
   const hit = smoothTerrainCanvasCache.get(cacheKey);
   if (hit) return hit;
@@ -1147,7 +1153,7 @@ function getSmoothTerrainCanvases(
   oceanCtx.putImageData(oceanImg, 0, 0);
   landCtx.putImageData(landImg, 0, 0);
 
-  if (smoothTerrainCanvasCache.size > 16) {
+  if (smoothTerrainCanvasCache.size > 24) {
     const firstKey = smoothTerrainCanvasCache.keys().next().value;
     if (firstKey !== undefined) smoothTerrainCanvasCache.delete(firstKey);
   }
@@ -1182,18 +1188,20 @@ export function renderAtlasMap(
     ctx.fillStyle = theme.oceanFill;
     ctx.fillRect(-200, -200, width + 400, height + 400);
 
-    // Region lookup maps
+    // Region lookup maps (O(1) pre-indexed)
+    const realmById = new Map(realms.map((x) => [x.id, x]));
+    const countyById = new Map(counties.map((x) => [x.id, x]));
     const regionRealmMap = new Map<number, Realm>();
     const regionCountyMap = new Map<number, County>();
 
     for (let r = 0; r < numRegions; r++) {
       const cell = cells[r];
       if (cell && cell.realmId) {
-        const rm = realms.find((x) => x.id === cell.realmId);
+        const rm = realmById.get(cell.realmId);
         if (rm) regionRealmMap.set(r, rm);
       }
       if (cell && cell.countyId) {
-        const ct = counties.find((x) => x.id === cell.countyId);
+        const ct = countyById.get(cell.countyId);
         if (ct) regionCountyMap.set(r, ct);
       }
     }
@@ -1981,12 +1989,10 @@ export function renderAtlasMap(
         ctx.lineCap = 'round';
         ctx.setLineDash([]);
 
-        // Pass 1: Soft warm translucent golden halo (restrained, never neon)
+        // Pass 1: Soft warm translucent golden outline (crisp, zero blur flare)
         ctx.save();
         ctx.strokeStyle = 'rgba(217, 164, 24, 0.28)';
         ctx.lineWidth = Math.max(4.0, 6.8 / scaleInv);
-        ctx.shadowColor = 'rgba(234, 179, 8, 0.38)';
-        ctx.shadowBlur = 5;
         ctx.stroke();
         ctx.restore();
 
@@ -2318,8 +2324,6 @@ export function renderAtlasMap(
           ctx.arc(burg.x, burg.y, ringRadius, 0, Math.PI * 2);
           ctx.strokeStyle = '#f59e0b';
           ctx.lineWidth = 3.0;
-          ctx.shadowColor = 'rgba(245, 158, 11, 0.55)';
-          ctx.shadowBlur = 6;
           ctx.stroke();
           ctx.restore();
         }
@@ -2342,7 +2346,7 @@ export function renderAtlasMap(
         );
 
         if (!drawnWithAtlas) {
-          if (isCapital) drawClassicCapitalCitadel(ctx, burg.x, burg.y, realm?.heraldry.symbol || '👑', realm?.heraldry.bg || '#d97706', realm?.color || '#b45309', realm?.heraldry, realm?.id);
+          if (isCapital) drawClassicCapitalCitadel(ctx, burg.x, burg.y, realm?.heraldry?.symbol || '👑', realm?.heraldry?.bg || '#d97706', realm?.color || '#b45309', realm?.heraldry, realm?.id);
           else if (burg.type === 'Trade Port') drawClassicPortWithShip(ctx, burg.x, burg.y);
           else if (burg.type === 'Fishing Port') drawClassicFishingPort(ctx, burg.x, burg.y);
           else if (burg.type === 'Market Town') drawClassicMarketTown(ctx, burg.x, burg.y);
@@ -2354,7 +2358,6 @@ export function renderAtlasMap(
 
         let labelText = isCapital && isMicro ? burg.name.toUpperCase() : burg.name;
         if (burg.isHolySite) {
-          drawHolySiteAura(ctx, burg.x, burg.y - (isCapital ? 24 : 14));
           labelText = `✧ ${labelText}`;
         }
 
@@ -2542,13 +2545,29 @@ export function renderAtlasMap(
       drawCartographicCaravans(ctx, options.tradeNetwork.caravans, options.tradeNetwork.routes, options.caravanTick || 0, options.zoomLevel || 1.0, projectY);
     }
     
-    // RENDER MEDIEVAL GONFALON BANNERS & TROOP COUNTERS
+    // RENDER ACTIVE SIEGE CIRCUMVALLATIONS & WALL INTEGRITY GAUGES
+    if (options.activeSieges && options.activeSieges.length > 0 && options.activeLayers.armies !== false) {
+      drawActiveSiegesOverlay(
+        ctx,
+        options.activeSieges,
+        burgs,
+        options.provinces || [],
+        options.holdings || [],
+        options.caravanTick || 0,
+        options.zoomLevel || 1.0,
+        projectY
+      );
+    }
+
+    // RENDER HOSTILE INTERCEPTION ARCS & MEDIEVAL GONFALON BANNERS
     if (options.armies && options.armies.length > 0 && options.activeLayers.armies !== false) {
       const armies = options.armies;
       const tick = options.caravanTick || 0;
       const zoom = options.zoomLevel || 1.0;
       const invScale = 1 / Math.pow(Math.max(0.75, zoom), 0.72);
       const placedPositions: { x: number; y: number }[] = [];
+
+      drawHostileEngagementArcs(ctx, armies, tick, invScale, projectY);
 
       for (let idx = 0; idx < armies.length; idx++) {
         const army = armies[idx];
@@ -2764,15 +2783,23 @@ export function renderAtlasMap(
         ctx.lineWidth = 0.85;
         ctx.stroke();
 
-        // 3. Troop Count Badge + Regiment Morale Bar
+        // 3. Troop Count Badge + Regiment Morale Bar + Formation Glyph + Status Indicators
         ctx.font = 'bold 9px "Plus Jakarta Sans", system-ui, sans-serif';
-        const label = isBesiegingCamp ? `⚔ ${troopText}` : troopText;
+        const docGlyph = army.tactic ? getFormationDoctrine(army.tactic).glyph : '⚔';
+        const portMark = army.awaitingShipFunds ? '⚓ ' : '';
+        const label = isBesiegingCamp ? `⚔ ${troopText}` : `${portMark}${docGlyph} ${troopText}`;
         const tw = ctx.measureText(label).width;
-        const pillW = tw + 10;
+        const pillW = tw + 12;
         const pillX = -pillW / 2;
 
         ctx.fillStyle = 'rgba(20, 16, 12, 0.92)';
-        ctx.strokeStyle = isSelectedArmy ? '#fbbf24' : army.isDefender ? '#94a3b8' : '#b45309';
+        ctx.strokeStyle = isSelectedArmy
+          ? '#fbbf24'
+          : army.awaitingShipFunds
+          ? '#38bdf8'
+          : army.isDefender
+          ? '#94a3b8'
+          : '#b45309';
         ctx.lineWidth = isSelectedArmy ? 1.5 : 1.0;
         ctx.beginPath();
         ctx.roundRect(pillX, 4, pillW, 15, 3);
@@ -2784,6 +2811,14 @@ export function renderAtlasMap(
         ctx.fillStyle =
           moraleRatio > 0.6 ? '#22c55e' : moraleRatio > 0.35 ? '#f59e0b' : '#ef4444';
         ctx.fillRect(pillX + 2, 16.5, (pillW - 4) * moraleRatio, 1.5);
+
+        // Supply shortage pip if army is out of supply
+        if ((army.outOfSupplyMonths || 0) > 0) {
+          ctx.fillStyle = '#ef4444';
+          ctx.beginPath();
+          ctx.arc(pillX + pillW - 2.5, 6.5, 2.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
 
         ctx.fillStyle = '#fef3c7';
         ctx.textAlign = 'center';
@@ -2841,12 +2876,247 @@ export function renderAtlasMap(
       drawDevastationHeatmapOverlay(ctx, burgs, options.caravanTick || 0, options.zoomLevel || 1, projectY);
     }
     if (options.characters && options.provinces) {
-      drawV17TravelingNobles(ctx, options.characters, options.provinces, options.caravanTick || 0, projectY);
+      drawV17TravelingNobles(
+        ctx,
+        options.characters,
+        options.provinces,
+        options.caravanTick || 0,
+        projectY,
+        options.tradeNetwork
+      );
+    }
+    if (options.recentBattles && options.recentBattles.length > 0 && options.activeLayers.armies !== false) {
+      drawBattleClashMarkers(
+        ctx,
+        options.recentBattles,
+        options.caravanTick || 0,
+        options.zoomLevel || 1.0,
+        projectY
+      );
     }
     if (options.mapPins && options.mapPins.length > 0) {
       drawWorldMapPins(ctx, options.mapPins, options.zoomLevel || 1, projectY, Boolean(options.isBuilderMode));
     }
+    if (options.currentYear > 0 && width >= 400) {
+      drawDynamicCartoucheYearStamp(ctx, width - 248, 22, options.currentYear, theme);
+    }
   } // End Dynamic Rendering
+}
+
+function drawHostileEngagementArcs(
+  ctx: CanvasRenderingContext2D,
+  armies: Army[],
+  tick: number,
+  invScale: number,
+  projectY: (x: number, y: number) => number
+) {
+  const drawn = new Set<string>();
+  ctx.save();
+  for (let i = 0; i < armies.length; i++) {
+    const a = armies[i];
+    if (!a || a.isReturning) continue;
+    const pa = getArmyPositionAtProgress(a);
+    const ax = pa.x;
+    const ay = projectY(pa.x, pa.y);
+    for (let j = i + 1; j < armies.length; j++) {
+      const b = armies[j];
+      if (!b || b.isReturning) continue;
+      if (a.warId && b.warId && a.warId !== b.warId) continue;
+      if (!a.warId && !b.warId) continue;
+      if (Boolean(a.isDefender) === Boolean(b.isDefender)) continue;
+      const pb = getArmyPositionAtProgress(b);
+      const bx = pb.x;
+      const by = projectY(pb.x, pb.y);
+      const d = Math.hypot(bx - ax, by - ay);
+      if (d > 95 || d < 4) continue;
+      const pairKey = a.id < b.id ? `${a.id}|${b.id}` : `${b.id}|${a.id}`;
+      if (drawn.has(pairKey)) continue;
+      drawn.add(pairKey);
+
+      const midX = (ax + bx) * 0.5;
+      const midY = (ay + by) * 0.5 - Math.min(18, d * 0.25);
+      ctx.strokeStyle = `rgba(248, 113, 113, ${(0.45 + Math.sin(tick * 5) * 0.15).toFixed(2)})`;
+      ctx.lineWidth = Math.max(1.0, 1.5 * invScale);
+      ctx.setLineDash([4 * invScale, 3 * invScale]);
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.quadraticCurveTo(midX, midY, bx, by);
+      ctx.stroke();
+    }
+  }
+  ctx.setLineDash([]);
+  ctx.restore();
+}
+
+function drawActiveSiegesOverlay(
+  ctx: CanvasRenderingContext2D,
+  sieges: SiegeState[],
+  burgs: Burg[],
+  provinces: Province[],
+  holdings: Holding[],
+  tick: number,
+  zoom: number,
+  projectY: (x: number, y: number) => number
+) {
+  const invScale = 1 / Math.pow(Math.max(0.75, zoom), 0.72);
+  ctx.save();
+  for (let i = 0; i < sieges.length; i++) {
+    const s = sieges[i];
+    const h = holdings.find((hh) => hh.id === s.holdingId);
+    const b = burgs.find((bg) => `holding_${bg.id}` === s.holdingId || bg.id === s.holdingId || s.holdingId.endsWith(bg.id));
+    const p = h ? provinces.find((pr) => pr.id === h.provinceId) : provinces.find((pr) => pr.id === s.provinceId);
+    const rawX = b?.x ?? p?.capitalX;
+    const rawY = b?.y ?? p?.capitalY;
+    if (rawX === undefined || rawY === undefined) continue;
+    const sx = rawX;
+    const sy = projectY(rawX, rawY);
+
+    const wallPct = Math.max(0, Math.min(100, s.wallIntegrity ?? 100));
+    const wallFrac = wallPct / 100;
+    const radius = 16 * invScale;
+    const pulse = 1 + Math.sin(tick * 3.2 + i) * 0.08;
+
+    // 1. Circumvallation siege ring
+    ctx.save();
+    ctx.translate(sx, sy);
+    ctx.strokeStyle = s.phase === 'BREACHED' ? 'rgba(244, 63, 94, 0.85)' : 'rgba(220, 38, 38, 0.72)';
+    ctx.lineWidth = 1.4 * invScale;
+    ctx.setLineDash([4 * invScale, 3 * invScale]);
+    ctx.beginPath();
+    ctx.arc(0, 0, radius * pulse, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 2. Wall Integrity arc gauge (top-clockwise)
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.75)';
+    ctx.lineWidth = 3.0 * invScale;
+    ctx.beginPath();
+    ctx.arc(0, 0, radius + 3.5 * invScale, -Math.PI * 0.5, Math.PI * 1.5);
+    ctx.stroke();
+
+    ctx.strokeStyle = wallPct > 55 ? '#f59e0b' : wallPct > 20 ? '#fb7185' : '#ef4444';
+    ctx.lineWidth = 2.4 * invScale;
+    ctx.beginPath();
+    ctx.arc(0, 0, radius + 3.5 * invScale, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * wallFrac);
+    ctx.stroke();
+
+    // 3. Directional bombardment chevrons
+    for (let k = 0; k < 4; k++) {
+      const ang = (Math.PI / 2) * k + tick * 0.25;
+      const ox = Math.cos(ang) * (radius + 7 * invScale);
+      const oy = Math.sin(ang) * (radius + 7 * invScale);
+      const ix = Math.cos(ang) * (radius + 2.5 * invScale);
+      const iy = Math.sin(ang) * (radius + 2.5 * invScale);
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.82)';
+      ctx.lineWidth = 1.3 * invScale;
+      ctx.beginPath();
+      ctx.moveTo(ox, oy);
+      ctx.lineTo(ix, iy);
+      ctx.stroke();
+    }
+
+    // 4. Compact siege telemetry plate at medium+ zoom
+    if (zoom >= 0.9) {
+      ctx.scale(invScale, invScale);
+      const statusText =
+        s.phase === 'BREACHED'
+          ? `BREACHED ${Math.round(wallPct)}%`
+          : s.provisionsMonths <= 0
+          ? `STARVING · ${Math.round(wallPct)}%`
+          : `SIEGE ${Math.round(wallPct)}%`;
+      ctx.font = 'bold 8px "JetBrains Mono", monospace';
+      const tw = ctx.measureText(statusText).width;
+      const bw = tw + 10;
+      ctx.fillStyle = 'rgba(24, 10, 12, 0.90)';
+      ctx.strokeStyle = s.provisionsMonths <= 0 || wallPct <= 25 ? '#f43f5e' : '#b45309';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(-bw / 2, -radius / invScale - 18, bw, 13, 3);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = s.provisionsMonths <= 0 ? '#fda4af' : '#fde68a';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(statusText, 0, -radius / invScale - 11.5);
+    }
+
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function drawBattleClashMarkers(
+  ctx: CanvasRenderingContext2D,
+  markers: RecentBattleMarker[],
+  tick: number,
+  zoom: number,
+  projectY: (x: number, y: number) => number
+) {
+  const invScale = 1 / Math.pow(Math.max(0.75, zoom), 0.72);
+  ctx.save();
+  for (let i = 0; i < markers.length; i++) {
+    const m = markers[i];
+    const bx = m.x;
+    const by = projectY(m.x, m.y);
+    const wave = (tick * 0.7 + i * 0.35) % 1;
+    const ringR = (10 + wave * 18) * invScale;
+    const fade = Math.max(0.18, (1 - wave) * (m.ttlMonths / 3));
+
+    ctx.save();
+    ctx.translate(bx, by);
+
+    // Expanding shockwave ring
+    ctx.strokeStyle = m.winnerColor || '#f59e0b';
+    ctx.globalAlpha = fade;
+    ctx.lineWidth = 1.6 * invScale;
+    ctx.beginPath();
+    ctx.arc(0, 0, ringR, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Inner starburst diamond
+    ctx.globalAlpha = 0.94;
+    ctx.scale(invScale, invScale);
+    ctx.fillStyle = '#1c1917';
+    ctx.strokeStyle = m.isNavalBattle ? '#38bdf8' : m.isSiegeAssault ? '#f43f5e' : '#fbbf24';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(0, -10);
+    ctx.lineTo(10, 0);
+    ctx.lineTo(0, 10);
+    ctx.lineTo(-10, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.font = 'bold 10px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = m.isNavalBattle ? '#bae6fd' : m.isSiegeAssault ? '#fda4af' : '#fef08a';
+    ctx.fillText(m.isNavalBattle ? '⚓' : m.isSiegeAssault ? '🏰' : '⚔', 0, 0.5);
+
+    if (zoom >= 0.85) {
+      const casText = m.isSiegeAssault
+        ? `${m.holdingName} Fallen`
+        : m.isNavalBattle
+        ? `Naval: ${m.holdingName} · -${m.attackerCasualties}/-${m.defenderCasualties}`
+        : `${m.holdingName} · -${m.attackerCasualties}/-${m.defenderCasualties}`;
+      ctx.font = '600 8.5px "Plus Jakarta Sans", system-ui, sans-serif';
+      const tw = ctx.measureText(casText).width;
+      const pw = tw + 10;
+      ctx.fillStyle = 'rgba(15, 11, 7, 0.88)';
+      ctx.strokeStyle = m.isNavalBattle ? 'rgba(56, 189, 248, 0.6)' : 'rgba(251, 191, 36, 0.55)';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.roundRect(-pw / 2, 13, pw, 13, 3);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = m.isNavalBattle ? '#e0f2fe' : '#fef3c7';
+      ctx.fillText(casText, 0, 19.5);
+    }
+
+    ctx.restore();
+  }
+  ctx.restore();
 }
 
 function drawWorldMapPins(
@@ -5185,16 +5455,8 @@ function drawHaloText(
   });
 }
 
-function drawHolySiteAura(ctx: CanvasRenderingContext2D, x: number, y: number) {
-  ctx.save();
-  const grad = ctx.createRadialGradient(x, y, 0, x, y, 16);
-  grad.addColorStop(0, 'rgba(253, 230, 138, 0.7)');
-  grad.addColorStop(1, 'rgba(253, 230, 138, 0)');
-  ctx.fillStyle = grad;
-  ctx.beginPath();
-  ctx.arc(x, y, 16, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
+function drawHolySiteAura(_ctx: CanvasRenderingContext2D, _x: number, _y: number) {
+  // Light flares disabled for crisp engraved cartography
 }
 
 function drawClassicCartouche(
@@ -5239,11 +5501,13 @@ function drawClassicCartouche(
   ctx.textAlign = 'center';
   ctx.font = '700 8px "Plus Jakarta Sans", sans-serif';
   ctx.fillStyle = theme?.id === 'ink' ? '#4a453e' : '#785b3b';
-  ctx.fillText('COMPENDIUM OF THE REALM', x + w / 2, y + 20);
+  ctx.fillText('ATLAS IMPERIALIS', x + w / 2, y + 20);
 
-  ctx.font = 'bold 15px "Cinzel", Georgia, serif';
+  const upperTitle = (worldName || 'Atlas Imperialis').toUpperCase();
+  const titleFontSize = upperTitle.length > 22 ? 11 : upperTitle.length > 16 ? 13 : 15;
+  ctx.font = `bold ${titleFontSize}px "Cinzel", Georgia, serif`;
   ctx.fillStyle = '#1c1610';
-  ctx.fillText(worldName.toUpperCase(), x + w / 2, y + 42);
+  ctx.fillText(upperTitle, x + w / 2, y + 42, w - 24);
 
   ctx.strokeStyle = '#c4b59f';
   ctx.lineWidth = 1;
@@ -5259,6 +5523,34 @@ function drawClassicCartouche(
   ctx.font = '700 7px "Plus Jakarta Sans", sans-serif';
   ctx.fillStyle = '#9c8a74';
   ctx.fillText('CARTOGRAPHIA IMPERIALIS', x + w / 2, y + 81);
+  ctx.restore();
+}
+
+function drawDynamicCartoucheYearStamp(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  currentYear: number,
+  theme?: CartographyTheme
+) {
+  const w = 224;
+  const paperBg =
+    theme?.id === 'vintage'
+      ? '#ead7b2'
+      : theme?.id === 'parchment'
+      ? '#f2e8d0'
+      : theme?.id === 'ink'
+      ? '#f7f3ea'
+      : theme?.id === 'hand_drawn'
+      ? '#f5ecda'
+      : '#f8f4ea';
+  ctx.save();
+  ctx.fillStyle = paperBg;
+  ctx.fillRect(x + 12, y + 55, w - 24, 17);
+  ctx.textAlign = 'center';
+  ctx.font = 'italic 10.5px "Georgia", serif';
+  ctx.fillStyle = '#4a3f35';
+  ctx.fillText(`Anno ${currentYear} · Sovereign Dynasties`, x + w / 2, y + 68);
   ctx.restore();
 }
 
@@ -5517,6 +5809,22 @@ function drawSeasonalWeatherAtmosphere(
 ) {
   ctx.save();
 
+  // Fast <1ms dynamic seasonal tinting overlay (replaces expensive static terrain re-renders)
+  if (seasonal.winterWeight > 0.08) {
+    const frostGrad = ctx.createLinearGradient(0, 0, 0, height);
+    frostGrad.addColorStop(0, `rgba(222, 240, 252, ${0.18 * seasonal.winterWeight})`);
+    frostGrad.addColorStop(0.55, `rgba(218, 234, 248, ${0.09 * seasonal.winterWeight})`);
+    frostGrad.addColorStop(1, `rgba(205, 224, 242, ${0.04 * seasonal.winterWeight})`);
+    ctx.fillStyle = frostGrad;
+    ctx.fillRect(0, 0, width, height);
+  } else if (seasonal.autumnWeight > 0.08) {
+    ctx.fillStyle = `rgba(212, 146, 62, ${0.065 * seasonal.autumnWeight})`;
+    ctx.fillRect(0, 0, width, height);
+  } else if (seasonal.springWeight > 0.08) {
+    ctx.fillStyle = `rgba(148, 214, 176, ${0.035 * seasonal.springWeight})`;
+    ctx.fillRect(0, 0, width, height);
+  }
+
   if (showWind) {
     const rad = (windAngleDeg * Math.PI) / 180;
     const cosW = Math.cos(rad);
@@ -5603,17 +5911,7 @@ function drawSeasonalWeatherAtmosphere(
     }
   }
 
-  if (seasonal.summerWeight > 0.05) {
-    ctx.strokeStyle = `rgba(253, 230, 138, ${0.14 * seasonal.summerWeight})`;
-    ctx.lineWidth = 16;
-    for (let i = 0; i < 4; i++) {
-      const x0 = 100 + i * 260 + Math.sin(caravanTick * 0.5 + i) * 20;
-      ctx.beginPath();
-      ctx.moveTo(x0, 0);
-      ctx.lineTo(x0 + 120, height);
-      ctx.stroke();
-    }
-  }
+  // Summer diagonal light flares removed for clean unobstructed cartography
 
   if (weatherEvent) {
     drawWeatherCataclysmVignette(ctx, width, height, weatherEvent);
@@ -5800,17 +6098,50 @@ function drawV17Epidemics(
   ctx.restore();
 }
 
+function samplePolylineAtProgress(
+  pts: Point2D[],
+  progress: number
+): { x: number; y: number } {
+  if (pts.length === 0) return { x: 0, y: 0 };
+  if (pts.length === 1) return pts[0];
+  let totalLen = 0;
+  const segLens: number[] = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const d = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+    segLens.push(d);
+    totalLen += d;
+  }
+  if (totalLen <= 0.001) return pts[0];
+  const targetDist = Math.max(0, Math.min(1, progress)) * totalLen;
+  let accum = 0;
+  for (let i = 0; i < segLens.length; i++) {
+    const sl = segLens[i];
+    if (accum + sl >= targetDist || i === segLens.length - 1) {
+      const localT = sl > 0.001 ? Math.max(0, Math.min(1, (targetDist - accum) / sl)) : 0;
+      return {
+        x: pts[i].x + (pts[i + 1].x - pts[i].x) * localT,
+        y: pts[i].y + (pts[i + 1].y - pts[i].y) * localT,
+      };
+    }
+    accum += sl;
+  }
+  return pts[pts.length - 1];
+}
+
 function drawV17TravelingNobles(
   ctx: CanvasRenderingContext2D,
   characters: Character[],
   provinces: Province[],
   tick: number,
-  projectY: (x: number, y: number) => number = (_x, y) => y
+  projectY: (x: number, y: number) => number = (_x, y) => y,
+  tradeNetwork?: TradeNetwork
 ) {
   const travelers = characters.filter(
     (c) => c.isAlive && c.isTraveling && c.provinceId && c.travelDestProvinceId
   );
   if (travelers.length === 0) return;
+
+  const routes = tradeNetwork?.routes || [];
 
   ctx.save();
   for (const c of travelers) {
@@ -5826,21 +6157,57 @@ function drawV17TravelingNobles(
         1 - (c.travelMonthsLeft || 1) / totalDuration + Math.sin(tick * 0.05) * 0.02
       )
     );
-    const fromY = projectY(fromP.capitalX, fromP.capitalY);
-    const toY = projectY(toP.capitalX, toP.capitalY);
-    const rawCurX = fromP.capitalX + (toP.capitalX - fromP.capitalX) * progress;
-    const rawCurY = fromP.capitalY + (toP.capitalY - fromP.capitalY) * progress;
-    const curX = rawCurX;
-    const curY = projectY(rawCurX, rawCurY);
+
+    // Match an existing road/maritime trade route polyline if endpoints lie close to origin & destination capitals
+    let routePts: Point2D[] | null = null;
+    for (const r of routes) {
+      if (!r.pathPoints || r.pathPoints.length < 2) continue;
+      const first = r.pathPoints[0];
+      const last = r.pathPoints[r.pathPoints.length - 1];
+      const forwardMatch =
+        Math.hypot(first.x - fromP.capitalX, first.y - fromP.capitalY) < 90 &&
+        Math.hypot(last.x - toP.capitalX, last.y - toP.capitalY) < 90;
+      const reverseMatch =
+        Math.hypot(last.x - fromP.capitalX, last.y - fromP.capitalY) < 90 &&
+        Math.hypot(first.x - toP.capitalX, first.y - toP.capitalY) < 90;
+      if (forwardMatch) {
+        routePts = r.pathPoints;
+        break;
+      }
+      if (reverseMatch) {
+        routePts = [...r.pathPoints].reverse();
+        break;
+      }
+    }
+
+    let rawCurX: number;
+    let rawCurY: number;
 
     ctx.strokeStyle = 'rgba(251, 191, 36, 0.65)';
     ctx.lineWidth = 1.5;
     ctx.setLineDash([3, 4]);
     ctx.beginPath();
-    ctx.moveTo(fromP.capitalX, fromY);
-    ctx.lineTo(toP.capitalX, toY);
+    if (routePts) {
+      ctx.moveTo(routePts[0].x, projectY(routePts[0].x, routePts[0].y));
+      for (let i = 1; i < routePts.length; i++) {
+        ctx.lineTo(routePts[i].x, projectY(routePts[i].x, routePts[i].y));
+      }
+      const sampled = samplePolylineAtProgress(routePts, progress);
+      rawCurX = sampled.x;
+      rawCurY = sampled.y;
+    } else {
+      const fromY = projectY(fromP.capitalX, fromP.capitalY);
+      const toY = projectY(toP.capitalX, toP.capitalY);
+      ctx.moveTo(fromP.capitalX, fromY);
+      ctx.lineTo(toP.capitalX, toY);
+      rawCurX = fromP.capitalX + (toP.capitalX - fromP.capitalX) * progress;
+      rawCurY = fromP.capitalY + (toP.capitalY - fromP.capitalY) * progress;
+    }
     ctx.stroke();
     ctx.setLineDash([]);
+
+    const curX = rawCurX;
+    const curY = projectY(rawCurX, rawCurY);
 
     ctx.fillStyle = 'rgba(24, 24, 27, 0.92)';
     ctx.strokeStyle = '#f59e0b';
@@ -5854,7 +6221,8 @@ function drawV17TravelingNobles(
     ctx.textAlign = 'center';
     ctx.fillText('🏇', curX, curY + 3.5);
 
-    const travLabel = `${c.name} (${c.travelPurpose || 'Journey'})`;
+    const displayName = c.epithet ? `${c.name} ${c.epithet}` : c.name;
+    const travLabel = `${displayName} (${c.travelPurpose || 'Journey'})`;
     ctx.font = '600 8.5px "Plus Jakarta Sans", system-ui, sans-serif';
     ctx.strokeStyle = 'rgba(0,0,0,0.85)';
     ctx.lineWidth = 2.5;

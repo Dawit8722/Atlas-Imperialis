@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import {
   WorldState,
   Realm,
@@ -9,7 +10,10 @@ import {
   HistoricalEvent,
   CadetHouse,
   ExecutionMethod,
+  EvidenceStrength,
   JudicialSentenceType,
+  CoatOfArmsData,
+  AllianceType,
 } from '../types/world';
 import { CouncilConsensusPanel } from './CouncilConsensusPanel';
 import { HeraldryShield, ImpaledMarriageShield } from './HeraldryShield';
@@ -55,6 +59,7 @@ import {
   Plus,
   Check,
   Trash2,
+  Dices,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
@@ -76,8 +81,10 @@ import {
   updateCulture,
   updateReligion,
   updateArmy,
+  deleteBurg,
+  randomizeEntityHeraldry,
 } from '../engine/worldEditor';
-import { getAllV17Traits } from '../engine/v17TraitDB';
+import { collectAllCharacterTraits, evaluateTraitCompatibility, getAllV17Traits, getV17Trait } from '../engine/v17TraitDB';
 import { ChronicleEventModal } from './ChronicleEventModal';
 import {
   ensureEconomy,
@@ -102,20 +109,43 @@ import {
   getGravitasBreakdown,
   killCharacter,
   evaluateBilateralConsent,
+  isInitialPeaceGraceActive,
 } from '../engine/v17GrandStrategyEngine';
 import {
   EXECUTION_METHODS,
   SENTENCING_CRIMES,
+  adjudicateTrialWithTraitsAndDice,
   appealSentenceToKing,
   checkMarriageLegality,
+  computeTrialDCPreview,
+  evaluateExecutionLegality,
+  fileJudicialAppeal,
   getJudicialAuthoritiesForSubject,
   inferDeathCategory,
   passFeudalSentence,
+  routeCrimeToCourt,
 } from '../engine/deathAndJusticeEngine';
+import { CRIME_CATALOG, getCharacterSocialTier, getCrimeDefinition } from '../engine/crimeCatalog';
 import { getOriginRegimentName } from '../engine/warfareEngine';
+import {
+  buildTavernDrinkMenu,
+  ensureBurgTaverns,
+  generateTavernRumors,
+} from '../engine/tavernEngine';
+import { getActiveOptionalPlugins } from '../engine/optionalModules/pluginHost';
 import { BattleTactic, getRegimentDisplayName } from '../types/warfare';
 import { canBestowBanner, getCharacterHeraldStatus } from '../utils/heraldryBridge';
-import { BATTLE_TACTICS } from '../engine/battleStrategy';
+import {
+  formatCharacterDisplayName,
+  getPersonalityProfile,
+  computeOpinionBreakdown,
+  refreshCharacterMoodAndStress,
+} from '../engine/personalityEngine';
+import {
+  BATTLE_TACTICS,
+  FORMATION_DOCTRINES,
+  evaluateCommanderWarfareProfile,
+} from '../engine/battleStrategy';
 import { getArmyPositionAtProgress } from '../engine/armyPathfinding';
 import { CommodityType } from '../types/economy';
 import {
@@ -135,7 +165,6 @@ import {
   calculateBurgEconomicLedger,
   getBurgDevelopmentSlots,
   getBurgMunicipalVassals,
-  upgradeBurgSlot,
   BUILDING_CATALOG,
   BuildingDefinition,
   HabitableCellOption,
@@ -170,6 +199,13 @@ import {
   evaluateAllianceNegotiation,
   evaluateMarriageProspect,
 } from '../engine/houseEngine';
+import { formatHouseDisplayName, sanitizeHouseName } from '../engine/namingEngine';
+import {
+  computeCharacterInfluence,
+  getArchetypeBehavioralProfile,
+  getPrestigeRank,
+  getStatusTraitMechanics,
+} from '../engine/characterStandingEngine';
 
 export type AdaptivePanelMode = 'character' | 'realm' | 'burg' | 'county' | 'war';
 
@@ -193,11 +229,11 @@ export interface AdaptivePanelProps {
   defaultMode?: AdaptivePanelMode;
   selectionFocus?: SelectionFocus;
   onSelectionFocusChange?: (focus: SelectionFocus) => void;
-  onOpenHeraldryStudio?: (target: { kind: 'realm' | 'county' | 'burg' | 'character' | 'house'; id: string; label: string }) => void;
+  onOpenHeraldryStudio?: (target: { kind: 'realm' | 'county' | 'burg' | 'character' | 'house'; id: string; label: string; initialCoatOfArms?: CoatOfArmsData }) => void;
 }
 
 // ==========================================
-// BESPOKE COMMODITY ICONS & FORMATTING (52 COMMODITIES)
+// BESPOKE COMMODITY ICONS & FORMATTING (62 COMMODITIES)
 // ==========================================
 const COMMODITY_ICONS: Record<CommodityType, string> = {
   Grain: '🌾',
@@ -242,8 +278,8 @@ const COMMODITY_ICONS: Record<CommodityType, string> = {
   'Clay & Pottery': '🏺',
   'Bricks & Mortar': '🧱',
   'Marble': '🏛️',
-  'Quarried Slate': '🪨',
-  'Amber': '🪨',
+  'Quarried Slate': '⬛',
+  'Amber': '🔶',
   'Pearls': '🦪',
   'Ivory': '🐘',
   'Tapestries': '🖼️',
@@ -356,7 +392,7 @@ function getTraitVisual(traitId: string, category: string): TraitVisual {
   return { icon: '💠', badgeBg: 'bg-stone-900/80', borderColor: 'border-stone-700/60', textColor: 'text-stone-200' };
 }
 
-export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
+export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
   isOpen = true,
   onClose = () => {},
   world,
@@ -447,16 +483,20 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
   const [selectedDipAction, setSelectedDipAction] = useState<
     null | 'alliance' | 'war' | 'embargo' | 'trade_pact' | 'envoy' | 'non_aggression' | 'insult' | 'tribute'
   >(null);
+  const [selectedAllianceType, setSelectedAllianceType] = useState<AllianceType>('Full Military Alliance');
   const [warViewTab, setWarViewTab] = useState<'campaigns' | 'battles' | 'generals' | 'strategies'>('campaigns');
   const [fosterGuardianId, setFosterGuardianId] = useState<string>('');
   const [apprenticeTypeSel, setApprenticeTypeSel] = useState<NonNullable<Character['apprenticeshipType']>>('Squire & Knighthood');
   const [apprenticeMasterId, setApprenticeMasterId] = useState<string>('');
   const [warTargetRealmId, setWarTargetRealmId] = useState<string>('');
   const [marriageCandidateId, setMarriageCandidateId] = useState<string>('');
+  const [marriageLineageMode, setMarriageLineageMode] = useState<'auto' | 'Patrilineal' | 'Matrilineal'>('auto');
   const [selectedJudgeId, setSelectedJudgeId] = useState<string>('');
   const [selectedSentence, setSelectedSentence] = useState<JudicialSentenceType>('Imprisonment');
   const [selectedExecutionMethod, setSelectedExecutionMethod] = useState<ExecutionMethod>('Beheading on the Block');
   const [selectedCrime, setSelectedCrime] = useState<string>(SENTENCING_CRIMES[0]);
+  const [selectedEvidence, setSelectedEvidence] = useState<EvidenceStrength>('Circumstantial');
+  const [selectedOrdeal, setSelectedOrdeal] = useState<'none' | 'combat' | 'ordeal'>('none');
   const [councilAssignRole, setCouncilAssignRole] = useState<'Chancellor' | 'Marshal' | 'Steward' | 'Spymaster' | 'Court Chaplain'>('Marshal');
   const [isDilemmaModalOpen, setIsDilemmaModalOpen] = useState(false);
   const [isCharterModalOpen, setIsCharterModalOpen] = useState(false);
@@ -470,6 +510,8 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
   const [isEstatesModalOpen, setIsEstatesModalOpen] = useState(false);
   const [isLifestyleModalOpen, setIsLifestyleModalOpen] = useState(false);
   const [isCityMapOpen, setIsCityMapOpen] = useState(false);
+
+  const isBuilderMode = world.appMode === 'builder';
 
   // Builder Mode inline edit drawer state
   const [isEditDrawerOpen, setIsEditDrawerOpen] = useState(false);
@@ -502,78 +544,88 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
   const [draftReligion, setDraftReligion] = useState({ name: '', deity: '', clergyTitle: '', symbol: '', color: '#f59e0b' });
   const [editingArmyId, setEditingArmyId] = useState<string | null>(null);
   const [draftArmyName, setDraftArmyName] = useState('');
+  const [confirmDeleteBurg, setConfirmDeleteBurg] = useState(false);
 
-  // Economy state
-  const economy = useMemo(() => ensureEconomy(world), [world]);
+  // Economy state (fast-path returns existing world.economy; gated when closed)
+  const economy = useMemo(() => (isOpen ? ensureEconomy(world) : world.economy), [isOpen, world]);
 
-  // Selected or fallback entities (strictly living nobles)
+  // O(1) character & entity lookups (living nobles cached once per character list change)
+  const charById = useMemo(() => new Map(world.characters.map((c) => [c.id, c])), [world.characters]);
   const livingCharacters = useMemo(() => world.characters.filter((c) => c.isAlive !== false), [world.characters]);
   const realm = selectedRealm || resolvePlayerRealm(world) || world.realms[0];
-  const ruler = livingCharacters.find((c) => c.id === realm?.rulerId) || livingCharacters[0] || world.characters[0];
+  const ruler = (realm?.rulerId ? charById.get(realm.rulerId) : undefined) || livingCharacters[0] || world.characters[0];
   const burg = selectedBurg || world.burgs.find((b) => b.id === realm?.capitalBurgId) || world.burgs[0];
   const county = selectedCounty || world.counties.find((c) => c.realmId === realm?.id) || world.counties[0];
+
+  useEffect(() => {
+    setConfirmDeleteBurg(false);
+  }, [burg?.id]);
+
+  useEffect(() => {
+    if (!isBuilderMode) {
+      setIsEditDrawerOpen(false);
+      setEditingPolityCard(null);
+      setEditingArmyId(null);
+      setConfirmDeleteBurg(false);
+    }
+  }, [isBuilderMode]);
 
   // Contextual Noble resolution:
   // When noble tab is selected, direct user to the lord/owner of the selected settlement or county count!
   const activeChar = useMemo(() => {
     if (panelMode === 'character' && selectedCharacter && selectedCharacter.isAlive !== false) return selectedCharacter;
     if (panelMode === 'county' && county?.rulerId) {
-      const ctyLord = livingCharacters.find((c) => c.id === county.rulerId);
-      if (ctyLord) return ctyLord;
+      const ctyLord = charById.get(county.rulerId);
+      if (ctyLord && ctyLord.isAlive !== false) return ctyLord;
     }
     if (panelMode === 'burg' && burg?.ownerId) {
-      const burgLord = livingCharacters.find((c) => c.id === burg.ownerId);
-      if (burgLord) return burgLord;
+      const burgLord = charById.get(burg.ownerId);
+      if (burgLord && burgLord.isAlive !== false) return burgLord;
     }
     if (selectedCharacter && selectedCharacter.isAlive !== false) return selectedCharacter;
     if (selectedBurg?.ownerId) {
-      const burgLord = livingCharacters.find((c) => c.id === selectedBurg.ownerId);
-      if (burgLord) return burgLord;
+      const burgLord = charById.get(selectedBurg.ownerId);
+      if (burgLord && burgLord.isAlive !== false) return burgLord;
     }
     if (selectedCounty?.rulerId) {
-      const ctyLord = livingCharacters.find((c) => c.id === selectedCounty.rulerId);
-      if (ctyLord) return ctyLord;
+      const ctyLord = charById.get(selectedCounty.rulerId);
+      if (ctyLord && ctyLord.isAlive !== false) return ctyLord;
     }
     return ruler;
-  }, [panelMode, selectedCharacter, county, burg, selectedBurg, selectedCounty, livingCharacters, ruler]);
+  }, [panelMode, selectedCharacter, county, burg, selectedBurg, selectedCounty, charById, ruler]);
 
-  // Chain of Fealty Breadcrumb traversal
+  // Chain of Fealty Breadcrumb traversal (only computed when viewing Character tab)
   const fealtyChain = useMemo(() => {
-    if (!activeChar) return [];
+    if (!isOpen || panelMode !== 'character' || !activeChar) return [];
     return getChainOfFealty(activeChar, world);
-  }, [activeChar, world]);
+  }, [isOpen, panelMode, activeChar, world]);
 
   // Feudal Demesne & Overextension Calculations
   const demesneLimit = useMemo(() => (activeChar ? calculateDemesneLimit(activeChar) : 3), [activeChar]);
-  const heldBurgs = useMemo(() => world.burgs.filter((b) => b.ownerId === activeChar?.id), [world.burgs, activeChar]);
+  const heldBurgs = useMemo(() => {
+    if (!isOpen || panelMode !== 'character' || !activeChar) return [];
+    return world.burgs.filter((b) => b.ownerId === activeChar.id);
+  }, [isOpen, panelMode, world.burgs, activeChar]);
   const isOverextended = heldBurgs.length > demesneLimit;
   const overextensionExcess = Math.max(0, heldBurgs.length - demesneLimit);
 
-  // Burg Garrison & Levies status
-  const burgGarrison = useMemo(() => (burg ? getBurgGarrisonStatus(burg, world) : null), [burg, world]);
+  // Burg-tab heavy calculations (strictly gated on panelMode === 'burg' & isOpen)
+  const burgGarrison = useMemo(() => (isOpen && panelMode === 'burg' && burg ? getBurgGarrisonStatus(burg, world) : null), [isOpen, panelMode, burg, world]);
+  const burgTradeLedger = useMemo(() => (isOpen && panelMode === 'burg' && burg ? getBurgTradeLedger(burg, world) : null), [isOpen, panelMode, burg, world]);
+  const burgEconomicLedger = useMemo(() => (isOpen && panelMode === 'burg' && burg ? (burg.economicLedger || calculateBurgEconomicLedger(burg, world)) : null), [isOpen, panelMode, burg, world]);
+  const burgMunicipalVassals = useMemo(() => (isOpen && panelMode === 'burg' && burg ? getBurgMunicipalVassals(burg, world) : []), [isOpen, panelMode, burg, world]);
+  const burgDevSlots = useMemo(() => (isOpen && panelMode === 'burg' && burg ? getBurgDevelopmentSlots(burg, world) : []), [isOpen, panelMode, burg, world]);
 
-  // Burg Trade Ledger
-  const burgTradeLedger = useMemo(() => (burg ? getBurgTradeLedger(burg, world) : null), [burg, world]);
+  // Habitable open spaces for Royal Charter (only when Charter modal is open)
+  const habitableCells = useMemo(() => (isOpen && isCharterModalOpen && realm ? findHabitableCellsForRealm(realm.id, world) : []), [isOpen, isCharterModalOpen, realm, world]);
 
-  // Burg Systemic Economic Ledger
-  const burgEconomicLedger = useMemo(() => (burg ? (burg.economicLedger || calculateBurgEconomicLedger(burg, world)) : null), [burg, world]);
-
-  // Burg Municipal Vassals & Mayors
-  const burgMunicipalVassals = useMemo(() => (burg ? getBurgMunicipalVassals(burg, world) : []), [burg, world]);
-
-  // Burg Development Slots
-  const burgDevSlots = useMemo(() => (burg ? getBurgDevelopmentSlots(burg, world) : []), [burg, world]);
-
-  // Habitable open spaces for Royal Charter
-  const habitableCells = useMemo(() => (realm ? findHabitableCellsForRealm(realm.id, world) : []), [realm, world]);
-
-  // Relational lookups for active character (living only)
-  const spouse = activeChar?.spouseId ? livingCharacters.find((c) => c.id === activeChar.spouseId) : undefined;
-  const heir = activeChar?.heirId ? livingCharacters.find((c) => c.id === activeChar.heirId) : undefined;
-  const rival = activeChar?.rivalId ? livingCharacters.find((c) => c.id === activeChar.rivalId) : undefined;
-  const friend = activeChar?.friendId ? livingCharacters.find((c) => c.id === activeChar.friendId) : undefined;
+  // Relational lookups for active character (living only, O(1) via charById)
+  const spouse = activeChar?.spouseId ? charById.get(activeChar.spouseId) : undefined;
+  const heir = activeChar?.heirId ? charById.get(activeChar.heirId) : undefined;
+  const rival = activeChar?.rivalId ? charById.get(activeChar.rivalId) : undefined;
+  const friend = activeChar?.friendId ? charById.get(activeChar.friendId) : undefined;
   const liege = activeChar?.realmId ? world.realms.find((r) => r.id === activeChar.realmId) : undefined;
-  const liegeRuler = liege?.rulerId ? livingCharacters.find((c) => c.id === liege.rulerId) : undefined;
+  const liegeRuler = liege?.rulerId ? charById.get(liege.rulerId) : undefined;
 
   // Stats & Gravitas calculation
   const stats = useMemo(
@@ -592,10 +644,10 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
     return 120;
   }, [activeChar, gravitasBreakdown]);
 
-  // Feudal Standing & Demesne Metrics: dynamically computed from holdings and demesne
+  // Feudal Standing & Demesne Metrics (only computed when viewing Character tab)
   const feudalStanding = useMemo(
-    () => (activeChar ? calculateCharacterFeudalStanding(activeChar, world) : null),
-    [activeChar, world]
+    () => (isOpen && panelMode === 'character' && activeChar ? calculateCharacterFeudalStanding(activeChar, world) : null),
+    [isOpen, panelMode, activeChar, world]
   );
 
   // Realm vassals & council (living nobles only)
@@ -623,7 +675,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
     const seenIds = new Set<string>();
 
     for (const cty of realmCounties) {
-      const lord = world.characters.find((c) => c.id === cty.rulerId);
+      const lord = cty.rulerId ? charById.get(cty.rulerId) : undefined;
       if (lord && lord.id !== ruler?.id && !seenIds.has(lord.id)) {
         seenIds.add(lord.id);
         const holdings = (world.holdings || []).filter((h) => h.ownerId === lord.id).length;
@@ -665,10 +717,35 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
     list.sort((a, b) => (tierOrder[b.character.titleTier || 'Commoner'] || 0) - (tierOrder[a.character.titleTier || 'Commoner'] || 0));
 
     return list;
-  }, [realmCounties, world.characters, ruler, realmChars, world.holdings]);
+  }, [realmCounties, charById, ruler, realmChars, world.holdings]);
 
-  // Demographics aggregation (natural rural countryside + estate composition)
+  // Demographics aggregation (gated on Realm Governance/Military views)
   const realmDemographics = useMemo(() => {
+    if (!isOpen || panelMode !== 'realm') {
+      return {
+        totalPop: 0,
+        totalUrbanPop: 0,
+        totalRuralPop: 0,
+        urbanSharePct: 0,
+        ruralSharePct: 0,
+        peasantry: 0,
+        artisans: 0,
+        clergy: 0,
+        soldiery: 0,
+        avgAnnualGrowthPct: 0.65,
+        avgDev: 35,
+        levyCount: 0,
+        menAtArmsTotal: 0,
+        heavyInfantry: 0,
+        knights: 0,
+        crossbowmen: 0,
+        pikemen: 0,
+        culturalGuard: 0,
+        siegeEngines: 0,
+        totalMobilizedForce: 0,
+        holdingCount: 0,
+      };
+    }
     let totalUrbanPop = 0;
     let totalRuralPop = 0;
     let citizenryPeasantry = 0;
@@ -764,7 +841,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
       totalMobilizedForce: milBreakdown.totalMobilizedForce,
       holdingCount: realmBurgs.length + realmCounties.length * 2,
     };
-  }, [realm, realmCounties, world]);
+  }, [isOpen, panelMode, realm, realmCounties, world]);
 
   // County & Burg Development and Slots
   const currentDev = panelMode === 'burg'
@@ -787,7 +864,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
   }, [world.cadetHouses]);
 
   const carryingCapacityReport = useMemo(() => {
-    if (!burg) return null;
+    if (!isOpen || panelMode !== 'burg' || !burg) return null;
     const cell = world.cells?.find((c) => c.index === burg.cellIndex);
     const totalCapacity = CarryingCapacityEngine.calculateBurgCapacity(burg, world);
     const currentPopulation = burg.population || 2500;
@@ -813,7 +890,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
       epidemicRiskMultiplier,
       infrastructureBonus,
     };
-  }, [burg, world]);
+  }, [isOpen, panelMode, burg, world]);
 
   const activeFlowCaravans = useMemo(() => {
     if (!world.tradeNetwork?.caravans) return [];
@@ -831,7 +908,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
     (w) => w.attackerRealmId === realm?.id || w.defenderRealmId === realm?.id
   );
   const realmFactions = (world.factions || []).filter((f) => {
-    const leader = world.characters.find((c) => c.id === f.leaderId);
+    const leader = charById.get(f.leaderId);
     return leader?.realmId === realm?.id;
   });
   const realmActiveSchemes = realmChars.filter((c) => c.isAlive && Boolean(c.activeScheme));
@@ -840,42 +917,101 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
   const burgMarket = burg && economy ? economy.burgMarkets[burg.id] : undefined;
   const burgHolding = burg ? world.holdings?.find((h) => h.id === burg.id || h.name === burg.name) : undefined;
   const burgOwner = burgHolding?.ownerId
-    ? world.characters.find((c) => c.id === burgHolding.ownerId)
+    ? charById.get(burgHolding.ownerId)
     : undefined;
 
   // Fiscal profile for active character & realm ruler (live calculation fallback before first tick)
   const fiscal = useMemo(
     () =>
-      activeChar && economy
+      isOpen && panelMode === 'character' && activeChar && economy
         ? economy.fiscalProfiles[activeChar.id] || calculateFiscalProfile(activeChar, world, economy)
         : undefined,
-    [activeChar, economy, world]
+    [isOpen, panelMode, activeChar, economy, world]
   );
   const realmFiscal = useMemo(
     () =>
-      ruler && economy
+      isOpen && panelMode === 'realm' && ruler && economy
         ? economy.fiscalProfiles[ruler.id] || calculateFiscalProfile(ruler, world, economy)
         : undefined,
-    [ruler, economy, world]
+    [isOpen, panelMode, ruler, economy, world]
   );
   const realmPurity = realm && economy ? economy.realmCoinPurity[realm.id] || 1.0 : 1.0;
 
   // Imperial Realm Currency & Finite Specie Supply
   const realmCurrency = useMemo(
-    () => (realm ? getRealmCurrency(realm.id, world) : null),
-    [realm, world]
+    () => (isOpen && realm ? getRealmCurrency(realm.id, world) : null),
+    [isOpen, realm, world]
   );
 
   // Settlement Physical Barter Exchange & Direct Ratios
   const burgBarterShare = useMemo(
-    () => (burg ? calculateBurgBarterShare(burg, world) : 0.35),
-    [burg, world]
+    () => (isOpen && panelMode === 'burg' && burg ? calculateBurgBarterShare(burg, world) : 0.35),
+    [isOpen, panelMode, burg, world]
   );
 
   const burgBarterTransactions = useMemo(
-    () => (burg ? getBurgBarterTransactions(burg, world) : []),
-    [burg, world]
+    () => (isOpen && panelMode === 'burg' && burg ? getBurgBarterTransactions(burg, world) : []),
+    [isOpen, panelMode, burg, world]
   );
+
+  // Memoized County / Duchy summary (avoids 5x inline world.burgs scans inside JSX)
+  const countyViewData = useMemo(() => {
+    if (!isOpen || panelMode !== 'county' || !county) return null;
+    const isDuchyView = county.tier === 'Duchy' || county.name.includes('Duchy');
+    const parentDuchy =
+      !isDuchyView && county.duchyId
+        ? world.counties.find(
+            (c) => (c.tier === 'Duchy' || c.name.includes('Duchy')) && c.duchyId === county.duchyId
+          )
+        : undefined;
+    const constituentCounties =
+      isDuchyView && county.duchyId
+        ? world.counties.filter((c) => c.duchyId === county.duchyId && c.id !== county.id)
+        : [];
+    const constituentCountyIds = isDuchyView && county.duchyId
+      ? new Set([county.id, ...constituentCounties.map((cc) => cc.id)])
+      : null;
+    const countyBurgs = world.burgs.filter((b) => b.countyId === county.id);
+    const urbanPopTotal = (
+      constituentCountyIds
+        ? world.burgs.filter((b) => b.countyId && constituentCountyIds.has(b.countyId))
+        : countyBurgs
+    ).reduce((sum, b) => sum + (b.population < 50 ? Math.round(b.population * 1000) : b.population), 0);
+    const countyLord = county.rulerId ? charById.get(county.rulerId) : undefined;
+    const lordVassals = countyLord
+      ? livingCharacters.filter((v) => v.liegeId === countyLord.id)
+      : [];
+    const countyLordStanding = countyLord ? calculateCharacterFeudalStanding(countyLord, world) : null;
+    return {
+      isDuchyView,
+      parentDuchy,
+      constituentCounties,
+      countyBurgs,
+      urbanPopTotal,
+      countyLord,
+      lordVassals,
+      countyLordStanding,
+    };
+  }, [isOpen, panelMode, county, world, charById, livingCharacters]);
+
+  // Memoized character lineage select lists (computed only when editing a character)
+  const lineageSelectOptions = useMemo(() => {
+    if (!isOpen || !isEditDrawerOpen || panelMode !== 'character' || !activeChar) {
+      return { males: [] as Character[], females: [] as Character[], spouses: [] as Character[], lieges: [] as Character[] };
+    }
+    const males: Character[] = [];
+    const females: Character[] = [];
+    const spouses: Character[] = [];
+    for (const c of world.characters) {
+      if (c.id === activeChar.id) continue;
+      if (spouses.length < 80) spouses.push(c);
+      if (c.gender === 'male' && males.length < 80) males.push(c);
+      if (c.gender === 'female' && females.length < 80) females.push(c);
+      if (males.length >= 80 && females.length >= 80 && spouses.length >= 80) break;
+    }
+    const lieges = livingCharacters.filter((c) => c.id !== activeChar.id).slice(0, 60);
+    return { males, females, spouses, lieges };
+  }, [isOpen, isEditDrawerOpen, panelMode, activeChar, world.characters, livingCharacters]);
 
   // Actions
   const handleDebase = () => {
@@ -957,22 +1093,6 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
     }
   };
 
-  const handleUpgradeDevSlot = (slotId: string) => {
-    if (!burg) return;
-    const updated = cloneWorldState(world);
-    const targetBurg = updated.burgs.find((b) => b.id === burg.id);
-    if (!targetBurg) return;
-    const res = upgradeBurgSlot(targetBurg, slotId, updated);
-    if (res.success) {
-      onUpdateWorld?.(updated);
-      setNotificationMsg(res.message);
-      setTimeout(() => setNotificationMsg(null), 3500);
-    } else {
-      setNotificationMsg(`⚠️ ${res.message}`);
-      setTimeout(() => setNotificationMsg(null), 3500);
-    }
-  };
-
   const handleIssueCharter = () => {
     if (!realm || charterCellIndex === null || !charterName.trim()) return;
     const updated = cloneWorldState(world);
@@ -994,7 +1114,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
       setNotificationMsg(res.message);
       if (res.newBurg) {
         onSelectBurg(res.newBurg);
-        setPanelMode('burg');
+        handleSwitchTab('burg');
       }
       setTimeout(() => setNotificationMsg(null), 5000);
     } else {
@@ -1148,10 +1268,10 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
               <div className="flex items-center gap-3.5 min-w-0">
                 <button
                   type="button"
-                  onClick={() => onOpenHeraldryStudio?.({ kind: 'character', id: activeChar.id, label: activeChar.name })}
-                  disabled={!onOpenHeraldryStudio}
-                  title={onOpenHeraldryStudio ? 'Edit Personal Arms' : undefined}
-                  className={`relative shrink-0 rounded-md ${onOpenHeraldryStudio ? 'cursor-pointer hover:ring-2 hover:ring-amber-400/60 transition-all' : ''}`}
+                  onClick={() => isBuilderMode && onOpenHeraldryStudio?.({ kind: 'character', id: activeChar.id, label: activeChar.name })}
+                  disabled={!isBuilderMode || !onOpenHeraldryStudio}
+                  title={isBuilderMode && onOpenHeraldryStudio ? 'Edit Personal Arms' : undefined}
+                  className={`relative shrink-0 rounded-md ${isBuilderMode && onOpenHeraldryStudio ? 'cursor-pointer hover:ring-2 hover:ring-amber-400/60 transition-all' : ''}`}
                 >
                   <HeraldryShield
                     coatOfArms={activeChar.coatOfArms}
@@ -1163,7 +1283,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
                     <h2 className="font-cinzel font-bold text-base text-amber-100 truncate">
-                      {activeChar.name}
+                      {formatCharacterDisplayName(activeChar)}
                     </h2>
                     <span className="text-[11px] font-mono tabular-nums text-stone-400 shrink-0">
                       {activeChar.gender === 'female' ? 'Female' : 'Male'} · Age {activeChar.age}
@@ -1174,6 +1294,18 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                       </span>
                     )}
                   </div>
+                  {activeChar.isAlive && activeChar.regentId && (() => {
+                    const regent = charById.get(activeChar.regentId);
+                    if (!regent || !regent.isAlive) return null;
+                    return (
+                      <div className="mt-1 px-2 py-0.5 rounded bg-amber-950/50 border border-amber-600/40 text-[11px] text-amber-200 inline-flex items-center gap-1.5">
+                        <Crown className="w-3 h-3 text-amber-400 shrink-0" />
+                        <span>
+                          Regency active under <strong>{formatCharacterDisplayName(regent)}</strong>
+                        </span>
+                      </div>
+                    );
+                  })()}
                   {!activeChar.isAlive && activeChar.causeOfDeath && (
                     <div className="mt-1 px-2 py-1 rounded-md bg-red-950/45 border border-red-900/50 text-[11px] text-red-200 flex flex-wrap items-center gap-1.5">
                       <Skull className="w-3 h-3 text-red-400 shrink-0" />
@@ -1185,25 +1317,25 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                   )}
                   <p className="text-xs text-stone-400 truncate mt-0.5 flex items-center gap-1.5">
                     <span className="font-medium text-amber-200/90">{activeChar.title}</span>
-                    {activeChar.houseName && (
-                      <>
-                        <span className="text-stone-600">·</span>
-                        <button
-                          type="button"
-                          onClick={() => onOpenHouse?.(activeChar.houseName)}
-                          className="text-amber-300 hover:text-amber-200 underline decoration-amber-500/40 underline-offset-2 cursor-pointer"
-                          title="Open House Dynasty Tree & Ancestors"
-                        >
-                          House {activeChar.houseName}
-                        </button>
-                      </>
+                    <span className="text-stone-600">·</span>
+                    {sanitizeHouseName(activeChar.houseName) && activeChar.isNobleHouse !== false ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenHouse?.(sanitizeHouseName(activeChar.houseName))}
+                        className="text-amber-300 hover:text-amber-200 underline decoration-amber-500/40 underline-offset-2 cursor-pointer"
+                        title="Open House Dynasty Tree & Ancestors"
+                      >
+                        {formatHouseDisplayName(activeChar.houseName, activeChar.isNobleHouse)}
+                      </button>
+                    ) : (
+                      <span className="text-stone-300">{formatHouseDisplayName(activeChar.houseName, activeChar.isNobleHouse)}</span>
                     )}
                     <span className="text-stone-600">·</span>
                     <span className="font-mono text-stone-400">
                       {getCharacterRankTitle(activeChar, world)}
                     </span>
                   </p>
-                  {activeChar.houseName && (() => {
+                  {sanitizeHouseName(activeChar.houseName) && activeChar.isNobleHouse !== false && (() => {
                     const hp = computeHouseProfile(activeChar.houseName, world);
                     return (
                       <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-stone-400 tabular-nums">
@@ -1225,10 +1357,10 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
               <div className="flex items-center gap-3.5 min-w-0">
                 <button
                   type="button"
-                  onClick={() => onOpenHeraldryStudio?.({ kind: 'burg', id: burg.id, label: burg.name })}
-                  disabled={!onOpenHeraldryStudio}
-                  title={onOpenHeraldryStudio ? 'Edit Settlement Civic Arms' : undefined}
-                  className={`shrink-0 rounded-md ${onOpenHeraldryStudio ? 'cursor-pointer hover:ring-2 hover:ring-amber-400/60 transition-all' : ''}`}
+                  onClick={() => isBuilderMode && onOpenHeraldryStudio?.({ kind: 'burg', id: burg.id, label: burg.name })}
+                  disabled={!isBuilderMode || !onOpenHeraldryStudio}
+                  title={isBuilderMode && onOpenHeraldryStudio ? 'Edit Settlement Civic Arms' : undefined}
+                  className={`shrink-0 rounded-md ${isBuilderMode && onOpenHeraldryStudio ? 'cursor-pointer hover:ring-2 hover:ring-amber-400/60 transition-all' : ''}`}
                 >
                   <HeraldryShield
                     coatOfArms={burg.coatOfArms || county?.coatOfArms || realm.heraldry}
@@ -1254,15 +1386,15 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
               <div className="flex items-center gap-3.5 min-w-0">
                 <button
                   type="button"
-                  onClick={() => onOpenHeraldryStudio?.({ kind: 'county', id: county.id, label: county.name })}
-                  disabled={!onOpenHeraldryStudio}
-                  title={onOpenHeraldryStudio ? 'Edit County / Duchy Arms' : undefined}
-                  className={`shrink-0 rounded-md ${onOpenHeraldryStudio ? 'cursor-pointer hover:ring-2 hover:ring-amber-400/60 transition-all' : ''}`}
+                  onClick={() => isBuilderMode && onOpenHeraldryStudio?.({ kind: 'county', id: county.id, label: county.name })}
+                  disabled={!isBuilderMode || !onOpenHeraldryStudio}
+                  title={isBuilderMode && onOpenHeraldryStudio ? 'Edit County / Duchy Arms' : undefined}
+                  className={`shrink-0 rounded-md ${isBuilderMode && onOpenHeraldryStudio ? 'cursor-pointer hover:ring-2 hover:ring-amber-400/60 transition-all' : ''}`}
                 >
                   <HeraldryShield
                     coatOfArms={
                       county.coatOfArms ||
-                      world.characters.find((c) => c.id === county.rulerId)?.coatOfArms ||
+                      (county.rulerId ? charById.get(county.rulerId)?.coatOfArms : undefined) ||
                       realm.heraldry
                     }
                     seed={`county_${county.id}_${county.name}`}
@@ -1291,10 +1423,10 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
               <div className="flex items-center gap-3.5 min-w-0">
                 <button
                   type="button"
-                  onClick={() => onOpenHeraldryStudio?.({ kind: 'realm', id: realm.id, label: realm.name })}
-                  disabled={!onOpenHeraldryStudio}
-                  title={onOpenHeraldryStudio ? 'Edit Realm Coat of Arms' : undefined}
-                  className={`shrink-0 rounded-md ${onOpenHeraldryStudio ? 'cursor-pointer hover:ring-2 hover:ring-amber-400/60 transition-all' : ''}`}
+                  onClick={() => isBuilderMode && onOpenHeraldryStudio?.({ kind: 'realm', id: realm.id, label: realm.name })}
+                  disabled={!isBuilderMode || !onOpenHeraldryStudio}
+                  title={isBuilderMode && onOpenHeraldryStudio ? 'Edit Realm Coat of Arms' : undefined}
+                  className={`shrink-0 rounded-md ${isBuilderMode && onOpenHeraldryStudio ? 'cursor-pointer hover:ring-2 hover:ring-amber-400/60 transition-all' : ''}`}
                 >
                   <HeraldryShield
                     coatOfArms={realm.heraldry}
@@ -1324,23 +1456,49 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
 
             {/* Header Action Icons */}
             <div className="flex items-center gap-1 shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  setEditError(null);
-                  setIsEditDrawerOpen((v) => !v);
-                }}
-                title="Edit Name & Details"
-                className={`flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
-                  isEditDrawerOpen
-                    ? 'bg-amber-600 text-white border-amber-500'
-                    : 'bg-stone-900/80 text-amber-300 border-amber-500/40 hover:bg-amber-600/20'
-                }`}
-              >
-                <Pencil className="w-3.5 h-3.5" />
-                <span>Edit</span>
-              </button>
-              {onOpenHeraldryStudio && (
+              {isBuilderMode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditError(null);
+                    setIsEditDrawerOpen((v) => !v);
+                  }}
+                  title="Edit Name & Details"
+                  className={`flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
+                    isEditDrawerOpen
+                      ? 'bg-amber-600 text-white border-amber-500'
+                      : 'bg-stone-900/80 text-amber-300 border-amber-500/40 hover:bg-amber-600/20'
+                  }`}
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>Edit</span>
+                </button>
+              )}
+              {isBuilderMode && onUpdateWorld && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (panelMode === 'realm' && realm) {
+                      onUpdateWorld(randomizeEntityHeraldry(world, 'realm', realm.id));
+                      setNotificationMsg(`Randomized coat of arms for ${realm.name}.`);
+                    } else if (panelMode === 'county' && county) {
+                      onUpdateWorld(randomizeEntityHeraldry(world, 'county', county.id));
+                      setNotificationMsg(`Randomized coat of arms for ${county.name}.`);
+                    } else if (panelMode === 'burg' && burg) {
+                      onUpdateWorld(randomizeEntityHeraldry(world, 'burg', burg.id));
+                      setNotificationMsg(`Randomized civic arms for ${burg.name}.`);
+                    } else if (panelMode === 'character' && activeChar) {
+                      onUpdateWorld(randomizeEntityHeraldry(world, 'character', activeChar.id));
+                      setNotificationMsg(`Randomized personal arms for ${activeChar.name}.`);
+                    }
+                  }}
+                  title="Randomize Coat of Arms"
+                  className="p-1.5 rounded-lg bg-stone-900/80 border border-stone-700 hover:border-amber-500/50 text-amber-300 transition-colors cursor-pointer"
+                >
+                  <Dices className="w-3.5 h-3.5" />
+                </button>
+              )}
+              {isBuilderMode && onOpenHeraldryStudio && (
                 <button
                   type="button"
                   onClick={() => {
@@ -1436,8 +1594,8 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
           </div>
         </div>
 
-        {/* Inline Entity Editor Drawer (Available in Game & Builder modes) */}
-        {isEditDrawerOpen && (
+        {/* Inline Entity Editor Drawer (Builder Mode Only) */}
+        {isBuilderMode && isEditDrawerOpen && (
           <div className="relative z-10 border-b border-amber-500/35 bg-stone-900/95 px-5 py-3.5 space-y-3 text-xs max-h-[46vh] overflow-y-auto">
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-bold uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
@@ -1552,17 +1710,31 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                     className="w-full px-2.5 py-1.5 rounded bg-stone-950 border border-stone-700 text-stone-100 text-xs resize-none"
                   />
                 </div>
-                <div className="flex items-center justify-between gap-2">
-                  {onOpenHeraldryStudio && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    {onOpenHeraldryStudio && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenHeraldryStudio({ kind: 'realm', id: realm.id, label: realm.name })}
+                        className="px-2.5 py-1.5 rounded bg-stone-800 hover:bg-stone-700 border border-stone-700 text-amber-300 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                      >
+                        <Palette className="w-3 h-3" />
+                        Edit Arms
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => onOpenHeraldryStudio({ kind: 'realm', id: realm.id, label: realm.name })}
-                      className="px-2.5 py-1.5 rounded bg-stone-800 hover:bg-stone-700 border border-stone-700 text-amber-300 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                      onClick={() => {
+                        onUpdateWorld(randomizeEntityHeraldry(world, 'realm', realm.id));
+                        setNotificationMsg(`Randomized coat of arms for ${realm.name}.`);
+                      }}
+                      className="px-2.5 py-1.5 rounded bg-stone-800 hover:bg-stone-700 border border-stone-700 text-amber-200 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                      title="Randomize Realm Coat of Arms"
                     >
-                      <Palette className="w-3 h-3" />
-                      Edit Coat of Arms
+                      <Dices className="w-3 h-3" />
+                      Randomize
                     </button>
-                  )}
+                  </div>
                   <button
                     type="button"
                     onClick={() => {
@@ -1636,17 +1808,31 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                     />
                   </div>
                 </div>
-                <div className="flex items-center justify-between gap-2">
-                  {onOpenHeraldryStudio && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    {onOpenHeraldryStudio && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenHeraldryStudio({ kind: 'county', id: county.id, label: county.name })}
+                        className="px-2.5 py-1.5 rounded bg-stone-800 hover:bg-stone-700 border border-stone-700 text-amber-300 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                      >
+                        <Palette className="w-3 h-3" />
+                        Edit Arms
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => onOpenHeraldryStudio({ kind: 'county', id: county.id, label: county.name })}
-                      className="px-2.5 py-1.5 rounded bg-stone-800 hover:bg-stone-700 border border-stone-700 text-amber-300 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                      onClick={() => {
+                        onUpdateWorld(randomizeEntityHeraldry(world, 'county', county.id));
+                        setNotificationMsg(`Randomized coat of arms for ${county.name}.`);
+                      }}
+                      className="px-2.5 py-1.5 rounded bg-stone-800 hover:bg-stone-700 border border-stone-700 text-amber-200 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                      title="Randomize County Coat of Arms"
                     >
-                      <Palette className="w-3 h-3" />
-                      Edit County Arms
+                      <Dices className="w-3 h-3" />
+                      Randomize
                     </button>
-                  )}
+                  </div>
                   <button
                     type="button"
                     onClick={() => {
@@ -1743,16 +1929,74 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                     className="w-full px-2.5 py-1.5 rounded bg-stone-950 border border-stone-700 text-stone-100 text-xs resize-none"
                   />
                 </div>
-                <div className="flex items-center justify-between gap-2">
-                  {onOpenHeraldryStudio && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    {onOpenHeraldryStudio && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenHeraldryStudio({
+                            kind: 'burg',
+                            id: burg.id,
+                            label: burg.name,
+                            initialCoatOfArms: burg.coatOfArms,
+                          })
+                        }
+                        className="px-2.5 py-1.5 rounded bg-stone-800 hover:bg-stone-700 border border-stone-700 text-amber-300 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                      >
+                        <Palette className="w-3 h-3" />
+                        Edit Arms
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => onOpenHeraldryStudio({ kind: 'burg', id: burg.id, label: burg.name })}
-                      className="px-2.5 py-1.5 rounded bg-stone-800 hover:bg-stone-700 border border-stone-700 text-amber-300 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                      onClick={() => {
+                        onUpdateWorld(randomizeEntityHeraldry(world, 'burg', burg.id));
+                        setNotificationMsg(`Randomized civic arms for ${burg.name}.`);
+                      }}
+                      className="px-2.5 py-1.5 rounded bg-stone-800 hover:bg-stone-700 border border-stone-700 text-amber-200 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                      title="Randomize Civic Coat of Arms"
                     >
-                      <Palette className="w-3 h-3" />
-                      Edit Civic Arms
+                      <Dices className="w-3 h-3" />
+                      Randomize
                     </button>
+                  </div>
+                  {world.appMode === 'builder' && (
+                    confirmDeleteBurg ? (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const deletedName = burg.name;
+                            const next = deleteBurg(world, burg.id);
+                            onUpdateWorld(next);
+                            setConfirmDeleteBurg(false);
+                            setNotificationMsg(`Deleted settlement ${deletedName}.`);
+                            onClose?.();
+                          }}
+                          className="px-2.5 py-1.5 rounded bg-rose-700 hover:bg-rose-600 text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          Confirm Delete
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteBurg(false)}
+                          className="px-2 py-1.5 rounded bg-stone-800 hover:bg-stone-700 text-stone-300 text-[11px] cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteBurg(true)}
+                        className="px-2.5 py-1.5 rounded bg-stone-900 hover:bg-rose-950/70 border border-stone-700 hover:border-rose-700/70 text-rose-300 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        Delete Settlement
+                      </button>
+                    )
                   )}
                   <button
                     type="button"
@@ -1880,7 +2124,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                       className="w-full px-2 py-1 rounded bg-stone-950 border border-stone-700 text-stone-100 text-[11px]"
                     >
                       <option value="">None</option>
-                      {world.characters.filter((c) => c.id !== activeChar.id && c.gender === 'male').slice(0, 80).map((c) => (
+                      {lineageSelectOptions.males.map((c) => (
                         <option key={c.id} value={c.id}>{c.name} ({c.houseName})</option>
                       ))}
                     </select>
@@ -1893,7 +2137,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                       className="w-full px-2 py-1 rounded bg-stone-950 border border-stone-700 text-stone-100 text-[11px]"
                     >
                       <option value="">None</option>
-                      {world.characters.filter((c) => c.id !== activeChar.id && c.gender === 'female').slice(0, 80).map((c) => (
+                      {lineageSelectOptions.females.map((c) => (
                         <option key={c.id} value={c.id}>{c.name} ({c.houseName})</option>
                       ))}
                     </select>
@@ -1906,7 +2150,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                       className="w-full px-2 py-1 rounded bg-stone-950 border border-stone-700 text-stone-100 text-[11px]"
                     >
                       <option value="">Unmarried</option>
-                      {world.characters.filter((c) => c.id !== activeChar.id).slice(0, 80).map((c) => (
+                      {lineageSelectOptions.spouses.map((c) => (
                         <option key={c.id} value={c.id}>{c.name} ({c.houseName})</option>
                       ))}
                     </select>
@@ -1919,7 +2163,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                       className="w-full px-2 py-1 rounded bg-stone-950 border border-stone-700 text-stone-100 text-[11px]"
                     >
                       <option value="">Independent</option>
-                      {livingCharacters.filter((c) => c.id !== activeChar.id).slice(0, 60).map((c) => (
+                      {lineageSelectOptions.lieges.map((c) => (
                         <option key={c.id} value={c.id}>{c.name} ({c.role})</option>
                       ))}
                     </select>
@@ -1928,13 +2172,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                 {/* Trait Editor */}
                 <div className="space-y-1.5">
                   <div className="flex flex-wrap gap-1">
-                    {Array.from(
-                      new Set([
-                        ...(activeChar.v17Traits || []),
-                        ...(activeChar.personalityTraits || []),
-                        ...(activeChar.physicalHealthTraits || []),
-                      ])
-                    ).map((tr) => (
+                    {collectAllCharacterTraits(activeChar).map((tr) => (
                       <button
                         key={tr}
                         type="button"
@@ -1956,9 +2194,25 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                       className="flex-1 px-2 py-1 rounded bg-stone-950 border border-stone-700 text-stone-100 text-[11px]"
                     >
                       <option value="">Select trait to add...</option>
-                      {allTraitNames.map((t) => (
-                        <option key={t} value={t}>{t}</option>
-                      ))}
+                      {(() => {
+                        const existing = collectAllCharacterTraits(activeChar);
+                        return allTraitNames.map((t) => {
+                          const compat = evaluateTraitCompatibility(existing, t, activeChar.gender);
+                          return (
+                            <option
+                              key={t}
+                              value={t}
+                              disabled={!compat.compatible}
+                            >
+                              {compat.compatible
+                                ? t
+                                : compat.alreadyOwned
+                                ? `${t} (Owned)`
+                                : `${t} — ${compat.reason || 'Incompatible'}`}
+                            </option>
+                          );
+                        });
+                      })()}
                     </select>
                     <button
                       type="button"
@@ -1981,17 +2235,31 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                     </button>
                   </div>
                 </div>
-                <div className="flex items-center justify-between gap-2 pt-1">
-                  {onOpenHeraldryStudio && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <div className="flex items-center gap-1.5">
+                    {onOpenHeraldryStudio && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenHeraldryStudio({ kind: 'character', id: activeChar.id, label: activeChar.name })}
+                        className="px-2.5 py-1.5 rounded bg-stone-800 hover:bg-stone-700 border border-stone-700 text-amber-300 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                      >
+                        <Palette className="w-3 h-3" />
+                        Edit Arms
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => onOpenHeraldryStudio({ kind: 'character', id: activeChar.id, label: activeChar.name })}
-                      className="px-2.5 py-1.5 rounded bg-stone-800 hover:bg-stone-700 border border-stone-700 text-amber-300 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                      onClick={() => {
+                        onUpdateWorld(randomizeEntityHeraldry(world, 'character', activeChar.id));
+                        setNotificationMsg(`Randomized personal arms for ${activeChar.name}.`);
+                      }}
+                      className="px-2.5 py-1.5 rounded bg-stone-800 hover:bg-stone-700 border border-stone-700 text-amber-200 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                      title="Randomize Personal Coat of Arms"
                     >
-                      <Palette className="w-3 h-3" />
-                      Edit Personal Arms
+                      <Dices className="w-3 h-3" />
+                      Randomize
                     </button>
-                  )}
+                  </div>
                   <button
                     type="button"
                     onClick={() => {
@@ -2145,21 +2413,25 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                           <div className="font-semibold text-stone-100 text-sm truncate">{ruler.name}</div>
                           <div className="text-[11px] text-stone-400 flex items-center gap-1.5 flex-wrap">
                             <span className="tabular-nums">Age {ruler.age} ·</span>
-                            <button
-                              type="button"
-                              onClick={() => onOpenHouse?.(ruler.houseName || 'Royal')}
-                              className="text-amber-300 hover:text-amber-200 underline decoration-amber-500/40 underline-offset-2 cursor-pointer"
-                              title="Inspect House Dynasty Tree & Ancestors"
-                            >
-                              House {ruler.houseName || 'Royal'}
-                            </button>
+                            {sanitizeHouseName(ruler.houseName) && ruler.isNobleHouse !== false ? (
+                              <button
+                                type="button"
+                                onClick={() => onOpenHouse?.(sanitizeHouseName(ruler.houseName))}
+                                className="text-amber-300 hover:text-amber-200 underline decoration-amber-500/40 underline-offset-2 cursor-pointer"
+                                title="Inspect House Dynasty Tree & Ancestors"
+                              >
+                                {formatHouseDisplayName(ruler.houseName, ruler.isNobleHouse)}
+                              </button>
+                            ) : (
+                              <span className="text-stone-300">{formatHouseDisplayName(ruler.houseName, ruler.isNobleHouse)}</span>
+                            )}
                           </div>
                           {ruler.houseMotto && (
                             <div className="text-[11px] text-amber-300/80 italic mt-0.5">
                               "{ruler.houseMotto}"
                             </div>
                           )}
-                          {ruler.houseName && (() => {
+                          {sanitizeHouseName(ruler.houseName) && ruler.isNobleHouse !== false && (() => {
                             const rhp = computeHouseProfile(ruler.houseName, world);
                             return (
                               <div className="text-[11px] text-stone-400 mt-1 tabular-nums">
@@ -2199,7 +2471,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                         <button
                           onClick={() => {
                             onSelectCharacter(ruler);
-                            setPanelMode('character');
+                            handleSwitchTab('character');
                           }}
                           className="px-3 py-1.5 rounded-md bg-amber-600 hover:bg-amber-500 text-white font-medium text-xs cursor-pointer whitespace-nowrap shrink-0"
                         >
@@ -2254,29 +2526,31 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                           <div className="p-2.5 space-y-1">
                             <div className="flex items-center justify-between gap-1">
                               <div className="text-[10px] uppercase text-stone-400">Culture · {cultObj?.languageGroup || 'Vernacular'}</div>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (editingPolityCard === 'culture') {
-                                    setEditingPolityCard(null);
-                                  } else {
-                                    setDraftCulture({
-                                      name: cultObj?.name || realm.culture,
-                                      ethos: cultObj?.ethos || '',
-                                      heritage: cultObj?.heritage || '',
-                                      languageGroup: cultObj?.languageGroup || '',
-                                      color: cultObj?.color || '#10b981',
-                                    });
-                                    setEditingPolityCard('culture');
-                                  }
-                                }}
-                                title="Edit Culture Name & Traits"
-                                className="p-0.5 text-stone-400 hover:text-amber-300 cursor-pointer"
-                              >
-                                <Pencil className="w-3 h-3" />
-                              </button>
+                              {isBuilderMode && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (editingPolityCard === 'culture') {
+                                      setEditingPolityCard(null);
+                                    } else {
+                                      setDraftCulture({
+                                        name: cultObj?.name || realm.culture,
+                                        ethos: cultObj?.ethos || '',
+                                        heritage: cultObj?.heritage || '',
+                                        languageGroup: cultObj?.languageGroup || '',
+                                        color: cultObj?.color || '#10b981',
+                                      });
+                                      setEditingPolityCard('culture');
+                                    }
+                                  }}
+                                  title="Edit Culture Name & Traits"
+                                  className="p-0.5 text-stone-400 hover:text-amber-300 cursor-pointer"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                </button>
+                              )}
                             </div>
-                            {editingPolityCard === 'culture' ? (
+                            {isBuilderMode && editingPolityCard === 'culture' ? (
                               <div className="space-y-1.5 pt-0.5">
                                 <input
                                   type="text"
@@ -2327,29 +2601,31 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                               <div className="text-[10px] uppercase text-stone-400">
                                 Faith · {relObj?.clergyTitle || 'High Clergy'} {relObj?.symbol || ''}
                               </div>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (editingPolityCard === 'religion') {
-                                    setEditingPolityCard(null);
-                                  } else {
-                                    setDraftReligion({
-                                      name: relObj?.name || realm.religion,
-                                      deity: relObj?.deity || '',
-                                      clergyTitle: relObj?.clergyTitle || '',
-                                      symbol: relObj?.symbol || '',
-                                      color: relObj?.color || '#f59e0b',
-                                    });
-                                    setEditingPolityCard('religion');
-                                  }
-                                }}
-                                title="Edit Religion Name & Clergy"
-                                className="p-0.5 text-stone-400 hover:text-amber-300 cursor-pointer"
-                              >
-                                <Pencil className="w-3 h-3" />
-                              </button>
+                              {isBuilderMode && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (editingPolityCard === 'religion') {
+                                      setEditingPolityCard(null);
+                                    } else {
+                                      setDraftReligion({
+                                        name: relObj?.name || realm.religion,
+                                        deity: relObj?.deity || '',
+                                        clergyTitle: relObj?.clergyTitle || '',
+                                        symbol: relObj?.symbol || '',
+                                        color: relObj?.color || '#f59e0b',
+                                      });
+                                      setEditingPolityCard('religion');
+                                    }
+                                  }}
+                                  title="Edit Religion Name & Clergy"
+                                  className="p-0.5 text-stone-400 hover:text-amber-300 cursor-pointer"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                </button>
+                              )}
                             </div>
-                            {editingPolityCard === 'religion' ? (
+                            {isBuilderMode && editingPolityCard === 'religion' ? (
                               <div className="space-y-1.5 pt-0.5">
                                 <input
                                   type="text"
@@ -2396,6 +2672,42 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                             )}
                           </div>
                         </div>
+
+                        {realm.sovereigntyCharter && (
+                          <div className="p-2.5 rounded-md bg-stone-950/65 border border-emerald-500/25 space-y-1.5 text-[11px]">
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <span className="font-semibold text-emerald-300 flex items-center gap-1.5">
+                                <Shield className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                <span>{realm.sovereigntyCharter.title}</span>
+                              </span>
+                              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-emerald-950/80 border border-emerald-500/30 text-emerald-200 whitespace-nowrap">
+                                {realm.sovereigntyCharter.archetype} · +{realm.sovereigntyCharter.defenseBonusPct}% Defense
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-stone-300 leading-relaxed">
+                              {realm.sovereigntyCharter.reason}
+                            </p>
+                            {realm.sovereigntyCharter.guarantorRealmIds.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px] text-stone-400">
+                                <span className="uppercase tracking-wider text-stone-500">Guarantors:</span>
+                                {realm.sovereigntyCharter.guarantorRealmIds.map((gId) => {
+                                  const gRealm = world.realms.find((x) => x.id === gId);
+                                  if (!gRealm) return null;
+                                  return (
+                                    <button
+                                      key={gId}
+                                      type="button"
+                                      onClick={() => onSelectRealm(gRealm)}
+                                      className="px-1.5 py-0.5 rounded bg-stone-900 hover:bg-stone-800 border border-white/10 text-amber-200 hover:text-amber-100 cursor-pointer transition-colors"
+                                    >
+                                      {gRealm.name}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     );
                   })()}
@@ -2476,7 +2788,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                 onClick={() => {
                                   if (seat) {
                                     onSelectCharacter(seat);
-                                    setPanelMode('character');
+                                    handleSwitchTab('character');
                                   }
                                 }}
                                 className={`flex items-center gap-2 min-w-0 ${seat ? 'cursor-pointer hover:opacity-90' : ''}`}
@@ -2633,19 +2945,52 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                   {/* State Diplomacy: Inter-Realm Alliances & Enmities */}
                   {world.realms.filter((r) => r.id !== realm.id).length > 0 && (
                     <div className="space-y-2 pt-2 border-t border-white/10">
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-2">
                         <span className="text-[10px] uppercase font-bold tracking-wider text-amber-400/90">
                           Foreign Diplomacy (Allies &amp; Enemies)
                         </span>
                         <span className="text-[9px] font-mono text-stone-400">
-                          Bilateral Consent Required
+                          {(realm.oathbreakerUntilYear ?? 0) > world.currentYear
+                            ? `Oathbreaker until ${realm.oathbreakerUntilYear}`
+                            : (realm.trucebreakerUntilYear ?? 0) > world.currentYear
+                            ? `Trucebreaker until ${realm.trucebreakerUntilYear}`
+                            : 'Bilateral Consent Required'}
                         </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                        <span className="text-stone-400">Proposed Pact Type:</span>
+                        {(
+                          [
+                            'Defensive Pact',
+                            'Full Military Alliance',
+                            'Dynastic Marriage Pact',
+                            'Mercantile League',
+                          ] as AllianceType[]
+                        ).map((pactOpt) => (
+                          <button
+                            key={pactOpt}
+                            type="button"
+                            onClick={() => setSelectedAllianceType(pactOpt)}
+                            className={`px-2 py-0.5 rounded border cursor-pointer transition-colors ${
+                              selectedAllianceType === pactOpt
+                                ? 'bg-amber-800/70 border-amber-400 text-amber-100 font-semibold'
+                                : 'bg-stone-900 border-stone-700 text-stone-300 hover:bg-stone-800'
+                            }`}
+                          >
+                            {pactOpt}
+                          </button>
+                        ))}
                       </div>
                       <div className="space-y-1.5">
                         {world.realms
                           .filter((r) => r.id !== realm.id)
                           .map((other) => {
                             const isAllied = RealmDiplomacyEngine.areRealmsAllied(realm.id, other.id, world);
+                            const pactType: AllianceType | undefined = isAllied
+                              ? realm.allianceTypesByRealm?.[other.id] ||
+                                other.allianceTypesByRealm?.[realm.id] ||
+                                'Full Military Alliance'
+                              : undefined;
                             const isEnemy = RealmDiplomacyEngine.areRealmsEnemies(realm.id, other.id, world);
                             const atWar = (world.activeWars || []).some(
                               (w) =>
@@ -2653,7 +2998,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                 (w.attackerRealmId === other.id && w.defenderRealmId === realm.id)
                             );
                             const rel = RealmDiplomacyEngine.getRealmRelation(realm.id, other.id, world);
-                            const otherMonarch = world.characters.find((c) => c.id === other.rulerId);
+                            const otherMonarch = other.rulerId ? charById.get(other.rulerId) : undefined;
                             const tradeConsent = evaluateBilateralConsent(realm.id, other.id, 'trade_pact', world);
                             const napConsent = evaluateBilateralConsent(realm.id, other.id, 'non_aggression', world);
                             const detenteConsent = evaluateBilateralConsent(realm.id, other.id, 'end_rivalry', world);
@@ -2707,14 +3052,20 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                         : 'bg-stone-800 border-stone-700 text-stone-300'
                                     }`}
                                   >
-                                    {atWar ? 'At War' : isAllied ? 'Allied' : isEnemy ? 'Enemy' : 'Neutral'}
+                                    {atWar ? 'At War' : isAllied ? pactType : isEnemy ? 'Enemy' : 'Neutral'}
                                   </span>
                                 </div>
 
                                 <div className="flex items-center justify-between gap-2 text-[10px] pt-1 border-t border-white/5">
                                   <span className="text-stone-400 truncate">
                                     {isAllied
-                                      ? 'Free Trade (+25% cargo) · Mutual Defense · Royal Marriage Pact'
+                                      ? pactType === 'Defensive Pact'
+                                        ? 'Defensive Mutual Aid Only · No Offensive Obligation'
+                                        : pactType === 'Mercantile League'
+                                        ? 'Chartered Free Trade (+25% cargo) · Coastal Defense'
+                                        : pactType === 'Dynastic Marriage Pact'
+                                        ? 'Blood & House Security · Mutual War Call'
+                                        : 'Full Offensive & Defensive Banners · Free Trade (+25% cargo)'
                                       : isEnemy || atWar
                                       ? 'Trade Embargo (-45% trade) · Marriages Blocked · Rival Claims'
                                       : 'Standard Tariffs · Open Diplomacy'}
@@ -2724,16 +3075,17 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                       {isAllied ? (
                                         <button
                                           type="button"
+                                          title="Breaking a sworn alliance brands your house an Oathbreaker for 10 years (-15 global relations, -80 prestige)"
                                           onClick={() => {
                                             const updated = cloneWorldState(world);
                                             const res = RealmDiplomacyEngine.breakAlliance(realm.id, other.id, updated);
                                             onUpdateWorld(updated);
                                             setNotificationMsg(res.summary);
-                                            setTimeout(() => setNotificationMsg(null), 3500);
+                                            setTimeout(() => setNotificationMsg(null), 4000);
                                           }}
-                                          className="px-2 py-0.5 rounded bg-stone-800 hover:bg-stone-700 text-stone-200 font-medium cursor-pointer border border-stone-600"
+                                          className="px-2 py-0.5 rounded bg-stone-800 hover:bg-rose-950 text-stone-200 hover:text-rose-200 font-medium cursor-pointer border border-stone-600"
                                         >
-                                          Break Pact
+                                          Break Pact (Oathbreaker)
                                         </button>
                                       ) : isEnemy ? (
                                         <button
@@ -2758,13 +3110,24 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                       ) : (
                                         <>
                                           {(() => {
-                                            const allyEval = evaluateAllianceNegotiation(realm.id, other.id, world);
+                                            const allyEval = evaluateAllianceNegotiation(
+                                              realm.id,
+                                              other.id,
+                                              world,
+                                              selectedAllianceType
+                                            );
                                             return (
                                               <button
                                                 type="button"
                                                 onClick={() => {
                                                   const updated = cloneWorldState(world);
-                                                  const res = RealmDiplomacyEngine.forgeAlliance(realm.id, other.id, updated);
+                                                  const res = RealmDiplomacyEngine.forgeAlliance(
+                                                    realm.id,
+                                                    other.id,
+                                                    updated,
+                                                    false,
+                                                    selectedAllianceType
+                                                  );
                                                   onUpdateWorld(updated);
                                                   setNotificationMsg(res.summary);
                                                   setTimeout(() => setNotificationMsg(null), 3500);
@@ -2776,7 +3139,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                                     : 'bg-stone-800 hover:bg-stone-700 text-stone-300 border border-stone-700'
                                                 }`}
                                               >
-                                                Forge Ally ({allyEval.score >= 0 ? '+' : ''}
+                                                Forge Pact ({allyEval.score >= 0 ? '+' : ''}
                                                 {allyEval.score})
                                               </button>
                                             );
@@ -3016,7 +3379,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                               <div
                                 onClick={() => {
                                   onSelectCharacter(vassal);
-                                  setPanelMode('character');
+                                  handleSwitchTab('character');
                                 }}
                                 className="flex items-center gap-2.5 cursor-pointer min-w-0"
                               >
@@ -3025,16 +3388,20 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                   <div className="font-semibold text-stone-200 truncate">{vassal.name}</div>
                                   <div className="text-[11px] text-stone-400 truncate">
                                     {vassal.title || (vCounty ? vCounty.name : vassal.role)} ·{' '}
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        if (vassal.houseName) onOpenHouse?.(vassal.houseName);
-                                      }}
-                                      className="text-amber-300 hover:text-amber-200 underline decoration-amber-500/40 cursor-pointer"
-                                    >
-                                      House {vassal.houseName || 'Noble'}
-                                    </button>
+                                    {sanitizeHouseName(vassal.houseName) && vassal.isNobleHouse !== false ? (
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          onOpenHouse?.(sanitizeHouseName(vassal.houseName));
+                                        }}
+                                        className="text-amber-300 hover:text-amber-200 underline decoration-amber-500/40 cursor-pointer"
+                                      >
+                                        {formatHouseDisplayName(vassal.houseName, vassal.isNobleHouse)}
+                                      </button>
+                                    ) : (
+                                      <span className="text-stone-300">{formatHouseDisplayName(vassal.houseName, vassal.isNobleHouse)}</span>
+                                    )}
                                   </div>
                                 </div>
                               </div>
@@ -3342,6 +3709,33 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                           </button>
                         </div>
 
+                        {selectedDipAction === 'alliance' && (
+                          <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                            <span className="text-stone-400">Pact Tier:</span>
+                            {(
+                              [
+                                'Defensive Pact',
+                                'Full Military Alliance',
+                                'Dynastic Marriage Pact',
+                                'Mercantile League',
+                              ] as AllianceType[]
+                            ).map((pactOpt) => (
+                              <button
+                                key={pactOpt}
+                                type="button"
+                                onClick={() => setSelectedAllianceType(pactOpt)}
+                                className={`px-2 py-0.5 rounded border cursor-pointer transition-colors ${
+                                  selectedAllianceType === pactOpt
+                                    ? 'bg-amber-800/70 border-amber-400 text-amber-100 font-semibold'
+                                    : 'bg-stone-900 border-stone-700 text-stone-300 hover:bg-stone-800'
+                                }`}
+                              >
+                                {pactOpt}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
                         {foreignRealms.length === 0 ? (
                           <div className="text-xs text-stone-400 py-2 text-center">
                             No foreign states exist on this map.
@@ -3351,14 +3745,20 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                             {foreignRealms.map((other) => {
                               const rel = RealmDiplomacyEngine.getRealmRelation(realm.id, other.id, world);
                               const isAllied = RealmDiplomacyEngine.areRealmsAllied(realm.id, other.id, world);
+                              const pactType: AllianceType | undefined = isAllied
+                                ? realm.allianceTypesByRealm?.[other.id] ||
+                                  other.allianceTypesByRealm?.[realm.id] ||
+                                  'Full Military Alliance'
+                                : undefined;
                               const isAtWar = Boolean(ClaimAndWarEngine.findActiveWarBetweenRealms(realm.id, other.id, world));
                               const hasTradePact = (realm.tradePactRealmIds || []).includes(other.id);
                               const isEmbargoed = (realm.embargoedRealmIds || []).includes(other.id);
                               const hasTruce = RealmDiplomacyEngine.isUnderTruce(realm.id, other.id, world);
+                              const peaceGrace = isInitialPeaceGraceActive(world);
 
                               const consentEval =
                                 selectedDipAction === 'alliance' && !isAllied
-                                  ? evaluateBilateralConsent(realm.id, other.id, 'alliance', world)
+                                  ? evaluateBilateralConsent(realm.id, other.id, 'alliance', world, selectedAllianceType)
                                   : selectedDipAction === 'trade_pact' && !hasTradePact
                                   ? evaluateBilateralConsent(realm.id, other.id, 'trade_pact', world)
                                   : selectedDipAction === 'non_aggression' && !hasTruce
@@ -3371,10 +3771,19 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                               let disabled = false;
                               if (selectedDipAction === 'alliance') {
                                 actionVerb = isAllied
-                                  ? 'Break Alliance'
-                                  : `Propose (${consentEval && consentEval.score >= 0 ? '+' : ''}${consentEval?.score ?? 0})`;
+                                  ? 'Break Pact (Oathbreaker)'
+                                  : `Propose ${selectedAllianceType} (${consentEval && consentEval.score >= 0 ? '+' : ''}${consentEval?.score ?? 0})`;
                               } else if (selectedDipAction === 'war') {
-                                actionVerb = isAtWar ? 'Press War Goal' : 'Declare War';
+                                disabled = peaceGrace || isAllied;
+                                actionVerb = peaceGrace
+                                  ? 'Year 1 Peace Accord'
+                                  : isAllied
+                                  ? 'Sworn Ally'
+                                  : isAtWar
+                                  ? 'Press War Goal'
+                                  : hasTruce
+                                  ? 'Trucebreak War (-50 Prestige)'
+                                  : 'Declare War';
                               } else if (selectedDipAction === 'embargo') {
                                 actionVerb = isEmbargoed
                                   ? `Lift (${consentEval && consentEval.score >= 0 ? '+' : ''}${consentEval?.score ?? 0})`
@@ -3400,10 +3809,17 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                   runDipAction((w) =>
                                     isAllied
                                       ? RealmDiplomacyEngine.breakAlliance(realm.id, other.id, w)
-                                      : RealmDiplomacyEngine.forgeAlliance(realm.id, other.id, w)
+                                      : RealmDiplomacyEngine.forgeAlliance(realm.id, other.id, w, false, selectedAllianceType)
                                   );
                                 } else if (selectedDipAction === 'war') {
-                                  runDipAction((w) => ClaimAndWarEngine.declareBorderWar(realm.id, other.id, w));
+                                  runDipAction((w) =>
+                                    ClaimAndWarEngine.declareBorderWar(
+                                      realm.id,
+                                      other.id,
+                                      w,
+                                      hasTruce ? { allowTruceBreak: true } : undefined
+                                    )
+                                  );
                                 } else if (selectedDipAction === 'embargo') {
                                   runDipAction((w) =>
                                     isEmbargoed
@@ -3429,7 +3845,13 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                   type="button"
                                   disabled={disabled}
                                   onClick={executeForTarget}
-                                  title={consentEval ? consentEval.reasons.join(' · ') : undefined}
+                                  title={
+                                    selectedDipAction === 'war' && hasTruce
+                                      ? 'Declaring war under an active truce brands your ruler Trucebreaker (-50 Prestige, -20 Global Relations)'
+                                      : consentEval
+                                      ? consentEval.reasons.join(' · ')
+                                      : undefined
+                                  }
                                   className="w-full p-2 rounded-lg bg-stone-900/90 hover:bg-stone-800 disabled:opacity-45 disabled:cursor-not-allowed border border-white/10 hover:border-amber-500/50 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer"
                                 >
                                   <div className="flex items-center gap-2 min-w-0">
@@ -3443,7 +3865,8 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                       </div>
                                       <div className="text-[9px] text-stone-400 font-mono tabular-nums">
                                         Relations {rel > 0 ? `+${rel}` : rel}
-                                        {isAllied ? ' · Allied' : ''}
+                                        {isAllied ? ` · ${pactType}` : ''}
+                                        {hasTruce && !isAtWar ? ' · Truce' : ''}
                                         {isAtWar ? ' · At War' : ''}
                                         {isEmbargoed ? ' · Embargoed' : ''}
                                         {consentEval ? ` · ${consentEval.accepted ? 'Willing' : 'Reluctant'}` : ''}
@@ -3452,7 +3875,9 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                   </div>
                                   <span
                                     className={`px-2 py-0.5 rounded text-[10px] font-semibold shrink-0 border ${
-                                      consentEval && !consentEval.accepted
+                                      selectedDipAction === 'war' && hasTruce
+                                        ? 'bg-rose-950 border-rose-600/60 text-rose-200'
+                                        : consentEval && !consentEval.accepted
                                         ? 'bg-stone-800 border-stone-700 text-stone-300'
                                         : 'bg-amber-900/50 border-amber-600/40 text-amber-200'
                                     }`}
@@ -3545,14 +3970,15 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                       h.category === 'War & Conquest' &&
                       h.title.startsWith('Battle of ') &&
                       (h.realmId === realm.id ||
-                        world.characters.find((c) => c.id === h.primaryActorId)?.realmId === realm.id ||
-                        world.characters.find((c) => c.id === h.secondaryActorId)?.realmId === realm.id)
+                        (h.primaryActorId ? charById.get(h.primaryActorId)?.realmId === realm.id : false) ||
+                        (h.secondaryActorId ? charById.get(h.secondaryActorId)?.realmId === realm.id : false))
                   )
                   .slice(0, 12);
                 const activeCmdIds = new Set(
                   (world.armies || [])
                     .filter((a) => {
-                      const cmd = world.characters.find((c) => c.id === (a.commanderId || a.attackerId));
+                      const cmdId = a.commanderId || a.attackerId;
+                      const cmd = cmdId ? charById.get(cmdId) : undefined;
                       return cmd?.realmId === realm.id;
                     })
                     .map((a) => a.commanderId || a.attackerId)
@@ -3670,6 +4096,28 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
 
                               <div className="text-[10px] text-stone-300">{b.tacticalSummary}</div>
 
+                              {b.roundReport && (
+                                <div className="p-2 rounded bg-stone-950/70 border border-white/5 space-y-1 text-[10px]">
+                                  <div className="flex items-center justify-between text-amber-300 font-mono tabular-nums">
+                                    <span>{b.roundReport.shockRollSummary}</span>
+                                    <span>Cap {b.roundReport.environment.frontageCap.toLocaleString()}</span>
+                                  </div>
+                                  <div className="text-stone-400 font-mono text-[9px] tabular-nums">
+                                    {b.roundReport.skirmishPhaseSummary} · {b.roundReport.environment.windLabel}
+                                  </div>
+                                  {b.roundReport.pursuitPhaseSummary && (
+                                    <div className="text-stone-400 text-[9px]">
+                                      {b.roundReport.pursuitPhaseSummary}
+                                    </div>
+                                  )}
+                                  {b.roundReport.retreatHazards.length > 0 && (
+                                    <div className="text-rose-300 text-[9px]">
+                                      Hazards: {b.roundReport.retreatHazards.join(' · ')}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+
                               {b.duelSummary && (
                                 <div className="text-[10px] text-amber-300 bg-amber-950/30 border border-amber-700/30 px-2 py-1 rounded">
                                   {b.duelSummary}
@@ -3727,14 +4175,8 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                           const fought = gen.battlesFought || 0;
                           const won = gen.battlesWon || 0;
                           const xp = gen.battleExperience || 0;
-                          const tierProgress = Math.min(100, Math.round(((xp % 55) / 55) * 100));
-                          const cmdTraits = gen.commanderTraits || [];
-                          const warPersonality = (gen.personalityTraits || []).filter((t) =>
-                            ['Brave', 'Craven', 'Ruthless', 'Wrathful', 'Patient', 'Stubborn', 'Wounded', 'Maimed'].includes(t)
-                          );
-                          const scars = (gen.physicalHealthTraits || []).filter((t) =>
-                            ['Scarred', 'Wounded', 'Maimed', 'Brutally Maimed'].includes(t)
-                          );
+                          const tierProgress = Math.min(100, Math.round(((xp % 50) / 50) * 100));
+                          const profile = evaluateCommanderWarfareProfile(gen, undefined, undefined, world);
                           return (
                             <div
                               key={gen.id}
@@ -3743,13 +4185,11 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                             >
                               <div className="flex items-start justify-between gap-2">
                                 <div className="min-w-0">
-                                  <div className="flex items-center gap-1.5">
-                                    <span className="text-xs font-semibold text-amber-100 truncate">
-                                      {gen.name}
-                                    </span>
+                                  <div className="text-xs font-semibold text-amber-100 truncate">
+                                    {gen.name}
                                     {isFielding && (
-                                      <span className="px-1.5 py-0.5 rounded bg-rose-900/80 border border-rose-600/50 text-rose-200 text-[9px] font-bold uppercase shrink-0">
-                                        In Field
+                                      <span className="ml-2 text-[10px] font-mono text-rose-300 uppercase">
+                                        · In Field
                                       </span>
                                     )}
                                   </div>
@@ -3759,7 +4199,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                 </div>
                                 <div className="text-right font-mono tabular-nums shrink-0">
                                   <div className="text-[11px] text-amber-300 font-semibold">
-                                    MAR {gen.baseMartial || 10} · PRW {gen.baseProwess || 10}
+                                    MAR {profile.martial} · PRW {profile.prowess} · STW {profile.stewardship}
                                   </div>
                                   <div className="text-[10px] text-stone-400">
                                     {won}W / {Math.max(0, fought - won)}L ({fought} battles)
@@ -3767,11 +4207,24 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                 </div>
                               </div>
 
+                              {/* 6-Attribute Warfare Metrics */}
+                              <div className="grid grid-cols-3 gap-1.5 text-[9px] font-mono tabular-nums text-stone-300 bg-stone-950/60 px-2 py-1.5 rounded border border-white/5">
+                                <span>
+                                  Shock {profile.tacticalDiceBonus >= 0 ? `+${profile.tacticalDiceBonus}` : profile.tacticalDiceBonus} · +{profile.frontageExpansionPct}% Cap
+                                </span>
+                                <span>
+                                  Supply -{profile.supplyReductionPct}% · {profile.outOfSupplyGraceMonths}m Grace
+                                </span>
+                                <span>
+                                  Siege +{Math.round(profile.siegeSpeedBonus * 100)}% · Triage {profile.triageRecoveryPct}%
+                                </span>
+                              </div>
+
                               {/* Battle Experience Bar */}
                               <div className="space-y-0.5">
                                 <div className="flex justify-between text-[9px] text-stone-400 font-mono tabular-nums">
                                   <span>War Experience</span>
-                                  <span>{xp} XP (Tier {Math.floor(xp / 55)})</span>
+                                  <span>{xp} XP (Tier {Math.floor(xp / 50)})</span>
                                 </div>
                                 <div className="w-full h-1.5 bg-stone-950 rounded-full overflow-hidden">
                                   <div
@@ -3781,37 +4234,24 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                 </div>
                               </div>
 
-                              {/* Commander & War-Forged Traits */}
-                              {(cmdTraits.length > 0 || warPersonality.length > 0 || scars.length > 0) && (
-                                <div className="flex flex-wrap gap-1 pt-0.5">
-                                  {cmdTraits.map((t) => (
-                                    <span
-                                      key={t}
-                                      className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-700/40 text-amber-200 text-[9px] font-medium"
-                                    >
-                                      {t}
-                                    </span>
-                                  ))}
-                                  {warPersonality.map((t) => (
-                                    <span
-                                      key={t}
-                                      className={`px-1.5 py-0.5 rounded border text-[9px] font-medium ${
-                                        t === 'Craven'
-                                          ? 'bg-rose-950/70 border-rose-700/40 text-rose-300'
-                                          : 'bg-stone-800/90 border-stone-600/40 text-stone-200'
-                                      }`}
-                                    >
-                                      {t}
-                                    </span>
-                                  ))}
-                                  {scars.map((t) => (
-                                    <span
-                                      key={t}
-                                      className="px-1.5 py-0.5 rounded bg-red-950/70 border border-red-700/40 text-red-300 text-[9px] font-medium"
-                                    >
-                                      {t}
-                                    </span>
-                                  ))}
+                              {/* Commander Doctrines, Temperament & Health Scars */}
+                              {(profile.doctrines.length > 0 || profile.behaviorTraits.length > 0 || profile.healthEffects.labels.length > 0) && (
+                                <div className="text-[10px] space-y-0.5 pt-0.5">
+                                  {profile.doctrines.length > 0 && (
+                                    <div className="text-amber-200/90">
+                                      Doctrines: {profile.doctrines.map((d) => d.traitName).join(' · ')}
+                                    </div>
+                                  )}
+                                  {profile.behaviorTraits.length > 0 && (
+                                    <div className="text-stone-300">
+                                      Temperament: {profile.behaviorTraits.join(' · ')}
+                                    </div>
+                                  )}
+                                  {profile.healthEffects.labels.length > 0 && (
+                                    <div className="text-rose-300/90">
+                                      Condition: {profile.healthEffects.labels.join(' · ')}
+                                    </div>
+                                  )}
                                 </div>
                               )}
 
@@ -3846,67 +4286,75 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                         </p>
                       </div>
 
-                      <div className="space-y-2">
-                        {Object.values(BATTLE_TACTICS).map((tac) => {
-                          const isSelected = realm.preferredBattleTactic === tac.id;
+                      <div className="space-y-3">
+                        {(['Infantry', 'Cavalry', 'Missile', 'Asymmetric'] as const).map((cat) => {
+                          const catDocs = Object.values(FORMATION_DOCTRINES).filter((d) => d.category === cat);
                           return (
-                            <div
-                              key={tac.id}
-                              onClick={() => {
-                                const updated = cloneWorldState(world);
-                                const targetRealm = updated.realms.find((r) => r.id === realm.id);
-                                if (targetRealm) {
-                                  targetRealm.preferredBattleTactic = tac.id;
-                                }
-                                // Apply doctrine to all currently raised armies of this realm
-                                for (const a of updated.armies || []) {
-                                  const cmd = updated.characters.find(
-                                    (c) => c.id === (a.commanderId || a.attackerId)
-                                  );
-                                  if (cmd?.realmId === realm.id) {
-                                    a.tactic = tac.id;
-                                  }
-                                }
-                                onUpdateWorld(updated);
-                                setNotificationMsg(
-                                  `${realm.name} adopted ${tac.label} war doctrine across all hosts.`
+                            <div key={cat} className="space-y-1.5">
+                              <div className="text-[10px] uppercase tracking-wider font-bold text-stone-400 border-b border-white/10 pb-1">
+                                {cat} Doctrines ({catDocs.length})
+                              </div>
+                              {catDocs.map((doc) => {
+                                const isSelected = realm.preferredBattleTactic === doc.id;
+                                return (
+                                  <div
+                                    key={doc.id}
+                                    onClick={() => {
+                                      const updated = cloneWorldState(world);
+                                      const targetRealm = updated.realms.find((r) => r.id === realm.id);
+                                      if (targetRealm) {
+                                        targetRealm.preferredBattleTactic = doc.id;
+                                      }
+                                      for (const a of updated.armies || []) {
+                                        const cmd = updated.characters.find(
+                                          (c) => c.id === (a.commanderId || a.attackerId)
+                                        );
+                                        if (cmd?.realmId === realm.id) {
+                                          a.tactic = doc.id;
+                                        }
+                                      }
+                                      onUpdateWorld(updated);
+                                      setNotificationMsg(
+                                        `${realm.name} adopted ${doc.label} war doctrine across all hosts.`
+                                      );
+                                      setTimeout(() => setNotificationMsg(null), 3500);
+                                    }}
+                                    className={`p-3 rounded-xl border transition-colors cursor-pointer space-y-1.5 ${
+                                      isSelected
+                                        ? 'bg-rose-950/45 border-rose-500/70 shadow-sm'
+                                        : 'bg-stone-900/65 hover:bg-stone-800/75 border-white/10'
+                                    }`}
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="text-xs font-semibold text-amber-100">
+                                        {doc.glyph} {doc.label}
+                                      </span>
+                                      <span className="text-[9px] font-mono text-stone-400 tabular-nums">
+                                        {doc.prerequisiteLabel} · {isSelected ? 'ACTIVE' : 'Select'}
+                                      </span>
+                                    </div>
+                                    <p className="text-[10px] text-stone-300 leading-relaxed">{doc.shortDesc}</p>
+                                    <div className="flex flex-wrap gap-x-3 gap-y-1 text-[9px] font-mono tabular-nums pt-0.5">
+                                      <span className="text-amber-300">
+                                        Skirmish {doc.skirmishDiceMod >= 0 ? `+${doc.skirmishDiceMod}` : doc.skirmishDiceMod} · Shock {doc.shockDiceMod >= 0 ? `+${doc.shockDiceMod}` : doc.shockDiceMod} · Pursuit {doc.pursuitDiceMod >= 0 ? `+${doc.pursuitDiceMod}` : doc.pursuitDiceMod}
+                                      </span>
+                                      {doc.counters.length > 0 && (
+                                        <span className="text-emerald-400">
+                                          Counters: {doc.counters.join(', ')}
+                                        </span>
+                                      )}
+                                      {doc.counteredBy.length > 0 && (
+                                        <span className="text-rose-400">
+                                          Weak vs: {doc.counteredBy.join(', ')}
+                                        </span>
+                                      )}
+                                      <span className="text-stone-400">
+                                        Retreat Cohesion: {Math.round(doc.retreatRetention * 100)}%
+                                      </span>
+                                    </div>
+                                  </div>
                                 );
-                                setTimeout(() => setNotificationMsg(null), 3500);
-                              }}
-                              className={`p-3 rounded-xl border transition-colors cursor-pointer space-y-1.5 ${
-                                isSelected
-                                  ? 'bg-rose-950/45 border-rose-500/70 shadow-sm'
-                                  : 'bg-stone-900/65 hover:bg-stone-800/75 border-white/10'
-                              }`}
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-xs font-semibold text-amber-100">{tac.label}</span>
-                                <span
-                                  className={`px-2 py-0.5 rounded text-[9px] font-bold uppercase ${
-                                    isSelected
-                                      ? 'bg-rose-600 text-white'
-                                      : 'bg-stone-800 text-stone-400'
-                                  }`}
-                                >
-                                  {isSelected ? 'Active Doctrine' : 'Adopt'}
-                                </span>
-                              </div>
-                              <p className="text-[10px] text-stone-300 leading-relaxed">{tac.shortDesc}</p>
-                              <div className="flex flex-wrap gap-x-3 gap-y-1 text-[9px] font-mono tabular-nums pt-0.5">
-                                {tac.counters.length > 0 && (
-                                  <span className="text-emerald-400">
-                                    Counters: {tac.counters.join(', ')}
-                                  </span>
-                                )}
-                                {tac.counteredBy.length > 0 && (
-                                  <span className="text-rose-400">
-                                    Weak vs: {tac.counteredBy.join(', ')}
-                                  </span>
-                                )}
-                                <span className="text-stone-400">
-                                  Casualty Risk: {Math.round(tac.casualtyTakenMod * 100)}%
-                                </span>
-                              </div>
+                              })}
                             </div>
                           );
                         })}
@@ -3939,34 +4387,66 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                             .map((r) => {
                               const isAllied = RealmDiplomacyEngine.areRealmsAllied(realm.id, r.id, world);
                               const isEnemy = RealmDiplomacyEngine.areRealmsEnemies(realm.id, r.id, world);
+                              const hasTruce = RealmDiplomacyEngine.isUnderTruce(realm.id, r.id, world);
                               const atWar = Boolean(ClaimAndWarEngine.findActiveWarBetweenRealms(realm.id, r.id, world));
                               return (
                                 <option key={r.id} value={r.id}>
                                   {r.name}
-                                  {atWar ? ' [At War — Add War Goal]' : isAllied ? ' [Allied]' : isEnemy ? ' [Enemy]' : ''}
+                                  {atWar
+                                    ? ' [At War — Add War Goal]'
+                                    : isAllied
+                                    ? ' [Allied]'
+                                    : hasTruce
+                                    ? ' [Truce]'
+                                    : isEnemy
+                                    ? ' [Enemy]'
+                                    : ''}
                                 </option>
                               );
                             })}
                         </select>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const targetId =
-                              warTargetRealmId && warTargetRealmId !== realm.id
-                                ? warTargetRealmId
-                                : world.realms.find((r) => r.id !== realm.id)?.id;
-                            if (!targetId) return;
-                            const updated = cloneWorldState(world);
-                            const res = ClaimAndWarEngine.declareBorderWar(realm.id, targetId, updated);
-                            onUpdateWorld(updated);
-                            setNotificationMsg(res.summary);
-                            setTimeout(() => setNotificationMsg(null), 4000);
-                          }}
-                          className="px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-600 text-white font-semibold text-xs flex items-center gap-1 cursor-pointer shrink-0 shadow-sm"
-                        >
-                          <Swords className="w-3.5 h-3.5" />
-                          <span>Declare War</span>
-                        </button>
+                        {(() => {
+                          const targetId =
+                            warTargetRealmId && warTargetRealmId !== realm.id
+                              ? warTargetRealmId
+                              : world.realms.find((r) => r.id !== realm.id)?.id || '';
+                          const targetUnderTruce = targetId
+                            ? RealmDiplomacyEngine.isUnderTruce(realm.id, targetId, world)
+                            : false;
+                          const peaceGrace = isInitialPeaceGraceActive(world);
+                          return (
+                            <button
+                              type="button"
+                              disabled={peaceGrace}
+                              onClick={() => {
+                                if (!targetId) return;
+                                const updated = cloneWorldState(world);
+                                const res = ClaimAndWarEngine.declareBorderWar(
+                                  realm.id,
+                                  targetId,
+                                  updated,
+                                  targetUnderTruce ? { allowTruceBreak: true } : undefined
+                                );
+                                onUpdateWorld(updated);
+                                setNotificationMsg(res.summary);
+                                setTimeout(() => setNotificationMsg(null), 4000);
+                              }}
+                              title={
+                                peaceGrace
+                                  ? 'Year 1 Peace Accord: Wait one full year before declaring war'
+                                  : targetUnderTruce
+                                  ? 'Declaring war under truce inflicts Trucebreaker penalties (-50 Prestige, -20 Global Relations)'
+                                  : undefined
+                              }
+                              className="px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-600 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-xs flex items-center gap-1 cursor-pointer shrink-0 shadow-sm"
+                            >
+                              <Swords className="w-3.5 h-3.5" />
+                              <span>
+                                {peaceGrace ? 'Year 1 Peace' : targetUnderTruce ? 'Trucebreak War' : 'Declare War'}
+                              </span>
+                            </button>
+                          );
+                        })()}
                       </div>
                     </div>
                   )}
@@ -3984,8 +4464,8 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                     realmActiveWars.map((war) => {
                       const attRealm = world.realms.find((r) => r.id === war.attackerRealmId);
                       const defRealm = world.realms.find((r) => r.id === war.defenderRealmId);
-                      const attLeader = world.characters.find((c) => c.id === war.attackerLeaderId);
-                      const defLeader = world.characters.find((c) => c.id === war.defenderLeaderId);
+                      const attLeader = charById.get(war.attackerLeaderId);
+                      const defLeader = charById.get(war.defenderLeaderId);
                       const warArmies = (world.armies || []).filter(
                         (a) =>
                           a.warId === war.id ||
@@ -4003,7 +4483,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                         ...warArmies.map((a) => a.commanderId || a.attackerId),
                       ]);
                       const involvedNobles = Array.from(participantIds)
-                        .map((id) => world.characters.find((c) => c.id === id))
+                        .map((id) => charById.get(id))
                         .filter((c): c is Character => Boolean(c));
 
                       const isRealmAttacker = war.attackerRealmId === realm.id;
@@ -4016,26 +4496,13 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                           className="p-3.5 rounded-xl bg-stone-900/70 border border-rose-700/40 space-y-3 shadow-md"
                         >
                           {/* Header: Consolidated Casus Bellis & Status */}
-                          <div className="flex items-start justify-between gap-2">
-                            <div>
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                {war.casusBellis && war.casusBellis.length > 0 ? (
-                                  war.casusBellis.map((cb, cbIdx) => (
-                                    <span
-                                      key={`${war.id}_cb_${cbIdx}`}
-                                      className="px-2 py-0.5 rounded bg-rose-950/90 border border-rose-600/60 text-rose-200 text-[10px] font-bold uppercase tracking-wide"
-                                    >
-                                      {cb.label}
-                                    </span>
-                                  ))
-                                ) : (
-                                  <span className="px-2 py-0.5 rounded bg-rose-950/90 border border-rose-600/60 text-rose-200 text-[10px] font-bold uppercase tracking-wide">
-                                    {war.casusBelli}
-                                  </span>
-                                )}
-                                <span className="px-2 py-0.5 rounded bg-black/50 text-amber-300 text-[10px] font-mono">
-                                  {isRealmAttacker ? 'Offensive War' : 'Defensive War'}
-                                </span>
+                          <div className="flex items-start justify-between gap-2 pb-2 border-b border-white/[0.06]">
+                            <div className="min-w-0">
+                              <div className="text-[10px] font-mono uppercase tracking-wider text-rose-300 truncate">
+                                {isRealmAttacker ? 'Offensive War' : 'Defensive War'} ·{' '}
+                                {war.casusBellis && war.casusBellis.length > 0
+                                  ? war.casusBellis.map((cb) => cb.label).join(' · ')
+                                  : war.casusBelli}
                               </div>
                               <div className="text-xs font-cinzel font-bold text-amber-100 mt-1">
                                 {attRealm?.name || 'Aggressor'} vs. {defRealm?.name || 'Defender'}
@@ -4046,46 +4513,102 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                 </div>
                               )}
                             </div>
-                            <div className="text-right font-mono text-[10px] text-stone-400 shrink-0">
+                            <div className="text-right font-mono text-[10px] text-stone-400 shrink-0 tabular-nums">
                               <div>{war.monthsActive} mo active</div>
                               <div>{war.battlesFought} {war.battlesFought === 1 ? 'battle' : 'battles'}</div>
                             </div>
                           </div>
 
-                          {/* War Score Progress Bar (-100 Defender to +100 Attacker) */}
-                          <div className="p-2.5 rounded-lg bg-black/45 border border-white/5 space-y-1.5">
-                            <div className="flex justify-between items-center text-[10px] font-mono">
-                              <span className="text-sky-300">Defender Advantage</span>
-                              <span
-                                className={`font-bold ${
-                                  score > 0
-                                    ? 'text-rose-300'
-                                    : score < 0
-                                    ? 'text-sky-300'
-                                    : 'text-amber-300'
-                                }`}
-                              >
-                                War Score: {score > 0 ? `+${score}%` : `${score}%`}
-                              </span>
-                              <span className="text-rose-300">Attacker Advantage</span>
+                          {/* War Score & Exhaustion Progress Bars */}
+                          <div className="p-2.5 rounded-lg bg-black/45 border border-white/[0.06] space-y-2">
+                            <div className="space-y-1.5">
+                              <div className="flex justify-between items-center text-[10px] font-mono tabular-nums">
+                                <span className="text-sky-300">Defender</span>
+                                <span
+                                  className={`font-bold ${
+                                    score > 0
+                                      ? 'text-rose-300'
+                                      : score < 0
+                                      ? 'text-sky-300'
+                                      : 'text-amber-300'
+                                  }`}
+                                >
+                                  War Score: {score > 0 ? `+${score}%` : `${score}%`}
+                                </span>
+                                <span className="text-rose-300">Attacker</span>
+                              </div>
+                              <div className="relative w-full h-2 bg-stone-950 rounded-full overflow-hidden border border-stone-800">
+                                <div className="absolute left-1/2 top-0 bottom-0 w-px bg-stone-500/70 z-10" />
+                                {score >= 0 ? (
+                                  <div
+                                    className="absolute top-0 bottom-0 left-1/2 bg-rose-500 transition-all"
+                                    style={{ width: `${fillWidthPct}%` }}
+                                  />
+                                ) : (
+                                  <div
+                                    className="absolute top-0 bottom-0 bg-sky-500 transition-all"
+                                    style={{
+                                      left: `${50 - fillWidthPct}%`,
+                                      width: `${fillWidthPct}%`,
+                                    }}
+                                  />
+                                )}
+                              </div>
                             </div>
-                            <div className="relative w-full h-2.5 bg-stone-950 rounded-full overflow-hidden border border-stone-800">
-                              <div className="absolute left-1/2 top-0 bottom-0 w-px bg-stone-500/70 z-10" />
-                              {score >= 0 ? (
-                                <div
-                                  className="absolute top-0 bottom-0 left-1/2 bg-rose-500 transition-all"
-                                  style={{ width: `${fillWidthPct}%` }}
-                                />
-                              ) : (
-                                <div
-                                  className="absolute top-0 bottom-0 bg-sky-500 transition-all"
-                                  style={{
-                                    left: `${50 - fillWidthPct}%`,
-                                    width: `${fillWidthPct}%`,
-                                  }}
-                                />
-                              )}
+
+                            <div className="grid grid-cols-2 gap-2 pt-1 border-t border-white/[0.06] text-[10px] font-mono tabular-nums">
+                              <div>
+                                <div className="flex justify-between text-stone-400">
+                                  <span>Atk Exhaustion</span>
+                                  <span className="text-rose-300">{Math.round(war.attackerExhaustion || 0)}%</span>
+                                </div>
+                                <div className="w-full h-1 bg-stone-900 rounded-full overflow-hidden mt-0.5">
+                                  <div
+                                    className="h-full bg-rose-500/80"
+                                    style={{ width: `${Math.min(100, Math.round(war.attackerExhaustion || 0))}%` }}
+                                  />
+                                </div>
+                              </div>
+                              <div>
+                                <div className="flex justify-between text-stone-400">
+                                  <span>Def Exhaustion</span>
+                                  <span className="text-sky-300">{Math.round(war.defenderExhaustion || 0)}%</span>
+                                </div>
+                                <div className="w-full h-1 bg-stone-900 rounded-full overflow-hidden mt-0.5">
+                                  <div
+                                    className="h-full bg-sky-500/80"
+                                    style={{ width: `${Math.min(100, Math.round(war.defenderExhaustion || 0))}%` }}
+                                  />
+                                </div>
+                              </div>
                             </div>
+
+                            {war.battleLog && war.battleLog.length > 0 && (() => {
+                              const latest = war.battleLog[0];
+                              const totCas = Math.max(1, latest.attackerCasualties + latest.defenderCasualties);
+                              const atkLossPct = Math.round((latest.attackerCasualties / totCas) * 100);
+                              return (
+                                <div className="pt-1.5 border-t border-white/[0.06] text-[10px] space-y-1">
+                                  <div className="flex items-center justify-between text-stone-300 font-mono tabular-nums">
+                                    <span className="truncate font-sans font-medium text-amber-200">
+                                      Latest Clash: {latest.holdingName}
+                                    </span>
+                                    <span>
+                                      -{latest.attackerCasualties} / -{latest.defenderCasualties}
+                                      {latest.roundReport
+                                        ? ` · ${latest.roundReport.shockTierLabel}`
+                                        : ''}
+                                    </span>
+                                  </div>
+                                  <div className="w-full h-1 bg-sky-500/70 rounded-full overflow-hidden flex">
+                                    <div
+                                      className="h-full bg-rose-500/85"
+                                      style={{ width: `${atkLossPct}%` }}
+                                    />
+                                  </div>
+                                </div>
+                              );
+                            })()}
                           </div>
 
                           {/* Belligerent Parties */}
@@ -4105,7 +4628,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                 <button
                                   onClick={() => {
                                     onSelectCharacter(attLeader);
-                                    setPanelMode('character');
+                                    handleSwitchTab('character');
                                   }}
                                   className="text-[10px] text-stone-300 hover:text-amber-300 text-left block truncate cursor-pointer"
                                 >
@@ -4129,7 +4652,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                 <button
                                   onClick={() => {
                                     onSelectCharacter(defLeader);
-                                    setPanelMode('character');
+                                    handleSwitchTab('character');
                                   }}
                                   className="text-[10px] text-stone-300 hover:text-amber-300 text-left block truncate cursor-pointer"
                                 >
@@ -4168,7 +4691,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                     key={n.id}
                                     onClick={() => {
                                       onSelectCharacter(n);
-                                      setPanelMode('character');
+                                      handleSwitchTab('character');
                                     }}
                                     className="px-2 py-1 rounded-md bg-stone-900/70 hover:bg-stone-800 border border-white/[0.08] text-[11px] text-stone-200 flex items-center gap-1.5 cursor-pointer transition-colors"
                                   >
@@ -4198,9 +4721,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                               </div>
                             ) : (
                               warArmies.map((army) => {
-                                const cmd = world.characters.find(
-                                  (c) => c.id === (army.commanderId || army.attackerId)
-                                );
+                                const cmd = charById.get(army.commanderId || army.attackerId);
                                 const cmdRealm = cmd ? world.realms.find((r) => r.id === cmd.realmId) : undefined;
                                 const armyRealmId = cmdRealm?.id || (army.isDefender ? war.defenderRealmId : war.attackerRealmId);
                                 const canCommand = armyRealmId === realm.id && !army.isReturning;
@@ -4221,7 +4742,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                           className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/30"
                                           style={{ backgroundColor: army.color }}
                                         />
-                                        {editingArmyId === army.id ? (
+                                        {isBuilderMode && editingArmyId === army.id ? (
                                           <div className="flex items-center gap-1 flex-1 min-w-0">
                                             <input
                                               type="text"
@@ -4254,21 +4775,23 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                             <span className="font-semibold text-stone-100 truncate">
                                               {army.name || army.commanderName || cmd?.name || 'Royal Host'}
                                             </span>
-                                            <button
-                                              type="button"
-                                              onClick={() => {
-                                                setEditingArmyId(army.id);
-                                                setDraftArmyName(army.name || (cmd?.name ? `${cmd.name}'s Host` : 'Royal Host'));
-                                              }}
-                                              title="Rename Field Army"
-                                              className="p-0.5 text-stone-400 hover:text-amber-300 cursor-pointer shrink-0"
-                                            >
-                                              <Pencil className="w-3 h-3" />
-                                            </button>
+                                            {isBuilderMode && (
+                                              <button
+                                                type="button"
+                                                onClick={() => {
+                                                  setEditingArmyId(army.id);
+                                                  setDraftArmyName(army.name || (cmd?.name ? `${cmd.name}'s Host` : 'Royal Host'));
+                                                }}
+                                                title="Rename Field Army"
+                                                className="p-0.5 text-stone-400 hover:text-amber-300 cursor-pointer shrink-0"
+                                              >
+                                                <Pencil className="w-3 h-3" />
+                                              </button>
+                                            )}
                                           </>
                                         )}
-                                        <span className="text-[9px] px-1.5 py-0.2 rounded bg-stone-800 text-stone-300 font-mono shrink-0">
-                                          {army.isDefender ? 'Defender' : 'Attacker'} · {cmdRealm?.name || 'Host'}
+                                        <span className="text-[10px] text-stone-400 font-mono shrink-0">
+                                          · {army.isDefender ? 'Defender' : 'Attacker'} · {cmdRealm?.name || 'Host'}
                                         </span>
                                       </div>
                                       <span className="font-mono font-bold text-amber-300 shrink-0">
@@ -4341,7 +4864,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
 
                                     {/* Army Discipline & Wartime Conduct Policy */}
                                     {(() => {
-                                      const cmd = world.characters.find((c) => c.id === army.commanderId);
+                                      const cmd = army.commanderId ? charById.get(army.commanderId) : undefined;
                                       const disc = army.discipline ?? computeArmyDiscipline(army, cmd, world);
                                       const policy: ArmyConductPolicy = army.conductPolicy || 'Forage & Requisition';
                                       const discColor =
@@ -4415,29 +4938,34 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                       );
                                     })()}
 
-                                    {/* Last Battle Report (Tactics, Weather, Dice Swing, Civilian & Conduct Outcomes) */}
+                                    {/* Last Battle Report (Environment Triad, 2d10 Clash, Duel & Conduct Outcomes) */}
                                     {army.lastBattleReport && (
                                       <div className="p-2 rounded bg-stone-950/75 border border-amber-700/30 text-[10px] space-y-1">
-                                        <div className="flex items-center justify-between text-amber-300 font-semibold">
+                                        <div className="flex items-center justify-between text-amber-300 font-semibold tabular-nums">
                                           <span>
-                                            Last Engagement ({army.lastBattleReport.terrain} ·{' '}
-                                            {army.lastBattleReport.weatherCondition || 'Clear Dawn'})
+                                            Last Engagement ({army.lastBattleReport.terrain}
+                                            {army.lastBattleReport.frontageCap ? ` · Cap ${army.lastBattleReport.frontageCap.toLocaleString()}` : ''} ·{' '}
+                                            {army.lastBattleReport.weatherCondition || 'Clear Skies'})
                                           </span>
                                           <span className="font-mono text-[9px] text-stone-300">
-                                            Fortune:{' '}
-                                            {(army.lastBattleReport.diceSwingPct || 0) >= 0
-                                              ? `+${army.lastBattleReport.diceSwingPct || 0}%`
-                                              : `${army.lastBattleReport.diceSwingPct}%`}
+                                            {army.lastBattleReport.roundReport
+                                              ? army.lastBattleReport.roundReport.shockTierLabel
+                                              : `Fortune: ${(army.lastBattleReport.diceSwingPct || 0) >= 0 ? `+${army.lastBattleReport.diceSwingPct || 0}%` : `${army.lastBattleReport.diceSwingPct}%`}`}
                                           </span>
                                         </div>
                                         <div className="text-stone-300">
                                           {army.lastBattleReport.attackerTactic || 'Standard Line'} vs{' '}
                                           {army.lastBattleReport.defenderTactic || 'Standard Line'} ·{' '}
-                                          {army.lastBattleReport.tacticalSummary}
+                                          {army.lastBattleReport.roundReport?.shockRollSummary || army.lastBattleReport.tacticalSummary}
                                         </div>
+                                        {army.lastBattleReport.retreatHazardNotes && army.lastBattleReport.retreatHazardNotes.length > 0 && (
+                                          <div className="text-[9px] text-rose-300">
+                                            {army.lastBattleReport.retreatHazardNotes.join(' · ')}
+                                          </div>
+                                        )}
                                         {army.lastBattleReport.conductOutcome && (
                                           <div className="pt-1 border-t border-white/5 text-[9px] text-rose-200/90 space-y-0.5">
-                                            <div className="flex items-center justify-between font-mono">
+                                            <div className="flex items-center justify-between font-mono tabular-nums">
                                               <span className="font-semibold text-amber-200">
                                                 Conduct: {army.lastBattleReport.conductOutcome}
                                               </span>
@@ -4488,39 +5016,66 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                               <span className="text-[10px] uppercase font-semibold tracking-wider text-rose-300">
                                 Active Sieges ({warSieges.length})
                               </span>
-                              {warSieges.map((s) => (
-                                <div
-                                  key={s.id}
-                                  className="p-2 rounded-md bg-red-950/35 border border-red-700/40 space-y-1 text-[11px]"
-                                >
-                                  <div className="flex justify-between">
-                                    <span className="font-semibold text-amber-100 flex items-center gap-1.5">
-                                      <Castle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                                      <span>{s.holdingName}</span>
-                                    </span>
-                                    <span className="font-mono tabular-nums text-stone-300">
-                                      Walls {Math.round(s.wallIntegrity)}% · Garrison {s.garrisonCount}
-                                    </span>
+                              {warSieges.map((s) => {
+                                const wallPct = Math.max(0, Math.min(100, Math.round(s.wallIntegrity)));
+                                const provM = Math.max(0, Math.round(s.provisionsMonths));
+                                return (
+                                  <div
+                                    key={s.id}
+                                    className="p-2.5 rounded-md bg-red-950/30 border border-white/[0.08] space-y-1.5 text-[11px]"
+                                  >
+                                    <div className="flex justify-between items-center gap-2">
+                                      <span className="font-semibold text-amber-100 flex items-center gap-1.5 truncate">
+                                        <Castle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                        <span className="truncate">{s.holdingName}</span>
+                                      </span>
+                                      <span className="font-mono tabular-nums text-[10px] text-rose-300 shrink-0">
+                                        {s.phase} · {s.garrisonCount} garrison
+                                      </span>
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-2 text-[10px] font-mono tabular-nums">
+                                      <div>
+                                        <div className="flex justify-between text-stone-400 mb-0.5">
+                                          <span>Walls</span>
+                                          <span className="text-stone-200">{wallPct}%</span>
+                                        </div>
+                                        <div className="w-full h-1.5 bg-stone-950 rounded-full overflow-hidden">
+                                          <div
+                                            className="h-full bg-rose-500 rounded-full"
+                                            style={{ width: `${wallPct}%` }}
+                                          />
+                                        </div>
+                                      </div>
+                                      <div>
+                                        <div className="flex justify-between text-stone-400 mb-0.5">
+                                          <span>Provisions</span>
+                                          <span className={provM <= 0 ? 'text-rose-400' : 'text-amber-300'}>
+                                            {provM}m
+                                          </span>
+                                        </div>
+                                        <div className="w-full h-1.5 bg-stone-950 rounded-full overflow-hidden">
+                                          <div
+                                            className="h-full bg-amber-500 rounded-full"
+                                            style={{ width: `${Math.min(100, provM * 10)}%` }}
+                                          />
+                                        </div>
+                                      </div>
+                                    </div>
                                   </div>
-                                  <div className="w-full h-1.5 bg-stone-950 rounded-full overflow-hidden">
-                                    <div
-                                      className="h-full bg-rose-500 rounded-full"
-                                      style={{ width: `${Math.max(0, Math.min(100, s.wallIntegrity))}%` }}
-                                    />
-                                  </div>
-                                </div>
-                              ))}
+                                );
+                              })}
                             </div>
                           )}
 
-                          {/* Dynamic Peace Negotiation & Campaign Resolution */}
-                          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-white/10">
+                          {/* War Room Inspection & Peace Negotiation */}
+                          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-white/[0.08]">
                             <button
                               type="button"
                               onClick={() => setNegotiatingWar(war)}
-                              className="py-1.5 px-3 rounded-lg bg-amber-700 hover:bg-amber-600 text-white text-[11px] font-semibold cursor-pointer shadow-sm"
+                              className="py-1.5 px-3 rounded-lg bg-amber-700 hover:bg-amber-600 text-white text-[11px] font-semibold cursor-pointer shadow-sm inline-flex items-center gap-1.5"
                             >
-                              Negotiate Treaty
+                              <Swords className="w-3.5 h-3.5" />
+                              <span>Open War Room</span>
                             </button>
                             {((isRealmAttacker && score >= 45) || (!isRealmAttacker && score <= -45)) && (
                               <button
@@ -4621,7 +5176,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                             <span className="font-semibold text-rose-200">
                               House {feud.name} vs House {feud.feudTargetDynasty}
                             </span>
-                            <span className="px-2 py-0.5 rounded text-[9px] font-mono bg-red-900/80 text-red-200">
+                            <span className="text-[10px] font-mono text-rose-300">
                               Vengeance Active
                             </span>
                           </div>
@@ -4646,7 +5201,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                     ) : (
                       <div className="space-y-2">
                         {realmFactions.map((fac) => {
-                          const leader = world.characters.find((c) => c.id === fac.leaderId);
+                          const leader = charById.get(fac.leaderId);
                           return (
                             <div
                               key={fac.id}
@@ -4654,7 +5209,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                             >
                               <div className="flex justify-between items-center">
                                 <span className="font-semibold text-amber-200">{fac.name}</span>
-                                <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-black/40 text-rose-300">
+                                <span className="text-[10px] font-mono text-rose-300 tabular-nums">
                                   {fac.members.length} {fac.members.length === 1 ? 'Noble' : 'Nobles'}
                                   {fac.ultimatumIssued ? ' · Ultimatum Sent' : ''}
                                 </span>
@@ -4665,7 +5220,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                   onClick={() => {
                                     if (leader) {
                                       onSelectCharacter(leader);
-                                      setPanelMode('character');
+                                      handleSwitchTab('character');
                                     }
                                   }}
                                   className="text-amber-300 hover:underline cursor-pointer"
@@ -4698,7 +5253,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                             key={plotter.id}
                             onClick={() => {
                               onSelectCharacter(plotter);
-                              setPanelMode('character');
+                              handleSwitchTab('character');
                             }}
                             className="p-3 rounded-xl bg-purple-950/30 hover:bg-purple-950/50 border border-purple-800/40 space-y-1.5 cursor-pointer transition-colors"
                           >
@@ -4832,6 +5387,14 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                       </div>
                     </div>
                   </div>
+
+                  {ruler && ruler.isAlive !== false && (
+                    <UnitRecruitmentPanel
+                      ruler={ruler}
+                      world={world}
+                      onUpdateWorld={onUpdateWorld}
+                    />
+                  )}
 
                   {/* Active Siege Camps */}
                   <div className="space-y-2">
@@ -5164,18 +5727,140 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                 </div>
               )}
 
-              {/* Subtab 6: Crown Succession, Governance Pillars & Council Consensus */}
-              {realmSubtab === 'laws' && (
-                <CouncilConsensusPanel
-                  world={world}
-                  proposerId={ruler?.id || activeChar?.id}
-                  onUpdateWorld={onUpdateWorld}
-                  onNotify={(msg) => {
-                    setNotificationMsg(msg);
-                    setTimeout(() => setNotificationMsg(null), 4500);
-                  }}
-                />
-              )}
+              {/* Subtab 6: Crown Succession, Governance Pillars, Tyranny & Royal Appeals */}
+              {realmSubtab === 'laws' && (() => {
+                const tyrannyVal = Math.round(realm.tyranny || 0);
+                const pendingRealmAppeals = (world.judicialSentences || []).filter(
+                  (s) => s.realmId === realm.id && s.canAppealToKing && s.status === 'Pending Appeal'
+                );
+                return (
+                  <div className="space-y-4">
+                    <div className="p-3.5 rounded-lg bg-stone-900/50 border border-white/[0.08] space-y-2">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-[11px] uppercase font-semibold tracking-wider text-amber-400/90 flex items-center gap-1.5">
+                          <Scale className="w-3.5 h-3.5" />
+                          <span>Crown Tyranny &amp; Judicial Standing</span>
+                        </span>
+                        <span
+                          className={`font-mono font-bold tabular-nums ${
+                            tyrannyVal >= 65 ? 'text-rose-400' : tyrannyVal >= 30 ? 'text-amber-300' : 'text-emerald-300'
+                          }`}
+                        >
+                          {tyrannyVal} / 100
+                        </span>
+                      </div>
+                      <div className="w-full h-2 rounded-full bg-stone-950 overflow-hidden border border-white/[0.06]">
+                        <div
+                          className={`h-full transition-all duration-300 ${
+                            tyrannyVal >= 65 ? 'bg-rose-500' : tyrannyVal >= 30 ? 'bg-amber-500' : 'bg-emerald-500'
+                          }`}
+                          style={{ width: `${Math.min(100, tyrannyVal)}%` }}
+                        />
+                      </div>
+                      <div className="text-[11px] text-stone-400 flex items-center justify-between">
+                        <span>Lawful capital trials carry 0 Tyranny. Noble revolt triggers at 65.</span>
+                        {realm.interdictUntilYear && realm.interdictUntilYear >= world.currentYear && (
+                          <span className="text-rose-300 font-semibold tabular-nums">
+                            Interdict until {realm.interdictUntilYear} AC
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {pendingRealmAppeals.length > 0 && (
+                      <div className="p-3.5 rounded-lg bg-stone-900/50 border border-amber-500/30 space-y-2.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] uppercase font-semibold tracking-wider text-amber-300">
+                            Pending Royal Appeals ({pendingRealmAppeals.length})
+                          </span>
+                          <span className="text-[11px] text-stone-400">Crown Bench Review</span>
+                        </div>
+                        <div className="divide-y divide-white/[0.07]">
+                          {pendingRealmAppeals.slice(0, 6).map((rec) => (
+                            <div key={rec.id} className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-3">
+                              <div className="min-w-0">
+                                <div className="text-xs font-semibold text-stone-100 truncate">
+                                  {rec.subjectName} · {rec.sentence}
+                                </div>
+                                <div className="text-[11px] text-stone-400 tabular-nums">
+                                  Year {rec.year} · {rec.courtType || rec.judgeTier} ({rec.judgeName}) · {rec.crime}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const updated = cloneWorldState(world);
+                                  const res = appealSentenceToKing(rec.id, updated);
+                                  onUpdateWorld(updated);
+                                  setNotificationMsg(res.summary);
+                                  setTimeout(() => setNotificationMsg(null), 5000);
+                                }}
+                                className="px-2.5 py-1 rounded bg-sky-700 hover:bg-sky-600 text-white text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                              >
+                                Hear Appeal
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <CouncilConsensusPanel
+                      world={world}
+                      proposerId={ruler?.id || activeChar?.id}
+                      onUpdateWorld={onUpdateWorld}
+                      onNotify={(msg) => {
+                        setNotificationMsg(msg);
+                        setTimeout(() => setNotificationMsg(null), 4500);
+                      }}
+                    />
+
+                    {(() => {
+                      const pluginActions = getActiveOptionalPlugins(world).flatMap(
+                        (p) => p.getRealmActions?.(world, realm) || []
+                      );
+                      if (pluginActions.length === 0) return null;
+                      return (
+                        <div className="p-3.5 rounded-lg bg-stone-900/50 border border-white/[0.08] space-y-2.5">
+                          <span className="text-[11px] uppercase font-semibold tracking-wider text-amber-400/90 block">
+                            Optional Module Realm Decrees
+                          </span>
+                          <div className="divide-y divide-white/[0.07] border border-white/[0.07] rounded-md bg-stone-950/45">
+                            {pluginActions.map((act) => (
+                              <div key={act.id} className="p-2.5 flex items-center justify-between gap-3">
+                                <div className="min-w-0">
+                                  <div className="text-xs font-semibold text-stone-100">{act.label}</div>
+                                  <p className="text-[11px] text-stone-400 leading-snug">{act.description}</p>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={act.currentValueLabel === 'ACTIVE'}
+                                  onClick={() => {
+                                    const updated = cloneWorldState(world);
+                                    const updatedRealm = updated.realms.find((r) => r.id === realm.id) || updated.realms[0];
+                                    if (!updatedRealm) return;
+                                    const msg = act.execute(updated, updatedRealm);
+                                    onUpdateWorld(updated);
+                                    setNotificationMsg(msg);
+                                    setTimeout(() => setNotificationMsg(null), 4500);
+                                  }}
+                                  className={`px-2.5 py-1 rounded text-[11px] font-semibold whitespace-nowrap shrink-0 border ${
+                                    act.currentValueLabel === 'ACTIVE'
+                                      ? 'bg-emerald-950/60 border-emerald-600/50 text-emerald-300 cursor-default'
+                                      : 'bg-stone-800 hover:bg-stone-700 border-white/[0.1] text-stone-200 cursor-pointer'
+                                  }`}
+                                >
+                                  {act.currentValueLabel}
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                );
+              })()}
             </div>
           )}
 
@@ -5439,7 +6124,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                           <button
                             onClick={() => {
                               onSelectCharacter?.(vassal);
-                              setPanelMode('character');
+                              handleSwitchTab('character');
                             }}
                             className="px-2.5 py-1 rounded-md bg-stone-800 hover:bg-stone-700 text-amber-300 border border-white/[0.08] text-[11px] font-medium transition-colors cursor-pointer shrink-0"
                           >
@@ -5455,6 +6140,102 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                   )}
                 </div>
               )}
+
+              {/* Core Taverns, Inns & Taproom Rumors Card */}
+              {panelMode === 'burg' && (() => {
+                const taverns = ensureBurgTaverns(burg, world);
+                const pluginRows = getActiveOptionalPlugins(world).flatMap(
+                  (p) => p.getBurgUiRows?.(world, burg) || []
+                );
+                return (
+                  <div className="p-3.5 rounded-lg bg-stone-900/50 border border-white/[0.08] space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] uppercase font-semibold tracking-wider text-amber-400/90 flex items-center gap-1.5">
+                        <Landmark className="w-3.5 h-3.5 text-amber-400" />
+                        <span>Taverns, Inns &amp; Taproom Rumors</span>
+                      </span>
+                      <span className="text-[11px] font-mono tabular-nums text-stone-400">
+                        {taverns.length} {taverns.length === 1 ? 'Venue' : 'Venues'}
+                      </span>
+                    </div>
+
+                    <div className="divide-y divide-white/[0.07] border border-white/[0.07] rounded-md bg-stone-950/45">
+                      {taverns.map((tv) => {
+                        const menu = buildTavernDrinkMenu(tv, burg, world);
+                        const rumors =
+                          tv.rumorTags.length > 0 ? tv.rumorTags : generateTavernRumors(tv, burg, world, 2);
+                        const tierText =
+                          tv.tier === 'coaching_inn'
+                            ? 'Coaching Inn'
+                            : tv.tier === 'guild_hall'
+                            ? 'Guild Tavern'
+                            : 'Alehouse';
+                        return (
+                          <div key={tv.id} className="p-2.5 space-y-1.5">
+                            <div className="flex items-baseline justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="text-xs font-semibold text-amber-200 truncate">{tv.name}</div>
+                                <div className="text-[11px] text-stone-400 truncate">
+                                  {tierText} · Keeper {tv.keeperName} · {tv.specialtyDrink}
+                                </div>
+                              </div>
+                              <span className="text-xs font-mono tabular-nums font-semibold text-emerald-300 shrink-0">
+                                +{tv.monthlyRevenue.toFixed(1)}g/mo
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] font-mono tabular-nums text-stone-300">
+                              {menu.slice(0, 4).map((item) => (
+                                <span
+                                  key={item.commodity}
+                                  className={item.isScarce ? 'text-amber-300' : 'text-stone-300'}
+                                >
+                                  {item.commodity.split(' ')[0]}: {item.unitPrice.toFixed(1)}g
+                                  {item.isScarce ? ' (Dry)' : ''}
+                                </span>
+                              ))}
+                            </div>
+
+                            {rumors[0] && (
+                              <div className="text-[11px] text-stone-400 italic leading-snug">
+                                “{rumors[0]}”
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {pluginRows.length > 0 && (
+                      <div className="pt-2 border-t border-white/[0.07] space-y-1.5">
+                        <div className="text-[10px] uppercase font-semibold tracking-wider text-stone-400">
+                          Active Module Ledger
+                        </div>
+                        <div className="divide-y divide-white/[0.06] border border-white/[0.07] rounded-md bg-stone-950/40">
+                          {pluginRows.map((row) => (
+                            <div key={row.label} className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                              <span className="text-stone-300">{row.label}</span>
+                              <span
+                                className={`font-mono tabular-nums font-semibold ${
+                                  row.tone === 'good'
+                                    ? 'text-emerald-300'
+                                    : row.tone === 'warn'
+                                    ? 'text-amber-300'
+                                    : row.tone === 'bad'
+                                    ? 'text-rose-400'
+                                    : 'text-stone-200'
+                                }`}
+                              >
+                                {row.value}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Ecological Carrying Capacity & Food Deficit Card */}
               {panelMode === 'burg' && carryingCapacityReport && (
@@ -5588,7 +6369,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                   </div>
 
                   {(() => {
-                    const burgLord = world.characters.find((c) => c.id === burg.ownerId);
+                    const burgLord = burg.ownerId ? charById.get(burg.ownerId) : undefined;
                     if (!burgLord) {
                       return (
                         <div className="text-stone-400 text-xs italic">
@@ -5615,16 +6396,20 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                             </button>
                             <div className="text-[11px] text-stone-400 font-mono truncate">
                               {getCharacterRankTitle(burgLord, world)} ·{' '}
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  if (burgLord.houseName) onOpenHouse?.(burgLord.houseName);
-                                }}
-                                className="text-amber-300 hover:text-amber-200 underline decoration-amber-500/40 cursor-pointer"
-                              >
-                                House {burgLord.houseName || 'Noble'}
-                              </button>
+                              {sanitizeHouseName(burgLord.houseName) && burgLord.isNobleHouse !== false ? (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onOpenHouse?.(sanitizeHouseName(burgLord.houseName));
+                                  }}
+                                  className="text-amber-300 hover:text-amber-200 underline decoration-amber-500/40 cursor-pointer"
+                                >
+                                  {formatHouseDisplayName(burgLord.houseName, burgLord.isNobleHouse)}
+                                </button>
+                              ) : (
+                                <span className="text-stone-300">{formatHouseDisplayName(burgLord.houseName, burgLord.isNobleHouse)}</span>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -5935,21 +6720,17 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
           {/* ==================================================== */}
           {/* 3. COUNTY / DUCHY MODE                               */}
           {/* ==================================================== */}
-          {panelMode === 'county' && (() => {
-            const isDuchyView = county.tier === 'Duchy' || county.name.includes('Duchy');
-            const parentDuchy =
-              !isDuchyView && county.duchyId
-                ? world.counties.find(
-                    (c) => (c.tier === 'Duchy' || c.name.includes('Duchy')) && c.duchyId === county.duchyId
-                  )
-                : undefined;
-            const constituentCounties = isDuchyView && county.duchyId
-              ? world.counties.filter((c) => c.duchyId === county.duchyId && c.id !== county.id)
-              : [];
-            const countyLord = world.characters.find((c) => c.id === county.rulerId);
-            const lordVassals = countyLord
-              ? world.characters.filter((v) => v.isAlive !== false && v.liegeId === countyLord.id)
-              : [];
+          {panelMode === 'county' && countyViewData && (() => {
+            const {
+              isDuchyView,
+              parentDuchy,
+              constituentCounties,
+              countyBurgs,
+              urbanPopTotal,
+              countyLord,
+              lordVassals,
+              countyLordStanding,
+            } = countyViewData;
 
             return (
               <div className="space-y-4">
@@ -6012,20 +6793,13 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                     <div className="p-2">
                       <div className="text-stone-400 uppercase text-[10px]">Fief Holdings</div>
                       <div className="text-emerald-300 font-bold mt-0.5">
-                        {world.burgs.filter((b) => b.countyId === county.id).length} Baronies
+                        {countyBurgs.length} Baronies
                       </div>
                     </div>
                     <div className="p-2">
                       <div className="text-stone-400 uppercase text-[10px]">Urban Souls</div>
                       <div className="text-sky-300 font-bold mt-0.5">
-                        {world.burgs
-                          .filter((b) =>
-                            isDuchyView && county.duchyId
-                              ? constituentCounties.some((cc) => cc.id === b.countyId) || b.countyId === county.id
-                              : b.countyId === county.id
-                          )
-                          .reduce((sum, b) => sum + (b.population < 50 ? Math.round(b.population * 1000) : b.population), 0)
-                          .toLocaleString()}
+                        {urbanPopTotal.toLocaleString()}
                       </div>
                     </div>
                   </div>
@@ -6041,7 +6815,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                     </div>
                     <div className="divide-y divide-white/[0.06] border border-white/[0.07] rounded-md bg-stone-950/45">
                       {constituentCounties.map((vc) => {
-                        const vcLord = world.characters.find((c) => c.id === vc.rulerId);
+                        const vcLord = vc.rulerId ? charById.get(vc.rulerId) : undefined;
                         return (
                           <div
                             key={vc.id}
@@ -6072,8 +6846,8 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                 )}
 
                 {/* Ruling Duke / Count / Monarch Card */}
-                {countyLord && (() => {
-                  const cLordStanding = calculateCharacterFeudalStanding(countyLord, world);
+                {countyLord && countyLordStanding && (() => {
+                  const cLordStanding = countyLordStanding;
                   const opinionOfRuler = countyLord.opinions[ruler.id] ?? 25;
                   const isMonarch = countyLord.titleTier === 'King' || countyLord.titleTier === 'Emperor';
                   const isDuke = countyLord.titleTier === 'Duke' || isDuchyView;
@@ -6124,16 +6898,20 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                           <div className="text-[11px] text-stone-300 font-mono truncate flex items-center gap-1.5 mt-0.5">
                             <span className="text-emerald-400 font-semibold">{countyLord.title || `Count of ${county.name}`}</span>
                             <span className="text-stone-600">·</span>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                if (countyLord.houseName) onOpenHouse?.(countyLord.houseName);
-                              }}
-                              className="text-amber-300 hover:text-amber-200 underline decoration-amber-500/40 cursor-pointer"
-                            >
-                              House {countyLord.houseName}
-                            </button>
+                            {sanitizeHouseName(countyLord.houseName) && countyLord.isNobleHouse !== false ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onOpenHouse?.(sanitizeHouseName(countyLord.houseName));
+                                }}
+                                className="text-amber-300 hover:text-amber-200 underline decoration-amber-500/40 cursor-pointer"
+                              >
+                                {formatHouseDisplayName(countyLord.houseName, countyLord.isNobleHouse)}
+                              </button>
+                            ) : (
+                              <span className="text-stone-300">{formatHouseDisplayName(countyLord.houseName, countyLord.isNobleHouse)}</span>
+                            )}
                           </div>
                           {countyLord.houseMotto && (
                             <div className="text-[11px] text-amber-300/80 italic truncate mt-0.5">
@@ -6200,18 +6978,18 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                       <span>Baronies & Municipal Fiefs</span>
                     </span>
                     <span className="text-[11px] font-mono tabular-nums text-stone-400">
-                      {world.burgs.filter((b) => b.countyId === county.id).length} Holdings
+                      {countyBurgs.length} Holdings
                     </span>
                   </div>
 
                   <div className="divide-y divide-white/[0.06] border border-white/[0.07] rounded-md bg-stone-950/45">
-                    {world.burgs.filter((b) => b.countyId === county.id).length === 0 ? (
+                    {countyBurgs.length === 0 ? (
                       <div className="text-stone-400 text-xs italic p-3 text-center">
                         Rural countryside with agrarian hamlets and manors.
                       </div>
                     ) : (
-                      world.burgs.filter((b) => b.countyId === county.id).map((b) => {
-                        const bLord = world.characters.find((c) => c.id === b.ownerId);
+                      countyBurgs.map((b) => {
+                        const bLord = b.ownerId ? charById.get(b.ownerId) : undefined;
                         return (
                           <div
                             key={b.id}
@@ -6308,16 +7086,24 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                 </div>
 
                 {/* 4. Prestige */}
-                <div className="p-2.5 flex flex-col items-center justify-center text-center">
-                  <span className="text-[10px] text-sky-300 font-semibold flex items-center gap-1 font-sans">
-                    <Award className="w-3 h-3 text-sky-300" />
-                    <span>Prestige</span>
-                  </span>
-                  <span className="text-sm font-bold text-sky-100 mt-0.5">
-                    {activeChar.prestige ?? 450}
-                  </span>
-                  <span className="text-[10px] text-stone-400">Dynasty</span>
-                </div>
+                {(() => {
+                  const pRank = getPrestigeRank(activeChar.prestige);
+                  return (
+                    <div
+                      className="p-2.5 flex flex-col items-center justify-center text-center cursor-help"
+                      title={pRank.summary}
+                    >
+                      <span className="text-[10px] text-sky-300 font-semibold flex items-center gap-1 font-sans">
+                        <Award className="w-3 h-3 text-sky-300" />
+                        <span>Prestige</span>
+                      </span>
+                      <span className="text-sm font-bold text-sky-100 mt-0.5">
+                        {Math.round(activeChar.prestige ?? 0)}
+                      </span>
+                      <span className="text-[10px] text-sky-300/85 font-sans">{pRank.rank}</span>
+                    </div>
+                  );
+                })()}
 
                 {/* 5. Piety */}
                 <div className="p-2.5 flex flex-col items-center justify-center text-center">
@@ -6326,7 +7112,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                     <span>Piety</span>
                   </span>
                   <span className="text-sm font-bold text-purple-100 mt-0.5">
-                    {activeChar.piety ?? 220}
+                    {Math.round(activeChar.piety ?? 0)}
                   </span>
                   <span className="text-[10px] text-stone-400">Devotion</span>
                 </div>
@@ -6343,6 +7129,59 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                   <span className="text-[10px] text-stone-400">Stress L{activeChar.stressLevel ?? 0}</span>
                 </div>
               </div>
+
+              {/* Personal Influence, Court Status & Behavioral Archetype Breakdown */}
+              {(() => {
+                const inf = computeCharacterInfluence(activeChar, world);
+                const stMech = getStatusTraitMechanics(activeChar.statusTrait);
+                const arch = getArchetypeBehavioralProfile(activeChar.aiArchetype);
+                const factorTip = inf.factors
+                  .map((f) => `${f.label}: ${f.value >= 0 ? '+' : ''}${f.value}`)
+                  .join(' · ');
+                return (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 divide-y sm:divide-y-0 sm:divide-x divide-white/[0.07] border border-white/[0.08] rounded-lg bg-stone-900/45 text-[11px]">
+                    <div className="p-2.5 space-y-1 cursor-help" title={factorTip}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] uppercase tracking-wider font-semibold text-amber-400/90">
+                          Personal Influence
+                        </span>
+                        <span className="font-mono tabular-nums font-bold text-sky-200">
+                          {inf.score}/100 · {inf.rank}
+                        </span>
+                      </div>
+                      <div className="font-mono tabular-nums text-[10px] text-stone-300">
+                        {inf.councilVoteWeight}× Council Vote ·{' '}
+                        {inf.diplomaticLeverage >= 0 ? '+' : ''}
+                        {inf.diplomaticLeverage} Diplomacy · +{inf.schemePowerBonus} Intrigue / +{inf.schemeDefenseBonus} Guard
+                      </div>
+                      <div className="text-[10px] text-stone-400 truncate">
+                        {inf.factors
+                          .slice(0, 3)
+                          .map((f) => `${f.label} (${f.value >= 0 ? '+' : ''}${f.value})`)
+                          .join(' · ')}
+                      </div>
+                    </div>
+                    <div className="p-2.5 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] uppercase tracking-wider font-semibold text-amber-400/90">
+                          Status &amp; Disposition
+                        </span>
+                        <span className="text-[10px] font-mono text-amber-200 truncate">
+                          {stMech.traitName || arch.archetype}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-stone-300 leading-snug">
+                        {stMech.traitName ? stMech.mechanicsSummary : arch.mechanicsSummary}
+                      </div>
+                      {stMech.traitName && (
+                        <div className="text-[10px] text-stone-400 leading-snug pt-0.5 border-t border-white/[0.05]">
+                          {arch.archetype}: {arch.mechanicsSummary}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Feudal Chain of Fealty Breadcrumb */}
               <div className="p-3.5 rounded-lg bg-stone-900/50 border border-white/[0.08] space-y-2">
@@ -6519,7 +7358,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                           key={hb.id}
                           onClick={() => {
                             onSelectBurg(hb);
-                            setPanelMode('burg');
+                            handleSwitchTab('burg');
                           }}
                           className="px-2 py-0.5 rounded bg-black/40 border border-white/10 hover:border-amber-400/50 text-stone-300 hover:text-amber-200 text-[11px] cursor-pointer flex items-center gap-1 transition-colors"
                         >
@@ -6909,23 +7748,27 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                   </div>
                                   <div className="text-[11px] text-stone-400 truncate mt-0.5">
                                     {vassal.title} ·{' '}
-                                    <span
-                                      role="button"
-                                      tabIndex={0}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        if (vassal.houseName) onOpenHouse?.(vassal.houseName);
-                                      }}
-                                      onKeyDown={(e) => {
-                                        if (e.key === 'Enter' && vassal.houseName) {
+                                    {sanitizeHouseName(vassal.houseName) && vassal.isNobleHouse !== false ? (
+                                      <span
+                                        role="button"
+                                        tabIndex={0}
+                                        onClick={(e) => {
                                           e.stopPropagation();
-                                          onOpenHouse?.(vassal.houseName);
-                                        }
-                                      }}
-                                      className="text-amber-300 hover:text-amber-200 underline decoration-amber-500/40 cursor-pointer"
-                                    >
-                                      House {vassal.houseName}
-                                    </span>{' '}
+                                          onOpenHouse?.(sanitizeHouseName(vassal.houseName));
+                                        }}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') {
+                                            e.stopPropagation();
+                                            onOpenHouse?.(sanitizeHouseName(vassal.houseName));
+                                          }
+                                        }}
+                                        className="text-amber-300 hover:text-amber-200 underline decoration-amber-500/40 cursor-pointer"
+                                      >
+                                        {formatHouseDisplayName(vassal.houseName, vassal.isNobleHouse)}
+                                      </span>
+                                    ) : (
+                                      <span className="text-stone-300">{formatHouseDisplayName(vassal.houseName, vassal.isNobleHouse)}</span>
+                                    )}{' '}
                                     · <span className="font-mono tabular-nums">{vassal.treasury ?? 100}g</span>
                                   </div>
                                 </div>
@@ -6966,7 +7809,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                     <button
                       onClick={() => {
                         onSelectRealm(liege);
-                        setPanelMode('realm');
+                        handleSwitchTab('realm');
                       }}
                       className="px-2.5 py-1 rounded-md bg-stone-950/70 border border-white/[0.08] hover:border-amber-500/50 text-stone-300 hover:text-amber-300 transition-colors cursor-pointer flex items-center gap-1.5"
                     >
@@ -7015,7 +7858,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                       <strong className="text-red-300">{rival.name}</strong>
                     </button>
                   )}
-                    {liegeRuler && liegeRuler.id !== activeChar.id && (
+                  {liegeRuler && liegeRuler.id !== activeChar.id && (
                     <button
                       onClick={() => onSelectCharacter(liegeRuler)}
                       className="px-2.5 py-1 rounded-md bg-stone-950/70 border border-white/[0.08] hover:border-amber-500/50 text-stone-300 hover:text-amber-300 transition-colors cursor-pointer flex items-center gap-1.5"
@@ -7026,6 +7869,35 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                     </button>
                   )}
                 </div>
+
+                {ruler && ruler.id !== activeChar.id && (() => {
+                  const breakdown = computeOpinionBreakdown(activeChar, ruler, world);
+                  if (breakdown.factors.length === 0) return null;
+                  return (
+                    <div className="p-2 rounded-md bg-stone-950/45 border border-white/[0.06] space-y-1 text-[11px]">
+                      <div className="flex items-center justify-between text-[10px] uppercase font-semibold tracking-wider text-stone-400">
+                        <span>Opinion Ledger vs. {ruler.name}</span>
+                        <span className="font-mono tabular-nums text-stone-300">
+                          Net {breakdown.total >= 0 ? `+${breakdown.total}` : breakdown.total}
+                        </span>
+                      </div>
+                      <div className="space-y-0.5">
+                        {breakdown.factors.slice(0, 5).map((f, idx) => (
+                          <div key={idx} className="flex items-center justify-between gap-2 text-stone-300">
+                            <span className="truncate">{f.label}</span>
+                            <span
+                              className={`font-mono tabular-nums shrink-0 ${
+                                f.value > 0 ? 'text-emerald-400' : f.value < 0 ? 'text-rose-400' : 'text-stone-400'
+                              }`}
+                            >
+                              {f.value >= 0 ? `+${f.value}` : f.value}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Armorial Blazon & Feudal Herald Status */}
                 {(() => {
@@ -7213,6 +8085,17 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                       ? marriageCandidateId
                       : eligibleCandidates[0].id;
 
+                  const defaultLineage: 'Patrilineal' | 'Matrilineal' =
+                    activeChar.gender === 'female' &&
+                    (activeChar.role === 'Monarch' ||
+                      activeChar.role === 'Crown Heir' ||
+                      activeChar.role === 'Heir' ||
+                      ['Emperor', 'King', 'Duke', 'Count'].includes(activeChar.titleTier || ''))
+                      ? 'Matrilineal'
+                      : 'Patrilineal';
+                  const effectiveLineage =
+                    marriageLineageMode === 'auto' ? defaultLineage : marriageLineageMode;
+
                   return (
                     <div className="pt-2 border-t border-white/5 space-y-1.5">
                       <div className="flex items-center justify-between text-[10px] text-stone-400">
@@ -7221,11 +8104,11 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                           {world.realmLaws?.consanguinity || 'Unrestricted'} · {world.realmLaws?.foreignMarriage || 'Open Alliances'}
                         </span>
                       </div>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <select
                           value={resolvedCandId}
                           onChange={(e) => setMarriageCandidateId(e.target.value)}
-                          className="flex-1 px-2 py-1 rounded-lg bg-stone-950 border border-stone-800 text-[11px] text-stone-200"
+                          className="flex-1 min-w-[140px] px-2 py-1 rounded-lg bg-stone-950 border border-stone-800 text-[11px] text-stone-200"
                         >
                           {eligibleCandidates.slice(0, 35).map((cand) => {
                             const prospect = evaluateMarriageProspect(activeChar, cand, world);
@@ -7239,12 +8122,22 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                               : leg.isRoyalMatch
                               ? 'Royal House'
                               : 'Domestic';
+                            const hLabel = formatHouseDisplayName(cand.houseName, cand.isNobleHouse);
                             return (
                               <option key={cand.id} value={cand.id}>
-                                {cand.name} (House {cand.houseName} · {tag}) [{prospect.chanceLabel} {prospect.score >= 0 ? '+' : ''}{prospect.score}]
+                                {cand.name} ({hLabel} · {tag}) [{prospect.chanceLabel} {prospect.score >= 0 ? '+' : ''}{prospect.score}]
                               </option>
                             );
                           })}
+                        </select>
+                        <select
+                          value={effectiveLineage}
+                          onChange={(e) => setMarriageLineageMode(e.target.value as 'Patrilineal' | 'Matrilineal')}
+                          title="Choose whether children inherit the father's (Patrilineal) or mother's (Matrilineal) house and arms"
+                          className="px-2 py-1 rounded-lg bg-stone-950 border border-stone-800 text-[11px] text-amber-200 shrink-0"
+                        >
+                          <option value="Patrilineal">Patrilineal</option>
+                          <option value="Matrilineal">Matrilineal</option>
                         </select>
                         <button
                           type="button"
@@ -7253,7 +8146,9 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                             const charA = updated.characters.find((c) => c.id === activeChar.id);
                             const charB = updated.characters.find((c) => c.id === resolvedCandId);
                             if (!charA || !charB) return;
-                            const res = PlayerActionEngine.arrangeMarriage(charA, charB, updated);
+                            const res = PlayerActionEngine.arrangeMarriage(charA, charB, updated, {
+                              marriageType: effectiveLineage,
+                            });
                             onUpdateWorld(updated);
                             setNotificationMsg(res.summary);
                             setTimeout(() => setNotificationMsg(null), 4500);
@@ -7267,13 +8162,14 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                   );
                 })()}
 
-                {/* Feudal High Justice, Ducal Courts, Royal Appeals & Monarch-Only Execution */}
+                {/* Feudal High Justice, 5-Court Jurisdiction, Dual Legality & Trial Rolls */}
                 {(() => {
-                  const authorities = getJudicialAuthoritiesForSubject(activeChar, world);
+                  const authorities = getJudicialAuthoritiesForSubject(activeChar, world, selectedCrime);
                   const subjectSentences = (world.judicialSentences || []).filter(
                     (s) => s.subjectId === activeChar.id
                   );
-                  if (authorities.length === 0 && subjectSentences.length === 0) return null;
+                  const openCrimes = (activeChar.crimes || []).filter((c) => !c.resolved);
+                  if (authorities.length === 0 && subjectSentences.length === 0 && openCrimes.length === 0) return null;
 
                   const activeAuthority =
                     authorities.find((a) => a.judge.id === selectedJudgeId) || authorities[0];
@@ -7282,17 +8178,99 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                     ? selectedSentence
                     : allowedSentences[0] || 'Imprisonment';
 
+                  const activeCrimeDef = getCrimeDefinition(selectedCrime);
+                  const matchedOpenCrime = openCrimes.find(
+                    (cr) => cr.crimeId === activeCrimeDef?.id || cr.label.toLowerCase() === selectedCrime.toLowerCase()
+                  );
+                  const previewEvidence: EvidenceStrength = matchedOpenCrime?.evidenceStrength || selectedEvidence;
+                  const routedCourt = activeAuthority
+                    ? routeCrimeToCourt(activeAuthority.judge, activeChar, selectedCrime, world)
+                    : activeCrimeDef?.courtType || 'Royal';
+                  const previewLegality = activeAuthority
+                    ? evaluateExecutionLegality({
+                        judge: activeAuthority.judge,
+                        accused: activeChar,
+                        crimeRecord: matchedOpenCrime,
+                        crimeDef: activeCrimeDef,
+                        evidenceStrength: previewEvidence,
+                        sentence: effectiveSentence,
+                        courtType: routedCourt,
+                        world,
+                      })
+                    : null;
+                  const offenderTier = getCharacterSocialTier(activeChar, world);
+                  const offenderTierLabel =
+                    offenderTier === 'high_noble'
+                      ? 'High Noble'
+                      : offenderTier === 'gentry'
+                      ? 'Gentry / Knight'
+                      : offenderTier === 'civic_clergy'
+                      ? 'Civic / Clergy'
+                      : 'Commoner';
+
+                  const previewTrialMeta = activeAuthority
+                    ? computeTrialDCPreview({
+                        judge: activeAuthority.judge,
+                        accused: activeChar,
+                        crimeIdOrLabel: selectedCrime,
+                        crimeRecord: matchedOpenCrime,
+                        evidenceStrength: previewEvidence,
+                        courtType: routedCourt,
+                        world,
+                      })
+                    : null;
+
                   return (
-                    <div className="pt-2.5 border-t border-white/10 space-y-2">
-                      <div className="flex items-center justify-between">
+                    <div className="pt-2.5 border-t border-white/10 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
                         <span className="text-[11px] uppercase font-semibold tracking-wider text-amber-400/90 flex items-center gap-1.5">
                           <Scale className="w-3.5 h-3.5 text-amber-400" />
-                          <span>Feudal Court &amp; Sentencing</span>
+                          <span>5-Court Justice &amp; Sentencing</span>
                         </span>
-                        <span className="text-[10px] text-stone-400 font-mono">
-                          Execution: Monarch Only
+                        <span className="text-[10px] text-stone-400 font-mono tabular-nums">
+                          {routedCourt} Court · {offenderTierLabel}
+                          {previewTrialMeta ? ` · DC ${previewTrialMeta.trialDC}` : ''}
                         </span>
                       </div>
+                      {previewTrialMeta && (
+                        <div className="text-[10px] text-stone-400 flex items-center justify-between gap-2 tabular-nums">
+                          <span>{previewTrialMeta.crossClassTag}</span>
+                          <span>Evidence: {previewEvidence}</span>
+                        </div>
+                      )}
+
+                      {openCrimes.length > 0 && (
+                        <div className="rounded-lg bg-rose-950/20 border border-rose-500/25 p-2.5 space-y-1.5">
+                          <div className="text-[10px] uppercase tracking-wider font-semibold text-rose-300">
+                            Active Indicted Crimes ({openCrimes.length})
+                          </div>
+                          <div className="divide-y divide-white/[0.06]">
+                            {openCrimes.slice(0, 4).map((cr, idx) => {
+                              const crLabel = cr.label || cr.crimeType || 'Offense';
+                              return (
+                                <button
+                                  key={cr.id || `${crLabel}_${idx}`}
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedCrime(crLabel);
+                                    if (cr.evidenceStrength && typeof cr.evidenceStrength === 'string') {
+                                      setSelectedEvidence(cr.evidenceStrength);
+                                    }
+                                  }}
+                                  className="w-full py-1.5 first:pt-0 last:pb-0 flex items-center justify-between text-left text-[11px] hover:text-amber-200 transition-colors cursor-pointer"
+                                >
+                                  <span className="font-medium text-stone-100 truncate">
+                                    {crLabel}
+                                  </span>
+                                  <span className="text-[10px] text-stone-400 font-mono tabular-nums shrink-0 ml-2">
+                                    {typeof cr.evidenceStrength === 'string' ? cr.evidenceStrength : 'Circumstantial'} · Sev {cr.gravity ?? 5}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
 
                       {activeChar.isAlive && activeAuthority && (
                         <div className="p-2.5 rounded-lg bg-black/35 border border-white/[0.07] space-y-2">
@@ -7312,22 +8290,55 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                               </select>
                             </div>
                             <div>
-                              <label className="text-[10px] text-stone-400 block mb-0.5">Charge / Crime</label>
+                              <label className="text-[10px] text-stone-400 block mb-0.5">Charge (55-Crime Law)</label>
                               <select
                                 value={selectedCrime}
                                 onChange={(e) => setSelectedCrime(e.target.value)}
                                 className="w-full px-2 py-1 rounded bg-stone-950 border border-stone-800 text-[11px] text-stone-200"
                               >
-                                {SENTENCING_CRIMES.map((cr) => (
-                                  <option key={cr} value={cr}>{cr}</option>
+                                {CRIME_CATALOG.map((def) => (
+                                  <option key={def.id} value={def.label}>
+                                    {def.label} (Sev {def.gravity})
+                                  </option>
                                 ))}
+                                {!CRIME_CATALOG.some((d) => d.label === selectedCrime) && (
+                                  <option value={selectedCrime}>{selectedCrime}</option>
+                                )}
                               </select>
                             </div>
                           </div>
 
                           <div className="grid grid-cols-2 gap-1.5">
                             <div>
-                              <label className="text-[10px] text-stone-400 block mb-0.5">Sentence</label>
+                              <label className="text-[10px] text-stone-400 block mb-0.5">Evidence Strength</label>
+                              <select
+                                value={previewEvidence}
+                                onChange={(e) => setSelectedEvidence(e.target.value as EvidenceStrength)}
+                                className="w-full px-2 py-1 rounded bg-stone-950 border border-stone-800 text-[11px] text-stone-200"
+                              >
+                                <option value="Proven">Proven (Lawful Capital)</option>
+                                <option value="Circumstantial">Circumstantial</option>
+                                <option value="Rumored">Rumored (+Tyranny on Death)</option>
+                                <option value="Fabricated">Fabricated (Frame / Perjury Risk)</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="text-[10px] text-stone-400 block mb-0.5">Trial Mode</label>
+                              <select
+                                value={selectedOrdeal}
+                                onChange={(e) => setSelectedOrdeal(e.target.value as 'none' | 'combat' | 'ordeal')}
+                                className="w-full px-2 py-1 rounded bg-stone-950 border border-stone-800 text-[11px] text-stone-200"
+                              >
+                                <option value="none">2d10 Bench Trial</option>
+                                <option value="combat">Trial by Combat (Nobles)</option>
+                                <option value="ordeal">Trial by Ordeal (Church)</option>
+                              </select>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <div>
+                              <label className="text-[10px] text-stone-400 block mb-0.5">Direct Decree</label>
                               <select
                                 value={effectiveSentence}
                                 onChange={(e) => setSelectedSentence(e.target.value as JudicialSentenceType)}
@@ -7366,6 +8377,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                       subject: subjObj,
                                       sentence: effectiveSentence,
                                       crime: selectedCrime,
+                                      evidenceStrength: previewEvidence,
                                       world: updated,
                                       executionMethod: selectedExecutionMethod,
                                       onKillCharacter: killCharacter,
@@ -7376,7 +8388,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                   }}
                                   className="w-full px-2.5 py-1 rounded bg-amber-700 hover:bg-amber-600 text-white text-[10px] font-semibold cursor-pointer"
                                 >
-                                  Pass {activeAuthority.auth.judgeTier} Sentence
+                                  Pass {activeAuthority.auth.judgeTier} Decree
                                 </button>
                               </div>
                             )}
@@ -7395,6 +8407,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                   subject: subjObj,
                                   sentence: 'Execution',
                                   crime: selectedCrime,
+                                  evidenceStrength: previewEvidence,
                                   world: updated,
                                   executionMethod: selectedExecutionMethod,
                                   onKillCharacter: killCharacter,
@@ -7405,8 +8418,47 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                               }}
                               className="w-full py-1.5 rounded bg-red-800 hover:bg-red-700 border border-red-500/60 text-white text-[11px] font-semibold uppercase tracking-wider cursor-pointer"
                             >
-                              Order Royal Execution ({selectedExecutionMethod})
+                              Order Execution ({selectedExecutionMethod})
                             </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const updated = cloneWorldState(world);
+                              const judgeObj = updated.characters.find((c) => c.id === activeAuthority.judge.id);
+                              const subjObj = updated.characters.find((c) => c.id === activeChar.id);
+                              if (!judgeObj || !subjObj) return;
+                              const res = adjudicateTrialWithTraitsAndDice({
+                                judge: judgeObj,
+                                accused: subjObj,
+                                crimeIdOrLabel: selectedCrime,
+                                evidenceStrength: previewEvidence,
+                                requestOrdeal: selectedOrdeal,
+                                world: updated,
+                                onKillCharacter: killCharacter,
+                              });
+                              onUpdateWorld(updated);
+                              setNotificationMsg(res.summary);
+                              setTimeout(() => setNotificationMsg(null), 6000);
+                            }}
+                            className="w-full py-1.5 rounded bg-stone-800 hover:bg-stone-700 border border-amber-500/40 text-amber-200 text-[11px] font-semibold cursor-pointer"
+                          >
+                            Let Court &amp; 2d10 Dice Decide ({routedCourt} Trial)
+                          </button>
+
+                          {previewLegality && (
+                            <div
+                              className={`text-[10px] leading-snug pt-0.5 tabular-nums ${
+                                previewLegality.verdict === 'Lawful'
+                                  ? 'text-emerald-300/90'
+                                  : previewLegality.verdict === 'Tyrannical'
+                                  ? 'text-rose-300'
+                                  : 'text-amber-300'
+                              }`}
+                            >
+                              {previewLegality.verdict} · Tyranny {previewLegality.tyrannyDelta > 0 ? `+${previewLegality.tyrannyDelta}` : '0'} · Unrest {previewLegality.unrestDelta > 0 ? `+${previewLegality.unrestDelta}` : '0'} — {previewLegality.reason}
+                            </div>
                           )}
 
                           <div className="text-[10px] text-stone-400 italic">
@@ -7439,9 +8491,13 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                   {rec.status}
                                 </span>
                               </div>
-                              <div className="text-[10px] text-stone-400">
-                                Year {rec.year} · {rec.judgeTier} {rec.judgeName} · Charge: {rec.crime}
+                              <div className="text-[10px] text-stone-400 tabular-nums">
+                                Year {rec.year} · {rec.courtType || rec.judgeTier} ({rec.judgeName}) · {rec.evidenceStrength || 'Proven'} {rec.crime}
+                                {rec.legalityVerdict ? ` · ${rec.legalityVerdict}` : ''}
                               </div>
+                              {rec.rollSummary && (
+                                <div className="text-[10px] text-stone-500 font-mono">{rec.rollSummary}</div>
+                              )}
                               {rec.appealResolutionNote && (
                                 <div className="text-[10px] text-amber-200/90 italic">{rec.appealResolutionNote}</div>
                               )}
@@ -7457,9 +8513,28 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                                   }}
                                   className="mt-1 w-full py-1 rounded bg-sky-800 hover:bg-sky-700 text-white text-[10px] font-semibold cursor-pointer"
                                 >
-                                  Appeal Ducal Verdict to the King (Dice Roll)
+                                  Appeal {rec.judgeTier} Verdict to the King (Dice Roll)
                                 </button>
                               )}
+                              {rec.judgeTier !== 'Monarch' &&
+                                rec.status === 'Enforced' &&
+                                !rec.canAppealToKing &&
+                                rec.sentence !== 'Execution' &&
+                                rec.sentence !== 'Acquittal' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const updated = cloneWorldState(world);
+                                      const res = fileJudicialAppeal(rec.id, updated);
+                                      onUpdateWorld(updated);
+                                      setNotificationMsg(res.summary);
+                                      setTimeout(() => setNotificationMsg(null), 5000);
+                                    }}
+                                    className="mt-1 w-full py-1 rounded bg-stone-800 hover:bg-stone-700 border border-sky-500/40 text-sky-200 text-[10px] font-semibold cursor-pointer"
+                                  >
+                                    Petition Royal Appeal to the Crown
+                                  </button>
+                                )}
                             </div>
                           ))}
                         </div>
@@ -7538,68 +8613,191 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
               </div>
 
               {/* Psychological Drivers & Strategic Persona */}
-              <div className="p-3.5 rounded-lg bg-stone-900/50 border border-white/[0.08] space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] uppercase font-semibold tracking-wider text-amber-400/90 flex items-center gap-1.5">
-                    <BookOpen className="w-3.5 h-3.5 text-amber-400" />
-                    <span>Psychological Drivers & Persona</span>
-                  </span>
-                  <span className="text-[11px] font-semibold text-amber-300">
-                    {activeChar.aiArchetype || 'Honorable Paragon'}
-                  </span>
-                </div>
+              {(() => {
+                const persona = getPersonalityProfile(activeChar);
+                const moodPreview =
+                  activeChar.activeThoughts && activeChar.activeThoughts.length > 0
+                    ? activeChar.activeThoughts
+                    : refreshCharacterMoodAndStress(
+                        { ...activeChar },
+                        world,
+                        { applyStressShift: false, triggerInspirations: false }
+                      );
+                const stressVal = Math.max(0, Math.min(300, Math.round(activeChar.stress ?? 0)));
+                const stressPct = Math.round((stressVal / 300) * 100);
+                const stressTone =
+                  stressVal >= 200
+                    ? 'bg-rose-500 text-rose-300'
+                    : stressVal >= 100
+                    ? 'bg-amber-500 text-amber-300'
+                    : 'bg-emerald-500 text-emerald-300';
+                const grudges = activeChar.grudges || [];
+                const secrets = activeChar.knownSecrets || [];
+                const hooks = activeChar.hooksHeld || [];
+                return (
+                  <div className="p-3.5 rounded-lg bg-stone-900/50 border border-white/[0.08] space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] uppercase font-semibold tracking-wider text-amber-400/90 flex items-center gap-1.5">
+                        <BookOpen className="w-3.5 h-3.5 text-amber-400" />
+                        <span>Psychological Drivers &amp; Persona</span>
+                      </span>
+                      <span className="text-[11px] font-semibold text-amber-300 truncate">
+                        {persona.headline}
+                      </span>
+                    </div>
 
-                <div className="divide-y divide-white/[0.06] border border-white/[0.07] rounded-md bg-stone-950/45 text-xs">
-                  {activeChar.ambition && (
-                    <div className="p-2.5 flex items-start gap-2">
-                      <Flag className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
-                      <div>
-                        <span className="text-[10px] text-stone-400 font-semibold uppercase block">Ambition</span>
-                        <span className="text-stone-200">{activeChar.ambition}</span>
+                    <div className="px-2.5 py-2 rounded-md bg-stone-950/45 border border-white/[0.06] space-y-1 text-xs">
+                      <div className="text-[11px] text-stone-300">{persona.quirk}</div>
+                      <div className="text-[11px] text-amber-200/80 italic font-serif">
+                        “{persona.voiceQuote}”
                       </div>
                     </div>
-                  )}
 
-                  {activeChar.tragicFlaw && (
-                    <div className="p-2.5 flex items-start gap-2">
-                      <Zap className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
-                      <div>
-                        <span className="text-[10px] text-stone-400 font-semibold uppercase block">Tragic Flaw</span>
-                        <span className="text-stone-200">{activeChar.tragicFlaw}</span>
-                      </div>
+                    <div className="divide-y divide-white/[0.06] border border-white/[0.07] rounded-md bg-stone-950/45 text-xs">
+                      {activeChar.ambition && (
+                        <div className="p-2.5 flex items-start gap-2">
+                          <Flag className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                          <div>
+                            <span className="text-[10px] text-stone-400 font-semibold uppercase block">Ambition</span>
+                            <span className="text-stone-200">{activeChar.ambition}</span>
+                          </div>
+                        </div>
+                      )}
+
+                      {activeChar.tragicFlaw && (
+                        <div className="p-2.5 flex items-start gap-2">
+                          <Zap className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                          <div>
+                            <span className="text-[10px] text-stone-400 font-semibold uppercase block">Tragic Flaw</span>
+                            <span className="text-stone-200">{activeChar.tragicFlaw}</span>
+                          </div>
+                        </div>
+                      )}
+
+                      {activeChar.sacredOath && (
+                        <div className="p-2.5 flex items-start gap-2">
+                          <Scroll className="w-3.5 h-3.5 text-sky-400 shrink-0 mt-0.5" />
+                          <div>
+                            <span className="text-[10px] text-stone-400 font-semibold uppercase block">Sacred Oath</span>
+                            <span className="text-stone-200">{activeChar.sacredOath}</span>
+                          </div>
+                        </div>
+                      )}
+
+                      {activeChar.darkSecret && activeChar.darkSecret !== 'None' && (
+                        <div className="p-2.5 bg-red-950/25 flex items-start gap-2">
+                          <Eye className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" />
+                          <div>
+                            <span className="text-[10px] text-red-400 font-semibold uppercase block">
+                              Dark Secret {activeChar.darkSecretRevealed ? '· Exposed' : '· Hidden'}
+                            </span>
+                            <span className="text-red-200 italic">{activeChar.darkSecret}</span>
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  )}
 
-                  {activeChar.sacredOath && (
-                    <div className="p-2.5 flex items-start gap-2">
-                      <Scroll className="w-3.5 h-3.5 text-sky-400 shrink-0 mt-0.5" />
-                      <div>
-                        <span className="text-[10px] text-stone-400 font-semibold uppercase block">Sacred Oath</span>
-                        <span className="text-stone-200">{activeChar.sacredOath}</span>
+                    {/* Stress, Active MoodThoughts, Coping, Grudges, Secrets & Hooks */}
+                    <div className="border border-white/[0.07] rounded-md bg-stone-950/50 divide-y divide-white/[0.06] text-xs">
+                      <div className="p-2.5 space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-stone-300 font-medium">
+                            Mental Strain{activeChar.psychState && activeChar.psychState !== 'Normal' ? ` · ${activeChar.psychState}` : ''}
+                            {activeChar.stressCopingMechanism ? ` · Coping: ${activeChar.stressCopingMechanism}` : ''}
+                          </span>
+                          <span className="font-mono tabular-nums font-semibold text-amber-200">
+                            {stressVal}/300 (L{activeChar.stressLevel ?? 0})
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 rounded-full bg-stone-900 overflow-hidden">
+                          <div
+                            className={`h-full transition-all ${stressTone.split(' ')[0]}`}
+                            style={{ width: `${stressPct}%` }}
+                          />
+                        </div>
+                        {moodPreview.length > 0 && (
+                          <div className="pt-1.5 space-y-0.5 text-[11px]">
+                            {[...moodPreview]
+                              .sort((a, b) => Math.abs(b.stressDelta) - Math.abs(a.stressDelta))
+                              .slice(0, 6)
+                              .map((t) => (
+                                <div key={t.id} className="flex items-center justify-between gap-2 text-stone-300">
+                                  <span className="truncate" title={t.source ? `${t.label} (${t.source})` : t.label}>
+                                    {t.label}
+                                  </span>
+                                  <span
+                                    className={`font-mono tabular-nums shrink-0 ${
+                                      t.stressDelta > 0 ? 'text-rose-400' : 'text-emerald-400'
+                                    }`}
+                                  >
+                                    {t.stressDelta > 0 ? `+${t.stressDelta}` : t.stressDelta} Stress
+                                  </span>
+                                </div>
+                              ))}
+                          </div>
+                        )}
                       </div>
-                    </div>
-                  )}
 
-                  {activeChar.darkSecret && (
-                    <div className="p-2.5 bg-red-950/25 flex items-start gap-2">
-                      <Eye className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" />
-                      <div>
-                        <span className="text-[10px] text-red-400 font-semibold uppercase block">Dark Secret</span>
-                        <span className="text-red-200 italic">{activeChar.darkSecret}</span>
-                      </div>
+                      {(grudges.length > 0 || secrets.length > 0 || hooks.length > 0) && (
+                        <div className="p-2.5 space-y-2 text-[11px]">
+                          {grudges.length > 0 && (
+                            <div className="space-y-0.5">
+                              <span className="text-[10px] uppercase font-semibold tracking-wider text-rose-400 block">
+                                Active Grudges ({grudges.length})
+                              </span>
+                              <div className="space-y-0.5">
+                                {grudges.slice(0, 4).map((g, i) => (
+                                  <div key={i} className="flex items-center justify-between gap-2 text-stone-300">
+                                    <span className="truncate">{g.reason}</span>
+                                    <span className="font-mono tabular-nums text-rose-400 shrink-0">
+                                      {g.value} · {g.months}m
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                          {secrets.length > 0 && (
+                            <div className="space-y-0.5">
+                              <span className="text-[10px] uppercase font-semibold tracking-wider text-amber-400 block">
+                                Whispered Secrets ({secrets.length})
+                              </span>
+                              <div className="space-y-0.5 text-stone-300">
+                                {secrets.slice(0, 3).map((s, i) => (
+                                  <div key={i} className="truncate italic">· {s}</div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                          {hooks.length > 0 && (
+                            <div className="space-y-0.5">
+                              <span className="text-[10px] uppercase font-semibold tracking-wider text-sky-400 block">
+                                Hooks Held ({hooks.length})
+                              </span>
+                              <div className="space-y-0.5 text-stone-300">
+                                {hooks.slice(0, 3).map((h, i) => (
+                                  <div key={i} className="flex items-center justify-between gap-2">
+                                    <span className="truncate">{h.targetName}: {h.reason}</span>
+                                    <span className="font-mono text-[10px] text-sky-300 shrink-0">{h.type}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
-                  )}
-                </div>
-              </div>
+                  </div>
+                );
+              })()}
 
-              {/* Six Attributes Meaning & Gameplay Impact Matrix */}
               <div className="p-3.5 rounded-lg bg-stone-900/50 border border-white/[0.08] space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] uppercase font-semibold tracking-wider text-amber-400/90">
-                    Six Attributes &amp; Gameplay Impact
+                    Six Attributes &amp; Passions
                   </span>
                   <span className="text-[10px] font-mono text-stone-400">
-                    Hover for role
+                    🔥 Minor · 🔥🔥 Major
                   </span>
                 </div>
                 <div className="grid grid-cols-3 border border-white/[0.07] rounded-md bg-stone-950/45 divide-x divide-y divide-white/[0.07]">
@@ -7614,14 +8812,24 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                     ] as const
                   ).map(({ key, val }) => {
                     const def = SIX_ATTRIBUTES_GUIDE[key];
+                    const passionTier = activeChar.skillPassions?.[key] || 0;
+                    const passionFlames = passionTier === 2 ? '🔥🔥' : passionTier === 1 ? '🔥' : '';
+                    const passionHint =
+                      passionTier === 2
+                        ? ' · Major Passion (2.5× youth growth, -15 Stress in office)'
+                        : passionTier === 1
+                        ? ' · Minor Passion (1.75× youth growth, -15 Stress in office)'
+                        : '';
                     return (
                       <div
                         key={key}
-                        title={`${def.label}: ${def.meaning} — ${def.gameplayImpact}`}
+                        title={`${def.label}: ${def.meaning} — ${def.gameplayImpact}${passionHint}`}
                         className="p-2 hover:bg-stone-800/40 transition-colors cursor-help"
                       >
                         <div className="flex items-center justify-between">
-                          <span className="text-[10px] uppercase font-semibold text-stone-400">{def.short}</span>
+                          <span className="text-[10px] uppercase font-semibold text-stone-400">
+                            {def.short} {passionFlames}
+                          </span>
                           <span className="text-xs font-mono font-bold tabular-nums text-amber-300">{val}</span>
                         </div>
                         <div className="text-[10px] text-stone-400 truncate mt-0.5">{def.label}</div>
@@ -7782,8 +8990,8 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                   </span>
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  {Array.from(
-                    new Set([
+                  {(() => {
+                    const rawList = [
                       ...(activeChar.personalityTraits || []),
                       ...(activeChar.congenitalTraits || []),
                       ...(activeChar.physicalHealthTraits || []),
@@ -7792,23 +9000,55 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                       ...(activeChar.lifestyleTraits || []),
                       ...(activeChar.commanderTraits || []),
                       ...(activeChar.statusTrait ? [activeChar.statusTrait] : []),
-                    ])
-                  ).map((traitId: string, idx) => {
+                      ...(activeChar.v17Traits || []),
+                    ];
+                    const aliasToCanonical: Record<string, string> = {
+                      Blessed_Blood: 'Pure-Blooded',
+                      Legitimized_Bastard: 'Legitimated Bastard',
+                      Bastard: 'Disinherited Bastard',
+                      Wounded: 'Severely Injured',
+                      Maimed: 'Brutally Maimed',
+                      Blinded: 'Blind',
+                      Depressed: 'Melancholic',
+                    };
+                    const seenLower = new Set<string>();
+                    const deduped: string[] = [];
+                    for (const raw of rawList) {
+                      if (!raw) continue;
+                      const normalized = aliasToCanonical[raw] || raw;
+                      const key = normalized.toLowerCase();
+                      if (!seenLower.has(key)) {
+                        seenLower.add(key);
+                        deduped.push(normalized);
+                      }
+                    }
+                    return deduped;
+                  })().map((traitId: string, idx) => {
                     const traitDef = CHARACTER_TRAITS.find(
                       (t) => t.id === traitId || t.name.toLowerCase() === traitId.toLowerCase()
                     );
-                    const visual = getTraitVisual(traitId, traitDef?.category || 'personality');
+                    const v17Def = getV17Trait(traitId);
+                    const categoryFallback =
+                      v17Def?.category === 'COMMANDER'
+                        ? 'commander'
+                        : v17Def?.category === 'PHYSICAL'
+                        ? 'health'
+                        : v17Def?.category === 'LEGAL'
+                        ? 'status'
+                        : 'personality';
+                    const visual = getTraitVisual(traitId, traitDef?.category || categoryFallback);
                     const isPregnantTrait = traitId.toLowerCase() === 'pregnant';
                     const pregMonths = activeChar.monthsPregnant;
                     const displayName =
                       isPregnantTrait && pregMonths !== undefined && pregMonths >= 0
                         ? `Pregnant (${Math.min(9, pregMonths)}/9 mo)`
-                        : traitDef?.name || traitId;
+                        : (traitDef?.name || v17Def?.name || traitId).replace(/_/g, ' ');
+                    const tooltipDesc = traitDef?.description || v17Def?.description || 'Feudal trait modifier';
 
                     return (
                       <div
                         key={`${traitId}_${idx}`}
-                        title={`${displayName}: ${traitDef?.description || 'Feudal trait modifier'}`}
+                        title={`${displayName}: ${tooltipDesc}`}
                         className={`px-3 py-1.5 rounded-lg border flex items-center gap-2 cursor-help ${visual.badgeBg} ${visual.borderColor}`}
                       >
                         <span className="text-sm shrink-0">{visual.icon}</span>
@@ -7829,6 +9069,14 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                               {traitDef.learningMod ? `LRN ${traitDef.learningMod > 0 ? `+${traitDef.learningMod}` : traitDef.learningMod} ` : ''}
                               {traitDef.prowessMod ? `PRW ${traitDef.prowessMod > 0 ? `+${traitDef.prowessMod}` : traitDef.prowessMod}` : ''}
                             </div>
+                          ) : v17Def?.stats ? (
+                            <div className="text-[10px] font-mono tabular-nums text-stone-400 mt-0.5 leading-none">
+                              {v17Def.stats.MARTIAL ? `MAR ${v17Def.stats.MARTIAL > 0 ? '+' : ''}${Math.round(v17Def.stats.MARTIAL * 10)} ` : ''}
+                              {v17Def.stats.STEWARDSHIP ? `STE ${v17Def.stats.STEWARDSHIP > 0 ? '+' : ''}${Math.round(v17Def.stats.STEWARDSHIP * 10)} ` : ''}
+                              {v17Def.stats.INTRIGUE ? `INT ${v17Def.stats.INTRIGUE > 0 ? '+' : ''}${Math.round(v17Def.stats.INTRIGUE * 10)} ` : ''}
+                              {v17Def.stats.DIPLOMACY ? `DIP ${v17Def.stats.DIPLOMACY > 0 ? '+' : ''}${Math.round(v17Def.stats.DIPLOMACY * 10)} ` : ''}
+                              {v17Def.stats.LEARNING ? `LRN ${v17Def.stats.LEARNING > 0 ? '+' : ''}${Math.round(v17Def.stats.LEARNING * 10)}` : ''}
+                            </div>
                           ) : null}
                         </div>
                       </div>
@@ -7836,6 +9084,39 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                   })}
                 </div>
               </div>
+
+              {/* Living Character Memories */}
+              {activeChar.memories && activeChar.memories.length > 0 && (
+                <div className="space-y-2 pt-2 border-t border-white/10">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] uppercase font-bold tracking-wider text-amber-400/90 flex items-center gap-1.5">
+                      <BookOpen className="w-3.5 h-3.5 text-amber-500" />
+                      <span>Personal Memories ({activeChar.memories.length})</span>
+                    </span>
+                  </div>
+                  <div className="divide-y divide-white/[0.06] border border-white/[0.07] rounded-md bg-stone-950/45 text-[11px]">
+                    {activeChar.memories.slice(0, 6).map((mem) => (
+                      <div key={mem.id} className="p-2 flex items-start justify-between gap-2" title={mem.detail}>
+                        <div className="min-w-0">
+                          <span className="font-mono text-[10px] text-amber-300 mr-1.5 tabular-nums">
+                            [{mem.year}]
+                          </span>
+                          <span className="text-stone-200">{mem.detail || mem.label}</span>
+                        </div>
+                        {typeof mem.opinionDelta === 'number' && mem.opinionDelta !== 0 && (
+                          <span
+                            className={`font-mono tabular-nums text-[10px] shrink-0 ${
+                              mem.opinionDelta > 0 ? 'text-emerald-400' : 'text-rose-400'
+                            }`}
+                          >
+                            {mem.opinionDelta > 0 ? `+${mem.opinionDelta}` : mem.opinionDelta} Op
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* Vertical Life Chronicle */}
               <div className="space-y-3 pt-2 border-t border-white/10">
@@ -7866,13 +9147,17 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                         <div className="font-mono text-[10px] text-amber-400">Anno {fixedBirthYear}</div>
                         <div className="text-stone-300 font-medium mt-0.5">
                           Born into{' '}
-                          <button
-                            type="button"
-                            onClick={() => activeChar.houseName && onOpenHouse?.(activeChar.houseName)}
-                            className="text-amber-300 hover:text-amber-200 underline decoration-amber-500/40 cursor-pointer"
-                          >
-                            House {activeChar.houseName || 'Sovereign'}
-                          </button>
+                          {sanitizeHouseName(activeChar.houseName) && activeChar.isNobleHouse !== false ? (
+                            <button
+                              type="button"
+                              onClick={() => onOpenHouse?.(sanitizeHouseName(activeChar.houseName))}
+                              className="text-amber-300 hover:text-amber-200 underline decoration-amber-500/40 cursor-pointer"
+                            >
+                              {formatHouseDisplayName(activeChar.houseName, activeChar.isNobleHouse)}
+                            </button>
+                          ) : (
+                            <span className="text-stone-200">a Commoner family</span>
+                          )}
                         </div>
                       </div>
 
@@ -7980,8 +9265,10 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
         )}
 
       {/* Royal Settlement Charter Founding Modal */}
-      {isCharterModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
+      {isCharterModalOpen &&
+        (() => {
+          const charterModal = (
+            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
           <motion.div
             initial={{ scale: 0.95, opacity: 0 }}
             animate={{ scale: 1, opacity: 1 }}
@@ -8085,7 +9372,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
                     [
                       'Market Town',
                       'Border Fortress',
-                      'Chartered City',
+                      'Royal Metropolis',
                       'Trade Port',
                       'Farming Village',
                     ] as Burg['type'][]
@@ -8199,7 +9486,9 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
             </div>
           </motion.div>
         </div>
-      )}
+          );
+          return typeof document !== 'undefined' ? createPortal(charterModal, document.body) : charterModal;
+        })()}
 
       {negotiatingWar && (
         <WarRoomModal
@@ -8243,6 +9532,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
           world={world}
           burg={burg}
           onUpdateWorld={onUpdateWorld}
+          onOpenHeraldryStudio={isBuilderMode ? onOpenHeraldryStudio : undefined}
           onNotify={(msg: string) => {
             setNotificationMsg(msg);
             setTimeout(() => setNotificationMsg(null), 4000);
@@ -8251,4 +9541,4 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = ({
       )}
     </>
   );
-};
+});

@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { WorldState, Character } from '../types/world';
 import {
   LifestylePerksEngine,
@@ -74,7 +75,7 @@ export const LifestylePerksModal: React.FC<LifestylePerksModalProps> = ({
 
   const branchPerks = LIFESTYLE_PERKS.filter((p) => p.branch === branch);
 
-  return (
+  const modalNode = (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 select-none">
       <div className="w-full max-w-2xl max-h-[86vh] flex flex-col bg-stone-950 border border-stone-800 rounded-xl shadow-2xl overflow-hidden text-stone-100">
         {/* Header */}
@@ -250,4 +251,6 @@ export const LifestylePerksModal: React.FC<LifestylePerksModalProps> = ({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
 };

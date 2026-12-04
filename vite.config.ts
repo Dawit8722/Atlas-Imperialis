@@ -3,10 +3,20 @@ import react from '@vitejs/plugin-react';
 import path from 'path';
 import {defineConfig} from 'vite';
 
+const stripAdultPlugins = {
+  name: 'strip-adult-plugins',
+  load(id: string) {
+    if (process.env.VITE_STRIP_ADULT === 'true' && id.includes('matureVicePlugin')) {
+      return 'export default null;';
+    }
+    return null;
+  },
+};
+
 export default defineConfig(({ command }) => {
   return {
     base: command === 'build' ? './' : '/',
-    plugins: [react(), tailwindcss()],
+    plugins: [react(), tailwindcss(), stripAdultPlugins],
     resolve: {
       alias: {
         '@': path.resolve(__dirname, 'src'),

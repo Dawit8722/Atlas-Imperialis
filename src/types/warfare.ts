@@ -56,13 +56,224 @@ export function getRegimentDisplayName(regiment: Regiment): string {
 // 2. MARCHING ARMIES & COMMAND
 // ============================================================================
 
+export type BattleTacticKey =
+  | 'standard_line'
+  | 'shieldwall'
+  | 'schiltron_hedgehog'
+  | 'tercio_pike_and_shot'
+  | 'testudo_tortoise'
+  | 'vanguard_shock'
+  | 'boars_snout_wedge'
+  | 'echelon_refused_flank'
+  | 'cavalry_envelopment'
+  | 'couched_lance_charge'
+  | 'cantabrian_circle'
+  | 'feigned_retreat'
+  | 'interlocking_crossfire'
+  | 'caracole_and_skirmish'
+  | 'ambush_skirmish'
+  | 'wagenburg_tabor'
+  | 'fabian_attrition';
+
 export type BattleTactic =
   | 'Standard Line'
   | 'Shieldwall'
-  | 'Cavalry Envelopment'
-  | 'Ambush & Skirmish'
+  | 'Schiltron Hedgehog'
+  | 'Tercio Pike & Shot'
+  | 'Testudo Tortoise'
   | 'Vanguard Shock'
+  | "Boar's Snout Wedge"
+  | 'Echelon / Refused Flank'
+  | 'Cavalry Envelopment'
+  | 'Couched Lance Charge'
+  | 'Cantabrian Circle'
+  | 'Feigned Retreat'
+  | 'Interlocking Crossfire'
+  | 'Caracole & Skirmish'
+  | 'Ambush & Skirmish'
+  | 'Wagenburg Tabor'
   | 'Fabian Attrition';
+
+export type FormationCategory = 'Infantry' | 'Cavalry' | 'Missile' | 'Asymmetric';
+
+export type BattleTerrainKey =
+  | 'mountain_pass'
+  | 'dense_forest'
+  | 'rugged_hills'
+  | 'plains_steppe'
+  | 'river_crossing';
+
+export type BattleWeatherCondition =
+  | 'clear'
+  | 'rain_storm'
+  | 'mud'
+  | 'fog'
+  | 'blizzard';
+
+export type BattleWindDirection =
+  | 'neutral'
+  | 'attacker_tailwind'
+  | 'defender_tailwind';
+
+export interface BattlefieldEnvironment {
+  terrain: TerrainType;
+  terrainKey: BattleTerrainKey;
+  weather: BattleWeatherCondition;
+  weatherLabel: string;
+  wind: BattleWindDirection;
+  windLabel: string;
+  frontageCap: number;
+  attackerEffectiveFrontage: number;
+  defenderEffectiveFrontage: number;
+  hasRiverCrossing: boolean;
+}
+
+export interface FormationDoctrine {
+  key: BattleTacticKey;
+  id: BattleTactic;
+  label: string;
+  glyph: string;
+  category: FormationCategory;
+  shortDesc: string;
+  prerequisiteLabel: string;
+  favoredTerrains: BattleTerrainKey[];
+  forbiddenTerrains: BattleTerrainKey[];
+  favoredWeather: BattleWeatherCondition[];
+  forbiddenWeather: BattleWeatherCondition[];
+  skirmishDiceMod: number;
+  shockDiceMod: number;
+  pursuitDiceMod: number;
+  atkMult: number;
+  defMult: number;
+  casualtyDealtMod: number;
+  casualtyTakenMod: number;
+  retreatRetention: number;
+  counters: BattleTactic[];
+  counteredBy: BattleTactic[];
+  enablesFeignedRetreat?: boolean;
+  immuneToCavalry?: boolean;
+  immuneToHeadwind?: boolean;
+  halvesRainPenalty?: boolean;
+  minMartial?: number;
+  minIntrigue?: number;
+  minRatio?: {
+    infantryOrSpear?: number;
+    spear?: number;
+    cavalry?: number;
+    ranged?: number;
+    infantryOrCavalry?: number;
+  };
+}
+
+export interface CommanderTraitWarfareRules {
+  traitName: string;
+  aliases: string[];
+  roleSummary: string;
+  skirmishBonus: number;
+  shockBonus: number;
+  pursuitBonus: number;
+  defenseBonus: number;
+  marchSpeedMult: number;
+  supplyConsumptionMult: number;
+  outOfSupplyGraceBonusMonths: number;
+  siegeSpeedBonus: number;
+  negatesRiverPenalty?: boolean;
+  negatesRiverDrowning?: boolean;
+  negatesBlizzardPenalty?: boolean;
+  forestAmbushBonus?: number;
+  mountainFrontageBonus?: number;
+  desertSpeedBonus?: number;
+  enablesFeignedRetreat?: boolean;
+}
+
+export interface HealthCombatEffects {
+  prowessPenalty: number;
+  skirmishPenalty: number;
+  dreadBonus: number;
+  marchSpeedMult: number;
+  duelDisabled: boolean;
+  doubleFatigue: boolean;
+  weatherCollapseRisk: number;
+  commandLocked: boolean;
+  labels: string[];
+}
+
+export interface CommanderWarfareProfile {
+  commanderId?: string;
+  commanderName: string;
+  delegatedFromName?: string;
+  martial: number;
+  prowess: number;
+  stewardship: number;
+  intrigue: number;
+  learning: number;
+  diplomacy: number;
+  tacticalDiceBonus: number;
+  frontageExpansionPct: number;
+  duelDiceBonus: number;
+  moraleResilienceBonus: number;
+  deathInjuryRiskMult: number;
+  supplyReductionPct: number;
+  outOfSupplyGraceMonths: number;
+  equipmentWearMult: number;
+  ambushDetectBonus: number;
+  counterAmbushPct: number;
+  siegeSpeedBonus: number;
+  triageRecoveryPct: number;
+  knownEnemyPredictBonus: number;
+  coalitionCohesionBonus: number;
+  chivalricSurrenderBonusPct: number;
+  doctrines: CommanderTraitWarfareRules[];
+  behaviorTraits: string[];
+  healthEffects: HealthCombatEffects;
+  unlockedFormations: BattleTactic[];
+  recommendedFormations: { tactic: BattleTactic; score: number; reason: string }[];
+  triggersThreeDaysPlunder: boolean;
+  sparesKeepOnSurrender: boolean;
+  forageStressPenalty: number;
+  recklessDuelAndPursuit: boolean;
+  mastersFabianAndStarvation: boolean;
+  skimsReparationsPct: number;
+}
+
+export interface CommanderDuelReport {
+  occurred: boolean;
+  attackerChampionName: string;
+  defenderChampionName: string;
+  attackerProwess: number;
+  defenderProwess: number;
+  attackerRoll: number;
+  defenderRoll: number;
+  winnerSide: 'attacker' | 'defender' | 'draw';
+  margin: number;
+  outcome: DuelOutcome;
+  summary: string;
+}
+
+export interface BattleRoundReport {
+  roundNumber: number;
+  environment: BattlefieldEnvironment;
+  attackerTotalDiceMod: number;
+  defenderTotalDiceMod: number;
+  skirmishPhaseSummary: string;
+  attackerSkirmishLosses: number;
+  defenderSkirmishLosses: number;
+  shockRollSummary: string;
+  shockAttackerRoll: [number, number];
+  shockDefenderRoll: [number, number];
+  shockAttackerTotal: number;
+  shockDefenderTotal: number;
+  shockMargin: number;
+  shockTierLabel: string;
+  duelReport?: CommanderDuelReport;
+  pursuitPhaseSummary: string;
+  attackerMoraleDelta: number;
+  defenderMoraleDelta: number;
+  attackerRetreatRetention: number;
+  defenderRetreatRetention: number;
+  retreatHazards: string[];
+  commanderNotes: string[];
+}
 
 export type ArmyConductPolicy =
   | 'Strict Quarter'
@@ -114,13 +325,17 @@ export interface Army {
   realmId?: string;
   isDefender?: boolean;
   isPlayerControlled?: boolean;
-  orderType?: 'auto' | 'manual_march' | 'liberate';
+  orderType?: 'auto' | 'manual_march' | 'liberate' | 'relieve_siege' | 'evade';
+  isEvading?: boolean;
   speed?: number; // Distance/terrain-based march speed
   prevProgress?: number; // Previous tick progress for smooth visual interpolation
   waypoints?: ArmyWaypoint[];
   totalMarchCost?: number;
   tactic?: BattleTactic;
+  previousTactic?: BattleTactic;
   lastBattleReport?: TacticalBattleReport;
+  outOfSupplyMonths?: number;
+  equipmentWearPct?: number;
 
   // Naval Embarkation & Ship Charter Logistics
   isEmbarked?: boolean;
@@ -150,6 +365,8 @@ export interface Army {
   splitGroupId?: string;
   splitExpiresMonths?: number;
   splitReason?: string;
+  stagedAtPortBurgId?: string;
+  consolidationMonths?: number;
 }
 
 export interface WarPeaceTerms {
@@ -192,6 +409,9 @@ export interface TacticalBattleReport {
   attackerTactic?: BattleTactic;
   defenderTactic?: BattleTactic;
   weatherCondition?: string;
+  weatherType?: BattleWeatherCondition;
+  windDirection?: BattleWindDirection;
+  frontageCap?: number;
   tacticalSummary?: string;
   diceSwingPct?: number;
   civilianCasualties?: number;
@@ -199,6 +419,9 @@ export interface TacticalBattleReport {
   conductOutcome?: WarConductOutcomeTier;
   plunderedGold?: number;
   conductSummary?: string;
+  retreatHazardNotes?: string[];
+  lootedOrSurrenderOutcome?: string;
+  roundReport?: BattleRoundReport;
 }
 
 // ============================================================================
@@ -249,8 +472,13 @@ export interface WarBattleRecord {
   id: string;
   year: number;
   holdingName: string;
+  x?: number;
+  y?: number;
   terrain: string;
   weatherCondition?: string;
+  weatherType?: BattleWeatherCondition;
+  windDirection?: BattleWindDirection;
+  frontageCap?: number;
   attackerCommanderId?: string;
   attackerCommanderName: string;
   defenderCommanderId?: string;
@@ -263,6 +491,36 @@ export interface WarBattleRecord {
   tacticalSummary: string;
   duelSummary?: string;
   traitNotes?: string[];
+  roundReport?: BattleRoundReport;
+  isNavalBattle?: boolean;
+  isLastStand?: boolean;
+  garrisonSallied?: boolean;
+}
+
+export interface RecentBattleMarker {
+  id: string;
+  warId?: string;
+  x: number;
+  y: number;
+  holdingName: string;
+  year: number;
+  attackerRealmId?: string;
+  defenderRealmId?: string;
+  attackerColor?: string;
+  defenderColor?: string;
+  attackerCommanderName: string;
+  defenderCommanderName: string;
+  attackerWon: boolean;
+  attackerCasualties: number;
+  defenderCasualties: number;
+  winnerColor?: string;
+  isSiegeAssault?: boolean;
+  shockTierLabel?: string;
+  duelSummary?: string;
+  ttlMonths: number;
+  isNavalBattle?: boolean;
+  isLastStand?: boolean;
+  garrisonSallied?: boolean;
 }
 
 export interface ActiveWar {
@@ -274,11 +532,18 @@ export interface ActiveWar {
   casusBelli: CasusBelliType | string;
   casusBellis?: CasusBelliEntry[];
   warScore: number; // -100 to 100
-  battleWarScore?: number; // Net field-battle contribution (-60 to 60) combined with dynamic holding/province occupations
+  battleWarScore?: number; // Net field-battle contribution (-65 to 65) combined with dynamic holding/province occupations
   monthsActive: number;
+  attackerExhaustion?: number; // 0 to 100
+  defenderExhaustion?: number; // 0 to 100
   targetHoldingIds: string[];
   battlesFought: number;
   alliedRealmIds?: string[];
+  attackerAlliedRealmIds?: string[];
+  defenderAlliedRealmIds?: string[];
   wavesSpawned?: number;
+  attackerWavesSpawned?: number;
+  defenderWavesSpawned?: number;
   battleLog?: WarBattleRecord[];
+  lastTacticByRealm?: Record<string, BattleTactic>;
 }

@@ -24,6 +24,7 @@ import {
 import { cloneWorldState } from '../utils/cloneWorldState';
 import { canFoundCadetBranch } from '../utils/heraldryBridge';
 import { formatCharacterRoleLabel } from '../engine/fantasyTables';
+import { formatHouseDisplayName, sanitizeHouseName } from '../engine/namingEngine';
 import {
   Navigation,
   Compass,
@@ -490,10 +491,15 @@ export const V17GrandStrategyPanels: React.FC<V17PanelsProps> = ({
           </div>
           <button
             type="button"
-            onClick={() => activeChar.houseName && onOpenHouse?.(activeChar.houseName)}
+            onClick={() => {
+              const clean = sanitizeHouseName(activeChar.houseName);
+              if (clean && clean !== 'Commoner' && activeChar.isNobleHouse !== false) {
+                onOpenHouse?.(clean);
+              }
+            }}
             className="text-[10px] text-amber-300 hover:text-amber-200 underline decoration-amber-500/40 cursor-pointer"
           >
-            House {activeChar.houseName}
+            {formatHouseDisplayName(activeChar.houseName, activeChar.isNobleHouse)}
           </button>
         </div>
 
@@ -519,7 +525,7 @@ export const V17GrandStrategyPanels: React.FC<V17PanelsProps> = ({
                       <div className="min-w-0">
                         <div className="text-xs font-semibold text-stone-100 flex items-center gap-1.5">
                           <Crown className="w-3 h-3 text-amber-400 shrink-0" />
-                          <span className="truncate">House {house.name}</span>
+                          <span className="truncate">{formatHouseDisplayName(house.name, true)}</span>
                         </div>
                         <div className="text-[11px] text-stone-400 truncate">
                           Parent: {house.parentDynasty} · Founder: {founder?.name || 'Ancient Prince'}

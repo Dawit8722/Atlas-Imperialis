@@ -13,7 +13,7 @@ import {
 import { computeArmyMarchPath } from './armyPathfinding';
 import { buildArmyRegiments } from './warfareEngine';
 import { pickSmartBattleTactic } from './battleStrategy';
-import { ensureRealmBudget } from './economyEngine';
+import { ensureRealmBudget, recordRealmBudgetExtra } from './economyEngine';
 
 function nextId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -218,7 +218,7 @@ export class TradeNodeEngine {
       for (const cid of node.countyIds) {
         const cBurgs = burgsByCounty.get(cid) || [];
         for (const b of cBurgs) {
-          const market = w.burgMarkets?.[b.id];
+          const market = w.economy?.burgMarkets?.[b.id] || w.burgMarkets?.[b.id];
           const turnover = market?.totalMarketVolume || 0;
           const dev = b.developmentLevel || 20;
           const popRaw = (b.population || 1500) < 50 ? (b.population || 1.5) * 1000 : (b.population || 1500);
@@ -332,8 +332,10 @@ export class TradeNodeEngine {
         const customsCollected = Math.round(gain * tariffFactor * monthsDelta * 10) / 10;
         if (customsCollected > 0) {
           r.treasury = Math.round(((r.treasury || 0) + customsCollected) * 10) / 10;
+          recordRealmBudgetExtra(r, w, 'customsTariffs', customsCollected);
         }
-        const monthlyCustoms = Math.round((customsCollected / monthsDelta) * 10) / 10;
+        const totalCycleCustoms = budget.pendingCycleTotals?.customsTariffs || customsCollected;
+        const monthlyCustoms = Math.round((totalCycleCustoms / monthsDelta) * 10) / 10;
         budget.lastReport.customsTariffs = monthlyCustoms;
         const rep = budget.lastReport;
         rep.netBalance =
@@ -631,7 +633,9 @@ export class EstatesEngine {
 
     const targetBurg = (w.burgs || []).find((b) => b.stateId === realmId);
     const baseDev = targetBurg?.developmentLevel || 25;
-    const monarch = (w.characters || []).find((c) => c.id === (w.realms || []).find((r) => r.id === realmId)?.rulerId);
+    const realm = (w.realms || []).find((r) => r.id === realmId);
+    const monarch = (w.characters || []).find((c) => c.id === realm?.rulerId);
+    const currentTreasury = realm?.treasury ?? monarch?.treasury ?? 200;
 
     const agenda: DietAgenda =
       chosenEstate === 'Burghers'
@@ -639,9 +643,9 @@ export class EstatesEngine {
             id: nextId('diet'),
             estate: 'Burghers',
             title: `Expand ${targetBurg?.name || 'Royal'} Commerce`,
-            description: `Raise treasury reserves to ${Math.round((monarch?.treasury || 200) + 120)} gold for guild expansion.`,
+            description: `Raise treasury reserves to ${Math.round(currentTreasury + 120)} gold for guild expansion.`,
             targetType: 'treasury',
-            targetValue: Math.round((monarch?.treasury || 200) + 120),
+            targetValue: Math.round(currentTreasury + 120),
             targetRealmId: realmId,
             rewardLoyalty: 12,
             rewardGold: 95,
@@ -668,7 +672,7 @@ export class EstatesEngine {
             title: 'Endow the Cathedral Chapter',
             description: 'Maintain realm peace or prosperity over the next 2 years.',
             targetType: 'treasury',
-            targetValue: Math.round((monarch?.treasury || 200) + 60),
+            targetValue: Math.round(currentTreasury + 60),
             targetRealmId: realmId,
             rewardLoyalty: 14,
             rewardGold: 70,
@@ -777,10 +781,10 @@ export class AggressiveExpansionEngine {
         const clergyRelax = w.estatesByRealm?.[observerId]?.estates?.Clergy?.grantedPrivilegeIds?.includes(
           'clergy_religious_diplomats'
         )
-          ? 0.1
+          ? 0.14
           : 0;
         for (const aggId of Object.keys(aeMap[observerId])) {
-          const decay = (0.28 + clergyRelax) * monthsDelta;
+          const decay = (0.45 + clergyRelax) * monthsDelta;
           aeMap[observerId][aggId] = Math.max(0, Math.round((aeMap[observerId][aggId] - decay) * 10) / 10);
         }
       }
@@ -788,16 +792,19 @@ export class AggressiveExpansionEngine {
 
     // Check formation or disbanding of Coalitions against each Realm
     const updatedCoalitions: CoalitionState[] = [];
+    const minCoalitionSize = (w.realms?.length || 0) <= 4 ? 2 : 3;
     for (const targetRealm of w.realms || []) {
       const outragedIds: string[] = [];
       for (const observer of w.realms || []) {
         if (observer.id === targetRealm.id) continue;
+        if ((observer.alliedRealmIds || []).includes(targetRealm.id)) continue;
+        if (observer.budget && observer.budget.bankruptcyUntilYear > w.currentYear) continue;
         const ae = aeMap[observer.id]?.[targetRealm.id] || 0;
-        if (ae >= 50) outragedIds.push(observer.id);
+        if (ae >= 60) outragedIds.push(observer.id);
       }
 
       const existing = (w.coalitions || []).find((c) => c.targetRealmId === targetRealm.id);
-      if (outragedIds.length >= 2) {
+      if (outragedIds.length >= minCoalitionSize) {
         const coalition: CoalitionState = existing
           ? { ...existing, memberRealmIds: outragedIds }
           : {

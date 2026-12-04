@@ -23,9 +23,11 @@ import {
   CustomRiver,
   MapPin,
   BorderKind,
+  ClimateTemplate,
+  CustomBorderEdge,
 } from '../types/world';
 import { PRNG, Noise2D } from '../utils/proceduralNoise';
-import { pickContextualDeathCause } from './deathAndJusticeEngine';
+import { pickContextualDeathCause, evaluateMarriageHindrance } from './deathAndJusticeEngine';
 import {
   generateRealmHeraldry,
   generateNobleArms,
@@ -37,10 +39,12 @@ import { createVoronoiDualMesh, VoronoiDualMesh } from './voronoiDualMesh';
 import { runTerrainSimulation, TerrainSimulationResult, ReliefType } from './terrainSimulationEngine';
 import { generateSagaChapter } from './storyGenerator';
 import { generateTradeNetwork, evaluateSettlementSite } from './tradeRouteEngine';
-import { WorldNameRegistry } from './namingEngine';
+import { WorldNameRegistry, generateCommonerFullName, generateHouseMotto, formatHouseDisplayName } from './namingEngine';
 import { globalModRegistry } from './modSystem/registryManager';
 import { canonicalizeTradeGood } from './economyEngine';
 import { deriveRealisticBurgExports, deriveRealisticBurgImports } from './geographyExportsEngine';
+import { ensureCharacterPassions } from './personalityEngine';
+import { ensureBurgTaverns } from './tavernEngine';
 import {
   CULTURE_PRESETS,
   RELIGION_PRESETS,
@@ -142,7 +146,7 @@ import {
 export { reconcileFeudalHierarchy };
 import { OceanCurrentsEngine } from './oceanCurrentsEngine';
 import { CarryingCapacityEngine } from './carryingCapacityEngine';
-import { syncCharacterTraits } from './v17TraitDB';
+import { isTraitCompatibleWith, syncCharacterTraits } from './v17TraitDB';
 
 // Global dual mesh and paint buffer caching for high performance
 let cachedMesh: VoronoiDualMesh | null = null;
@@ -164,6 +168,7 @@ export interface SparseBrushDiffs {
   manualForestIndices: number[];
   realmDiffs: Array<[number, string | null]>;
   countyDiffs: Array<[number, string | null]>;
+  customBaseHeights?: number[];
 }
 
 export function getCachedPaintBuffer(): Float32Array {
@@ -219,6 +224,11 @@ export function exportBrushDiffs(): SparseBrushDiffs {
     if (cnt !== undefined) countyDiffs.push([i, cnt]);
   }
 
+  const customBaseHeights =
+    cachedCustomBaseHeights && cachedCustomBaseHeights.length > 0
+      ? Array.from(cachedCustomBaseHeights, (h) => Number(h.toFixed(4)))
+      : undefined;
+
   return {
     paintDiffs,
     biomeDiffs,
@@ -227,6 +237,7 @@ export function exportBrushDiffs(): SparseBrushDiffs {
     manualForestIndices,
     realmDiffs,
     countyDiffs,
+    customBaseHeights,
   };
 }
 
@@ -246,6 +257,14 @@ export function rehydrateMeshAndSim(
   cachedCustomBaseHeights = null;
 
   if (diffs) {
+    if (Array.isArray(diffs.customBaseHeights) && diffs.customBaseHeights.length > 0) {
+      const restored = new Float32Array(n);
+      const limit = Math.min(n, diffs.customBaseHeights.length);
+      for (let i = 0; i < limit; i++) {
+        restored[i] = diffs.customBaseHeights[i];
+      }
+      cachedCustomBaseHeights = restored;
+    }
     for (const [idx, v] of diffs.paintDiffs || []) {
       if (idx >= 0 && idx < n) cachedPaintBuffer![idx] = v;
     }
@@ -468,6 +487,17 @@ export interface BrushSnapshot {
   reliefOverrides: (ReliefType | 'clear' | 'clear_all' | null)[];
   tempOverrides: Float32Array;
   manualForest?: Uint8Array;
+  terrainEnv?: {
+    seaLevel: number;
+    raininess: number;
+    windAngleDeg: number;
+    minRiverFlow: number;
+    climateTemplate?: ClimateTemplate;
+  };
+  realmOverrides?: (string | null | undefined)[];
+  countyOverrides?: (string | null | undefined)[];
+  borderKindOverrides?: Record<string, BorderKind>;
+  customBorders?: CustomBorderEdge[];
   cellStates: {
     elevation: number;
     moisture: number;
@@ -494,6 +524,8 @@ export function captureBrushSnapshot(world: WorldState): BrushSnapshot | null {
   if (!cachedReliefOverrides) cachedReliefOverrides = new Array<ReliefType | 'clear' | 'clear_all' | null>(n).fill(null);
   if (!cachedTempOverrides) cachedTempOverrides = new Float32Array(n).fill(NaN);
   if (!cachedManualForest) cachedManualForest = new Uint8Array(n);
+  if (!cachedRealmOverrides) cachedRealmOverrides = new Array<string | null | undefined>(n).fill(undefined);
+  if (!cachedCountyOverrides) cachedCountyOverrides = new Array<string | null | undefined>(n).fill(undefined);
 
   return {
     paintBuffer: new Float32Array(cachedPaintBuffer),
@@ -501,6 +533,17 @@ export function captureBrushSnapshot(world: WorldState): BrushSnapshot | null {
     reliefOverrides: [...cachedReliefOverrides],
     tempOverrides: new Float32Array(cachedTempOverrides),
     manualForest: new Uint8Array(cachedManualForest),
+    terrainEnv: {
+      seaLevel: world.settings.terrainSim?.seaLevel ?? world.settings.seaLevel ?? 0.28,
+      raininess: world.settings.terrainSim?.raininess ?? 0.65,
+      windAngleDeg: world.settings.terrainSim?.windAngleDeg ?? 45,
+      minRiverFlow: world.settings.terrainSim?.minRiverFlow ?? 7.5,
+      climateTemplate: world.settings.climateTemplate,
+    },
+    realmOverrides: [...cachedRealmOverrides],
+    countyOverrides: [...cachedCountyOverrides],
+    borderKindOverrides: world.borderKindOverrides ? { ...world.borderKindOverrides } : undefined,
+    customBorders: world.customBorders ? world.customBorders.map((cb) => ({ ...cb, points: cb.points.map((p) => ({ ...p })) })) : undefined,
     cellStates: world.cells.map((c) => ({
       elevation: c.elevation,
       moisture: c.moisture,
@@ -537,6 +580,18 @@ export function restoreBrushSnapshot(world: WorldState, snap: BrushSnapshot): Wo
   cachedReliefOverrides = [...snap.reliefOverrides];
   cachedTempOverrides = new Float32Array(snap.tempOverrides);
   cachedManualForest = snap.manualForest ? new Uint8Array(snap.manualForest) : new Uint8Array(n);
+  cachedRealmOverrides = snap.realmOverrides
+    ? [...snap.realmOverrides]
+    : new Array<string | null | undefined>(n).fill(undefined);
+  cachedCountyOverrides = snap.countyOverrides
+    ? [...snap.countyOverrides]
+    : new Array<string | null | undefined>(n).fill(undefined);
+
+  const envSeaLevel = snap.terrainEnv?.seaLevel ?? world.settings.terrainSim.seaLevel;
+  const envRaininess = snap.terrainEnv?.raininess ?? world.settings.terrainSim.raininess;
+  const envWind = snap.terrainEnv?.windAngleDeg ?? world.settings.terrainSim.windAngleDeg;
+  const envMinFlow = snap.terrainEnv?.minRiverFlow ?? world.settings.terrainSim.minRiverFlow;
+  const envClimate = snap.terrainEnv?.climateTemplate ?? world.settings.climateTemplate ?? 'Temperate Hearth';
 
   const sim = runTerrainSimulation(
     cachedMesh,
@@ -544,13 +599,13 @@ export function restoreBrushSnapshot(world: WorldState, snap: BrushSnapshot): Wo
     world.settings.template,
     cachedPaintBuffer,
     {
-      windAngleDeg: world.settings.terrainSim.windAngleDeg,
-      raininess: world.settings.terrainSim.raininess,
-      seaLevel: world.settings.terrainSim.seaLevel,
-      minRiverFlow: world.settings.terrainSim.minRiverFlow,
+      windAngleDeg: envWind,
+      raininess: envRaininess,
+      seaLevel: envSeaLevel,
+      minRiverFlow: envMinFlow,
       continentCount: world.settings.continentCount || 2,
       continentConfigs: world.settings.continentConfigs,
-      climateTemplate: world.settings.climateTemplate || 'Temperate Hearth',
+      climateTemplate: envClimate,
       seed: world.settings.seed,
       biomeOverrides: cachedBiomeOverrides,
       reliefOverrides: cachedReliefOverrides,
@@ -617,16 +672,33 @@ export function restoreBrushSnapshot(world: WorldState, snap: BrushSnapshot): Wo
         })
       : world.provinces;
 
-  const seaLevel = world.settings.terrainSim.seaLevel;
-  const continents = summarizeContinentsFromCells(nextCells, seaLevel, world.settings);
+  const seaLevel = envSeaLevel;
+  const nextSettings = snap.terrainEnv
+    ? {
+        ...world.settings,
+        seaLevel: envSeaLevel,
+        climateTemplate: envClimate,
+        terrainSim: {
+          ...world.settings.terrainSim,
+          seaLevel: envSeaLevel,
+          raininess: envRaininess,
+          windAngleDeg: envWind,
+          minRiverFlow: envMinFlow,
+        },
+      }
+    : world.settings;
+  const continents = summarizeContinentsFromCells(nextCells, seaLevel, nextSettings);
 
   cachedSim = sim;
   return {
     ...world,
+    settings: nextSettings,
     cells: nextCells,
     counties: nextCounties,
     provinces: nextProvinces,
     continents,
+    borderKindOverrides: snap.borderKindOverrides ? { ...snap.borderKindOverrides } : world.borderKindOverrides,
+    customBorders: snap.customBorders ? snap.customBorders.map((cb) => ({ ...cb, points: cb.points.map((p) => ({ ...p })) })) : world.customBorders,
     sim,
     mesh: cachedMesh,
     paintRevision: (world.paintRevision || 0) + 1,
@@ -722,11 +794,143 @@ export function resynthesizeWorldFromSculptedTerrain(world: WorldState): WorldSt
   cachedSim = sim;
   const prng = new PRNG(world.settings.seed);
   const rebuilt = compileWorldState(cachedMesh, sim, world.settings, prng);
+
+  const customRoutes = (world.tradeNetwork?.routes || []).filter((r) => r.isCustom);
+  const customRouteIds = new Set(customRoutes.map((r) => r.id));
+  const customCaravans = (world.tradeNetwork?.caravans || []).filter((c) => customRouteIds.has(c.routeId));
+  const mergedTradeNetwork =
+    customRoutes.length > 0 && rebuilt.tradeNetwork
+      ? {
+          ...rebuilt.tradeNetwork,
+          routes: [
+            ...rebuilt.tradeNetwork.routes.filter((r) => !customRouteIds.has(r.id)),
+            ...customRoutes,
+          ],
+          caravans: [...(rebuilt.tradeNetwork.caravans || []), ...customCaravans],
+        }
+      : rebuilt.tradeNetwork;
+
   return {
     ...rebuilt,
+    appMode: world.appMode || 'game',
+    builderBaselineArchive: world.builderBaselineArchive,
+    customRivers: world.customRivers ? [...world.customRivers] : [],
+    mapPins: world.mapPins ? [...world.mapPins] : [],
+    customBorders: world.customBorders ? [...world.customBorders] : [],
+    borderKindOverrides: world.borderKindOverrides ? { ...world.borderKindOverrides } : undefined,
+    tradeNetwork: mergedTradeNetwork,
     paintRevision: (world.paintRevision || 0) + 1,
     territoryRevision: (world.territoryRevision || 0) + 1,
     burgRevision: (world.burgRevision || 0) + 1,
+  };
+}
+
+export function resimulateWorldEnvironment(
+  world: WorldState,
+  patch: {
+    seaLevel?: number;
+    raininess?: number;
+    windAngleDeg?: number;
+    minRiverFlow?: number;
+    climateTemplate?: ClimateTemplate;
+  }
+): WorldState {
+  let working = world;
+  if (!cachedMesh || !cachedPaintBuffer || !cachedNoise) {
+    working = rehydrateMeshAndSim(world);
+  }
+  if (!cachedMesh || !cachedPaintBuffer || !cachedNoise) return working;
+
+  const nextSeaLevel = patch.seaLevel ?? working.settings.terrainSim?.seaLevel ?? working.settings.seaLevel ?? 0.28;
+  const nextRaininess = patch.raininess ?? working.settings.terrainSim?.raininess ?? 0.65;
+  const nextWindAngleDeg = patch.windAngleDeg ?? working.settings.terrainSim?.windAngleDeg ?? 45;
+  const nextMinRiverFlow = patch.minRiverFlow ?? working.settings.terrainSim?.minRiverFlow ?? 7.5;
+  const nextClimate = patch.climateTemplate ?? working.settings.climateTemplate ?? 'Temperate Hearth';
+
+  const nextSettings: WorldSettings = {
+    ...working.settings,
+    seaLevel: nextSeaLevel,
+    climateTemplate: nextClimate,
+    terrainSim: {
+      ...working.settings.terrainSim,
+      seaLevel: nextSeaLevel,
+      raininess: nextRaininess,
+      windAngleDeg: nextWindAngleDeg,
+      minRiverFlow: nextMinRiverFlow,
+    },
+  };
+
+  const sim = runTerrainSimulation(
+    cachedMesh,
+    cachedNoise,
+    nextSettings.template,
+    cachedPaintBuffer,
+    {
+      windAngleDeg: nextWindAngleDeg,
+      raininess: nextRaininess,
+      seaLevel: nextSeaLevel,
+      minRiverFlow: nextMinRiverFlow,
+      continentCount: nextSettings.continentCount || 2,
+      continentConfigs: nextSettings.continentConfigs,
+      climateTemplate: nextClimate,
+      seed: nextSettings.seed,
+      biomeOverrides: cachedBiomeOverrides || undefined,
+      reliefOverrides: cachedReliefOverrides || undefined,
+      tempOverrides: cachedTempOverrides || undefined,
+      customBaseHeights: cachedCustomBaseHeights || undefined,
+    }
+  );
+  cachedSim = sim;
+
+  const nextCells = working.cells.map((cell, idx) => {
+    const r = cell.index ?? idx;
+    if (r >= cachedMesh!.numRegions) return cell;
+    const elev = sim.elevation[r];
+    const isLand = elev >= nextSeaLevel;
+    return {
+      ...cell,
+      elevation: elev,
+      moisture: sim.rainfall[r],
+      temperature: sim.temperature[r],
+      biome: sim.biomes[r],
+      isCoast: sim.isCoast[r],
+      isRiver: sim.isRiver[r],
+      isLake: sim.isLake?.[r],
+      isOcean: sim.isOcean?.[r],
+      isEndorheicSea: sim.isEndorheicSea?.[r],
+      lakeElevation: sim.lakeElevation?.[r],
+      lakeDepth: sim.lakeDepth?.[r],
+      riverFlow: Math.sqrt(sim.waterFlux[r]),
+      shadedRelief: sim.shadedRelief[r],
+      continentId: isLand && sim.continentIds[r] >= 0 ? sim.continentIds[r] : undefined,
+      realmId: isLand ? cell.realmId : undefined,
+      countyId: isLand ? cell.countyId : undefined,
+      reliefType:
+        sim.reliefType[r] ??
+        (elev >= 0.65
+          ? 'mountain'
+          : elev >= 0.48
+          ? 'hill'
+          : sim.biomes[r].includes('Forest') || sim.biomes[r].includes('Taiga')
+          ? 'forest'
+          : null),
+    };
+  });
+
+  const continents = summarizeContinentsFromCells(nextCells, nextSeaLevel, nextSettings);
+  const syncedBurgs = syncUnlockedBurgsToGeography(working.burgs, nextCells, nextSettings.seed);
+
+  return {
+    ...working,
+    settings: nextSettings,
+    cells: nextCells,
+    continents,
+    burgs: syncedBurgs,
+    sim,
+    mesh: cachedMesh,
+    paintRevision: (working.paintRevision || 0) + 1,
+    territoryRevision: (working.territoryRevision || 0) + 1,
+    burgRevision: (working.burgRevision || 0) + 1,
   };
 }
 
@@ -2356,9 +2560,31 @@ function compileWorldState(
       monarchRank.titleTier,
       monarchRank.isRoyalOrHigher ? 'Duke' : 'Baron'
     );
+    consort.isNobleHouse = true;
     monarch.spouseId = consort.id;
     monarch.marriageYear = consort.marriageYear;
     characters.push(consort);
+
+    // Give the Royal Consort's natal house a living kinsman so it does not vanish immediately upon consort's death
+    const consortSibMale = prng.next() < 0.72;
+    const consortSibFirst = nameRegistry.nextFirstName(realm.culture, consortSibMale ? 'Male' : 'Female', consortHouse);
+    const consortSib = generateStoryCharacter({
+      id: `char_${charCounter++}`,
+      name: `${consortSibFirst} of House ${consortHouse}`,
+      houseName: consortHouse,
+      houseMotto: consort.houseMotto,
+      title: consortSibMale ? `Lord Kinsman of House ${consortHouse}` : `Lady Kinswoman of House ${consortHouse}`,
+      role: 'Noble Scion',
+      gender: consortSibMale ? 'male' : 'female',
+      age: Math.max(18, Math.min(34, consort.age - prng.range(2, 12))),
+      realmId: realm.id,
+      liegeId: monarch.id,
+      educationDomain: consortSibMale ? 'martial' : 'diplomacy',
+      prng,
+    });
+    consortSib.titleTier = 'Baron';
+    consortSib.isNobleHouse = true;
+    characters.push(consortSib);
 
     const heirMale = prng.next() < 0.82;
     const heirName = nameRegistry.nextFirstName(
@@ -2379,7 +2605,7 @@ function compileWorldState(
       title: heirStyle.title,
       role: monarchRank.isRoyalOrHigher ? 'Crown Heir' : 'Heir',
       gender: heirMale ? 'male' : 'female',
-      age: prng.range(17, 28),
+      age: prng.range(18, 28),
       realmId: realm.id,
       liegeId: monarch.id,
       statusTrait: monarchRank.isRoyalOrHigher ? 'Crown Heir' : undefined,
@@ -2394,7 +2620,43 @@ function compileWorldState(
     heir.motherId = monarch.gender === 'female' ? monarch.id : consort.id;
     monarch.children = [heir.id];
     consort.children = [heir.id];
+    const earliestRoyalWedding = 1042 - Math.max(heir.age + 1, 5);
+    monarch.marriageYear = Math.min(consort.marriageYear ?? earliestRoyalWedding, earliestRoyalWedding);
+    consort.marriageYear = monarch.marriageYear;
     characters.push(heir);
+
+    // Seed 1-2 Adult Royal Siblings sharing lateSovereign parent for deep dynastic collateral line
+    const numRoyalSiblings = prng.next() < 0.65 ? 2 : 1;
+    for (let rs = 0; rs < numRoyalSiblings; rs++) {
+      const sibMale = rs === 0 ? true : prng.next() < 0.5;
+      const sibName = nameRegistry.nextFirstName(realm.culture, sibMale ? 'Male' : 'Female', monarchHouse);
+      const sibAge = Math.max(20, Math.min(monarch.age + 3, monarch.age - prng.range(2, 9)));
+      const sib = generateStoryCharacter({
+        id: `char_${charCounter++}`,
+        name: `${sibName} of House ${monarchHouse}`,
+        houseName: monarchHouse,
+        houseMotto: monarch.houseMotto,
+        title: sibMale
+          ? (monarchRank.isRoyalOrHigher ? `Prince of ${realmCleanName}` : `Kinsman of ${realmCleanName}`)
+          : (monarchRank.isRoyalOrHigher ? `Princess of ${realmCleanName}` : `Kinswoman of ${realmCleanName}`),
+        role: sibMale ? 'Cadet Prince' : 'Cadet Princess',
+        gender: sibMale ? 'male' : 'female',
+        age: sibAge,
+        realmId: realm.id,
+        liegeId: monarch.id,
+        educationDomain: sibMale ? 'martial' : 'diplomacy',
+        prng,
+      });
+      sib.titleTier = getLowerTitleTier(monarchRank.titleTier, 'Count');
+      sib.isNobleHouse = true;
+      sib.hasPersonalBanner = false;
+      sib.coatOfArms = monarch.coatOfArms ? cloneCoatOfArmsData(monarch.coatOfArms) : undefined;
+      if (lateParentMale) sib.knownFatherId = lateSovereign.id;
+      else sib.motherId = lateSovereign.id;
+      lateSovereign.children = lateSovereign.children || [];
+      lateSovereign.children.push(sib.id);
+      characters.push(sib);
+    }
 
     // ========================================================================
     // B. DECLARATIVE COURT ROSTER (High Council, Dignitaries & Retainers)
@@ -2528,7 +2790,9 @@ function compileWorldState(
             courtier.loverId = c.id;
             c.loverId = courtier.id;
             courtier.darkSecret = `Conducts a treasonous bedchamber romance with ${c.name}`;
+            courtier.darkSecretRevealed = false;
             c.darkSecret = `Broke wedding vows in secret with ${courtier.name}`;
+            c.darkSecretRevealed = false;
           }
         },
       },
@@ -2755,6 +3019,33 @@ function compileWorldState(
         courtier.knownFatherId = royalFounder.id;
         royalFounder.children = royalFounder.children || [];
         if (!royalFounder.children.includes(courtier.id)) royalFounder.children.push(courtier.id);
+
+        // Seed an Adult Royal Cousin descended from Royal Uncle
+        const cousinMale = prng.next() < 0.72;
+        const cousinName = nameRegistry.nextFirstName(realm.culture, cousinMale ? 'Male' : 'Female', monarchHouse);
+        const cousin = generateStoryCharacter({
+          id: `char_${charCounter++}`,
+          name: `${cousinName} of House ${monarchHouse}`,
+          houseName: monarchHouse,
+          houseMotto: monarch.houseMotto,
+          title: cousinMale ? `Lord Cousin of ${realmCleanName}` : `Lady Cousin of ${realmCleanName}`,
+          role: 'Noble Scion',
+          gender: cousinMale ? 'male' : 'female',
+          age: prng.range(19, Math.max(22, Math.min(34, courtier.age - 18))),
+          realmId: realm.id,
+          liegeId: monarch.id,
+          educationDomain: cousinMale ? 'stewardship' : 'intrigue',
+          prng,
+        });
+        cousin.titleTier = getLowerTitleTier(monarchRank.titleTier, 'Baron');
+        cousin.isNobleHouse = true;
+        cousin.hasPersonalBanner = false;
+        cousin.coatOfArms = monarch.coatOfArms ? cloneCoatOfArmsData(monarch.coatOfArms) : undefined;
+        cousin.knownFatherId = courtier.gender === 'male' ? courtier.id : undefined;
+        cousin.motherId = courtier.gender === 'female' ? courtier.id : undefined;
+        courtier.children = courtier.children || [];
+        courtier.children.push(cousin.id);
+        characters.push(cousin);
       }
 
       if (bp.role === 'Child' || bp.role === 'Cadet Prince' || bp.role === 'Cadet Princess' || bp.role === 'Noble Scion') {
@@ -2862,7 +3153,7 @@ function compileWorldState(
 
     const vassalNonCapitalCounties = allNonCapitalCounties.filter((cIdx) => !reservedRoyalSet.has(cIdx));
 
-    // Compute Royal Duchy centroid so Grand Duchies are partitioned in separate sectors around it
+    // Compute Royal Duchy centroid so Grand Duchies are partitioned cleanly around it
     let royalCx = 0;
     let royalCy = 0;
     for (const rc of reservedRoyalSet) {
@@ -2873,63 +3164,82 @@ function compileWorldState(
     royalCy /= Math.max(1, reservedRoyalSet.size);
 
     // Only Kingdoms/Empires create subordinate Grand Duchies; Sovereign Duchies, Counties, Tribes & City-States rule Counties directly
-    const effectiveNumDuchies =
+    // Every duchy is capped strictly at <= 3 counties (and compact <= 3 counties wide).
+    const minDuchiesForCap3 = Math.ceil(vassalNonCapitalCounties.length / 3);
+    const targetNumDuchies =
       !monarchRank.isRoyalOrHigher || vassalNonCapitalCounties.length === 0
         ? 0
         : vassalNonCapitalCounties.length === 1
         ? 1
         : Math.min(
             vassalNonCapitalCounties.length,
-            Math.max(2, numDuchies)
+            Math.max(2, numDuchies, minDuchiesForCap3)
           );
 
-    const duchyBuckets: number[][] = Array.from({ length: effectiveNumDuchies }, () => []);
+    const duchyBuckets: number[][] = [];
 
-    if (effectiveNumDuchies > 0 && vassalNonCapitalCounties.length > 0) {
-      // Partition vassal counties into strictly non-overlapping angular sectors around the Royal Duchy
-      // starting from the largest angular gap (e.g., coast or outer frontier), so NO Grand Duchy can
-      // wrap around or embed the Royal Duchy.
-      const withAngles = vassalNonCapitalCounties
+    if (targetNumDuchies > 0 && vassalNonCapitalCounties.length > 0) {
+      const remaining = new Set<number>(vassalNonCapitalCounties);
+      const angularOrder = vassalNonCapitalCounties
         .map((cIdx) => ({
           cIdx,
           angle: Math.atan2(countySeeds[cIdx].y - royalCy, countySeeds[cIdx].x - royalCx),
         }))
-        .sort((a, b) => a.angle - b.angle);
+        .sort((a, b) => a.angle - b.angle)
+        .map((entry) => entry.cIdx);
 
-      let startOffset = 0;
-      let largestGap = -1;
-      for (let i = 0; i < withAngles.length; i++) {
-        const nextIdx = (i + 1) % withAngles.length;
-        const gap =
-          nextIdx === 0
-            ? withAngles[0].angle + Math.PI * 2 - withAngles[withAngles.length - 1].angle
-            : withAngles[nextIdx].angle - withAngles[i].angle;
-        if (gap > largestGap) {
-          largestGap = gap;
-          startOffset = nextIdx;
+      let bucketsRemaining = targetNumDuchies;
+      while (remaining.size > 0) {
+        const seedIdx = angularOrder.find((cIdx) => remaining.has(cIdx));
+        if (seedIdx === undefined) break;
+
+        const desiredSize = Math.min(
+          3,
+          Math.max(1, Math.ceil(remaining.size / Math.max(1, bucketsRemaining)))
+        );
+        const bucket: number[] = [seedIdx];
+        remaining.delete(seedIdx);
+
+        while (bucket.length < desiredSize && remaining.size > 0) {
+          let sumX = 0;
+          let sumY = 0;
+          for (const bIdx of bucket) {
+            sumX += countySeeds[bIdx].x;
+            sumY += countySeeds[bIdx].y;
+          }
+          const cx = sumX / bucket.length;
+          const cy = sumY / bucket.length;
+
+          const adjCandidates = new Set<number>();
+          for (const bIdx of bucket) {
+            for (const nb of countyAdj.get(bIdx) || []) {
+              if (remaining.has(nb)) adjCandidates.add(nb);
+            }
+          }
+          const pool = adjCandidates.size > 0 ? Array.from(adjCandidates) : Array.from(remaining);
+          pool.sort((a, b) => {
+            // Prefer candidates touching multiple members in bucket (compact cluster <= 3 counties wide)
+            const sharedA = bucket.filter((m) => countyAdj.get(m)?.has(a)).length;
+            const sharedB = bucket.filter((m) => countyAdj.get(m)?.has(b)).length;
+            if (sharedB !== sharedA) return sharedB - sharedA;
+            const distA = Math.hypot(countySeeds[a].x - cx, countySeeds[a].y - cy);
+            const distB = Math.hypot(countySeeds[b].x - cx, countySeeds[b].y - cy);
+            return distA - distB;
+          });
+          const nextMember = pool[0];
+          if (nextMember === undefined) break;
+          bucket.push(nextMember);
+          remaining.delete(nextMember);
         }
-      }
 
-      const orderedVassals = [
-        ...withAngles.slice(startOffset),
-        ...withAngles.slice(0, startOffset),
-      ].map((entry) => entry.cIdx);
-
-      // Divide the ordered angular ring into effectiveNumDuchies contiguous sectors
-      const baseSize = Math.floor(orderedVassals.length / effectiveNumDuchies);
-      const remainder = orderedVassals.length % effectiveNumDuchies;
-      let cursor = 0;
-      for (let d = 0; d < effectiveNumDuchies; d++) {
-        const take = baseSize + (d < remainder ? 1 : 0);
-        const slice = orderedVassals.slice(cursor, cursor + take);
-        cursor += take;
-        if (slice.length === 0) continue;
-
-        // Pick the richest/largest county in this sector as the Grand Duchy seat (index 0)
-        slice.sort((a, b) => countyQualityScore(b) - countyQualityScore(a));
-        duchyBuckets[d].push(...slice);
+        // Pick the richest/largest county in this compact cluster as the Grand Duchy seat (index 0)
+        bucket.sort((a, b) => countyQualityScore(b) - countyQualityScore(a));
+        duchyBuckets.push(bucket);
+        bucketsRemaining = Math.max(1, bucketsRemaining - 1);
       }
     }
+
+    const effectiveNumDuchies = duchyBuckets.length;
 
     if (effectiveNumDuchies === 0) {
       for (const cIndex of vassalNonCapitalCounties) {
@@ -3037,7 +3347,99 @@ function compileWorldState(
       ducalAncestor.children = [duke.id];
       duke.knownFatherId = ducalAncestor.id;
 
-      characters.push(ducalGrandparent, ducalAncestor, duke);
+      // Seed Ducal Adult Sibling + Pre-1042 Spouse + Heir so Ducal Houses start 3 generations deep
+      const dukeSibMale = prng.next() < 0.75;
+      const dukeSibName = nameRegistry.nextFirstName(realm.culture, dukeSibMale ? 'Male' : 'Female', dukeHouse);
+      const dukeSib = generateStoryCharacter({
+        id: `char_${charCounter++}`,
+        name: `${dukeSibName} of House ${dukeHouse}`,
+        houseName: dukeHouse,
+        houseMotto: duke.houseMotto,
+        title: dukeSibMale ? `Lord of House ${dukeHouse}` : `Lady of House ${dukeHouse}`,
+        role: 'Noble Scion',
+        gender: dukeSibMale ? 'male' : 'female',
+        age: Math.max(19, duke.age - prng.range(2, 8)),
+        realmId: realm.id,
+        liegeId: duke.id,
+        educationDomain: 'martial',
+        prng,
+      });
+      dukeSib.titleTier = 'Baron';
+      dukeSib.isNobleHouse = true;
+      dukeSib.coatOfArms = duke.coatOfArms ? cloneCoatOfArmsData(duke.coatOfArms) : undefined;
+      dukeSib.knownFatherId = ducalAncestor.id;
+      ducalAncestor.children.push(dukeSib.id);
+
+      const dukeSpouseHouse = nameRegistry.nextHouseName(realm.culture, new Set([monarchHouse.toLowerCase(), dukeHouse.toLowerCase()]));
+      const dukeSpouseName = nameRegistry.nextFirstName(realm.culture, dukeMale ? 'Female' : 'Male', dukeSpouseHouse);
+      const dukeSpouse = generateStoryCharacter({
+        id: `char_${charCounter++}`,
+        name: `${dukeSpouseName} of House ${dukeSpouseHouse}`,
+        houseName: dukeSpouseHouse,
+        houseMotto: prng.pick(cultPreset.mottos),
+        title: dukeMale ? `Duchess Consort of ${dukeHouse}` : `Lord Consort of ${dukeHouse}`,
+        role: 'Consort',
+        gender: dukeMale ? 'female' : 'male',
+        age: Math.max(20, duke.age - prng.range(0, 5)),
+        realmId: realm.id,
+        liegeId: duke.id,
+        spouseId: duke.id,
+        prng,
+      });
+      dukeSpouse.titleTier = 'Baron';
+      dukeSpouse.isNobleHouse = true;
+      duke.spouseId = dukeSpouse.id;
+
+      // Living sibling for dukeSpouse's natal house to prevent single-member house extinction
+      const dukeSpSibMale = prng.next() < 0.7;
+      const dukeSpSibFirst = nameRegistry.nextFirstName(realm.culture, dukeSpSibMale ? 'Male' : 'Female', dukeSpouseHouse);
+      const dukeSpSib = generateStoryCharacter({
+        id: `char_${charCounter++}`,
+        name: `${dukeSpSibFirst} of House ${dukeSpouseHouse}`,
+        houseName: dukeSpouseHouse,
+        houseMotto: dukeSpouse.houseMotto,
+        title: dukeSpSibMale ? `Lord of House ${dukeSpouseHouse}` : `Lady of House ${dukeSpouseHouse}`,
+        role: 'Noble Scion',
+        gender: dukeSpSibMale ? 'male' : 'female',
+        age: Math.max(18, Math.min(34, dukeSpouse.age - prng.range(2, 12))),
+        realmId: realm.id,
+        liegeId: duke.id,
+        educationDomain: 'diplomacy',
+        prng,
+      });
+      dukeSpSib.titleTier = 'Baron';
+      dukeSpSib.isNobleHouse = true;
+      characters.push(dukeSpSib);
+
+      const dukeHeirAge = duke.age >= 35 ? prng.range(16, Math.min(28, duke.age - 18)) : Math.max(8, duke.age - 19);
+      const dukeHeirMale = prng.next() < 0.78;
+      const dukeHeirName = nameRegistry.nextFirstName(realm.culture, dukeHeirMale ? 'Male' : 'Female', dukeHouse);
+      const dukeHeir = generateStoryCharacter({
+        id: `char_${charCounter++}`,
+        name: `${dukeHeirName} of House ${dukeHouse}`,
+        houseName: dukeHouse,
+        houseMotto: duke.houseMotto,
+        title: `Heir of ${dukeHouse}`,
+        role: 'Vassal Heir',
+        gender: dukeHeirMale ? 'male' : 'female',
+        age: dukeHeirAge,
+        realmId: realm.id,
+        liegeId: duke.id,
+        prng,
+      });
+      dukeHeir.titleTier = 'Baron';
+      dukeHeir.isNobleHouse = true;
+      dukeHeir.coatOfArms = duke.coatOfArms ? cloneCoatOfArmsData(duke.coatOfArms) : undefined;
+      dukeHeir.knownFatherId = duke.gender === 'male' ? duke.id : dukeSpouse.id;
+      dukeHeir.motherId = duke.gender === 'female' ? duke.id : dukeSpouse.id;
+      duke.heirId = dukeHeir.id;
+      duke.children = [dukeHeir.id];
+      dukeSpouse.children = [dukeHeir.id];
+      const dEarliestWed = 1042 - Math.max(dukeHeirAge + 1, 4);
+      duke.marriageYear = Math.min(dukeSpouse.marriageYear ?? dEarliestWed, dEarliestWed);
+      dukeSpouse.marriageYear = duke.marriageYear;
+
+      characters.push(ducalGrandparent, ducalAncestor, duke, dukeSib, dukeSpouse, dukeHeir);
       monarch.vassalIds = monarch.vassalIds || [];
       monarch.vassalIds.push(duke.id);
     }
@@ -3107,12 +3509,12 @@ function compileWorldState(
       const siteMultiplier = settlementSite === 'Estuary Harbor' ? 1.35 : settlementSite === 'River Confluence' ? 1.25 : 1.0;
       const population = Math.round(
         (isCapital
-          ? prng.range(38000, 68000)
+          ? prng.range(58000, 96000)
           : burgType === 'Royal Metropolis'
-          ? prng.range(18000, 34000)
+          ? prng.range(20000, 32000)
           : burgType === 'Trade Port'
-          ? prng.range(11000, 22000)
-          : prng.range(5500, 12000)) * siteMultiplier
+          ? prng.range(11000, 21000)
+          : prng.range(5500, 11500)) * (isCapital ? Math.max(1.0, siteMultiplier * 0.92) : siteMultiplier)
       );
 
       const exports = deriveBurgExports(burgType, settlementSite, burgCell, prng);
@@ -3342,7 +3744,101 @@ function compileWorldState(
         cntLateParent.children = [count.id];
         count.knownFatherId = cntLateParent.id;
 
-        characters.push(cntGrandparent, cntLateParent, count);
+        // Seed County Adult Sibling + Pre-1042 Spouse + Heir
+        const cntSibMale = prng.next() < 0.72;
+        const cntSibName = nameRegistry.nextFirstName(realm.culture, cntSibMale ? 'Male' : 'Female', countHouse);
+        const cntSib = generateStoryCharacter({
+          id: `char_${charCounter++}`,
+          name: `${cntSibName} of House ${countHouse}`,
+          houseName: countHouse,
+          houseMotto: count.houseMotto,
+          title: cntSibMale ? `Kinsman of ${burgName}` : `Kinswoman of ${burgName}`,
+          role: 'Noble Scion',
+          gender: cntSibMale ? 'male' : 'female',
+          age: Math.max(19, count.age - prng.range(2, 8)),
+          realmId: realm.id,
+          countyId,
+          liegeId: count.id,
+          educationDomain: 'stewardship',
+          prng,
+        });
+        cntSib.titleTier = 'Baron';
+        cntSib.isNobleHouse = countyVassalStyle.isNobleHouse;
+        cntSib.knownFatherId = cntLateParent.id;
+        cntLateParent.children.push(cntSib.id);
+
+        const cntSpouseHouse = nameRegistry.nextHouseName(realm.culture, new Set([monarchHouse.toLowerCase(), countHouse.toLowerCase()]));
+        const cntSpouseName = nameRegistry.nextFirstName(realm.culture, countMale ? 'Female' : 'Male', cntSpouseHouse);
+        const cntSpouse = generateStoryCharacter({
+          id: `char_${charCounter++}`,
+          name: `${cntSpouseName} of House ${cntSpouseHouse}`,
+          houseName: cntSpouseHouse,
+          houseMotto: prng.pick(cultPreset.mottos),
+          title: countMale ? `Lady Consort of ${burgName}` : `Lord Consort of ${burgName}`,
+          role: 'Consort',
+          gender: countMale ? 'female' : 'male',
+          age: Math.max(20, count.age - prng.range(0, 5)),
+          realmId: realm.id,
+          countyId,
+          liegeId: count.id,
+          spouseId: count.id,
+          prng,
+        });
+        cntSpouse.titleTier = 'Baron';
+        cntSpouse.isNobleHouse = countyVassalStyle.isNobleHouse;
+        count.spouseId = cntSpouse.id;
+
+        if (countyVassalStyle.isNobleHouse) {
+          const cntSpSibFirst = nameRegistry.nextFirstName(realm.culture, 'Male', cntSpouseHouse);
+          const cntSpSib = generateStoryCharacter({
+            id: `char_${charCounter++}`,
+            name: `${cntSpSibFirst} of House ${cntSpouseHouse}`,
+            houseName: cntSpouseHouse,
+            houseMotto: cntSpouse.houseMotto,
+            title: `Scion of House ${cntSpouseHouse}`,
+            role: 'Noble Scion',
+            gender: 'male',
+            age: Math.max(18, Math.min(34, cntSpouse.age - prng.range(2, 12))),
+            realmId: realm.id,
+            countyId,
+            liegeId: count.id,
+            educationDomain: 'stewardship',
+            prng,
+          });
+          cntSpSib.titleTier = 'Baron';
+          cntSpSib.isNobleHouse = true;
+          characters.push(cntSpSib);
+        }
+
+        const cntHeirAge = count.age >= 35 ? prng.range(15, Math.min(26, count.age - 18)) : Math.max(7, count.age - 19);
+        const cntHeirMale = prng.next() < 0.78;
+        const cntHeirName = nameRegistry.nextFirstName(realm.culture, cntHeirMale ? 'Male' : 'Female', countHouse);
+        const cntHeir = generateStoryCharacter({
+          id: `char_${charCounter++}`,
+          name: `${cntHeirName} of House ${countHouse}`,
+          houseName: countHouse,
+          houseMotto: count.houseMotto,
+          title: `Heir of ${burgName}`,
+          role: 'Vassal Heir',
+          gender: cntHeirMale ? 'male' : 'female',
+          age: cntHeirAge,
+          realmId: realm.id,
+          countyId,
+          liegeId: count.id,
+          prng,
+        });
+        cntHeir.titleTier = 'Baron';
+        cntHeir.isNobleHouse = countyVassalStyle.isNobleHouse;
+        cntHeir.knownFatherId = count.gender === 'male' ? count.id : cntSpouse.id;
+        cntHeir.motherId = count.gender === 'female' ? count.id : cntSpouse.id;
+        count.heirId = cntHeir.id;
+        count.children = [cntHeir.id];
+        cntSpouse.children = [cntHeir.id];
+        const cEarliestWed = 1042 - Math.max(cntHeirAge + 1, 4);
+        count.marriageYear = Math.min(cntSpouse.marriageYear ?? cEarliestWed, cEarliestWed);
+        cntSpouse.marriageYear = count.marriageYear;
+
+        characters.push(cntGrandparent, cntLateParent, count, cntSib, cntSpouse, cntHeir);
 
         ducalLiege.vassalIds = ducalLiege.vassalIds || [];
         ducalLiege.vassalIds.push(count.id);
@@ -3355,21 +3851,17 @@ function compileWorldState(
         countyFiefName = countyVassalStyle.fiefName;
       }
 
-      // Subordinate Baronies, Rural Villages & Market Towns (spaced strictly to prevent overlap)
+      // Subordinate Baronies, Rural Villages & Market Towns (capped strictly at 3 baronies max per county)
       const candidateSubCells = cCells.filter((c) => c.index !== burgCell.index);
       const numSubBaronies = Math.min(
-        5,
+        2,
         Math.max(
-          1,
-          candidateSubCells.length >= 16
-            ? 5
-            : candidateSubCells.length >= 11
-            ? 4
-            : candidateSubCells.length >= 7
-            ? 3
-            : candidateSubCells.length >= 4
+          0,
+          candidateSubCells.length >= 6
             ? 2
-            : 1
+            : candidateSubCells.length >= 2
+            ? 1
+            : 0
         )
       );
 
@@ -3555,6 +4047,88 @@ function compileWorldState(
 
         characters.push(subGrandparent, subLateParent, subBaron);
 
+        if (subBaron.isNobleHouse) {
+          // Ensure every landed noble barony has at least 1 living kinsman/sibling so it cannot go extinct immediately
+          const bSibMale = prng.next() < 0.7;
+          const bSibFirst = nameRegistry.nextFirstName(realm.culture, bSibMale ? 'Male' : 'Female', nobleHouse);
+          const bSib = generateStoryCharacter({
+            id: `char_${charCounter++}`,
+            name: `${bSibFirst} of House ${nobleHouse}`,
+            houseName: nobleHouse,
+            houseMotto: subBaron.houseMotto,
+            title: bSibMale ? `Kinsman of ${subBurgName}` : `Kinswoman of ${subBurgName}`,
+            role: 'Noble Scion',
+            gender: bSibMale ? 'male' : 'female',
+            age: Math.max(18, Math.min(34, subBaron.age - prng.range(2, 12))),
+            realmId: realm.id,
+            countyId,
+            liegeId: subBaron.id,
+            educationDomain: 'martial',
+            prng,
+          });
+          bSib.titleTier = 'Baron';
+          bSib.isNobleHouse = true;
+          bSib.knownFatherId = subLateParent.id;
+          subLateParent.children = subLateParent.children || [];
+          subLateParent.children.push(bSib.id);
+          characters.push(bSib);
+        }
+
+        if (subBaron.isNobleHouse && subBaron.age >= 24 && !evaluateMarriageHindrance(subBaron).hindered) {
+          const bSpHouse = countyRulerChar.houseName || monarchHouse;
+          const bSpName = nameRegistry.nextFirstName(realm.culture, nobleMale ? 'Female' : 'Male', bSpHouse);
+          const bSpouse = generateStoryCharacter({
+            id: `char_${charCounter++}`,
+            name: `${bSpName} of House ${bSpHouse}`,
+            houseName: bSpHouse,
+            houseMotto: countyRulerChar.houseMotto || prng.pick(cultPreset.mottos),
+            title: nobleMale ? `Lady of ${subBurgName}` : `Lord Consort of ${subBurgName}`,
+            role: 'Consort',
+            gender: nobleMale ? 'female' : 'male',
+            age: Math.max(19, subBaron.age - prng.range(0, 6)),
+            realmId: realm.id,
+            countyId,
+            liegeId: subBaron.id,
+            spouseId: subBaron.id,
+            prng,
+          });
+          bSpouse.titleTier = 'Baron';
+          bSpouse.isNobleHouse = true;
+          subBaron.spouseId = bSpouse.id;
+          const bWedYr = 1042 - Math.max(2, Math.min(subBaron.age - 19, 12));
+          subBaron.marriageYear = bWedYr;
+          bSpouse.marriageYear = bWedYr;
+          characters.push(bSpouse);
+
+          if (subBaron.age >= 32) {
+            const bHeirAge = Math.max(8, Math.min(26, subBaron.age - prng.range(20, 26)));
+            const bHeirMale = prng.next() < 0.78;
+            const bHeirFirst = nameRegistry.nextFirstName(realm.culture, bHeirMale ? 'Male' : 'Female', nobleHouse);
+            const bHeir = generateStoryCharacter({
+              id: `char_${charCounter++}`,
+              name: `${bHeirFirst} of House ${nobleHouse}`,
+              houseName: nobleHouse,
+              houseMotto: subBaron.houseMotto,
+              title: `Heir of ${subBurgName}`,
+              role: bHeirAge < 16 ? 'Child' : 'Noble Scion',
+              gender: bHeirMale ? 'male' : 'female',
+              age: bHeirAge,
+              realmId: realm.id,
+              countyId,
+              liegeId: subBaron.id,
+              prng,
+            });
+            bHeir.titleTier = 'Baron';
+            bHeir.isNobleHouse = true;
+            bHeir.knownFatherId = subBaron.gender === 'male' ? subBaron.id : bSpouse.id;
+            bHeir.motherId = subBaron.gender === 'female' ? subBaron.id : bSpouse.id;
+            subBaron.heirId = bHeir.id;
+            subBaron.children = [bHeir.id];
+            bSpouse.children = [bHeir.id];
+            characters.push(bHeir);
+          }
+        }
+
         countyRulerChar.vassalIds = countyRulerChar.vassalIds || [];
         countyRulerChar.vassalIds.push(subBaron.id);
 
@@ -3608,6 +4182,73 @@ function compileWorldState(
         coatOfArms: countyRulerChar.coatOfArms ? cloneCoatOfArmsData(countyRulerChar.coatOfArms) : undefined,
       });
       realm.countyIds.push(countyId);
+    }
+
+    // Ensure realm capital strictly outscales non-capital cities in the same realm
+    const capBurg = burgs.find((b) => b.id === realm.capitalBurgId);
+    if (capBurg) {
+      let maxNonCapPop = 0;
+      for (const b of burgs) {
+        if (b.stateId === realm.id && !b.isCapital && b.population > maxNonCapPop) {
+          maxNonCapPop = b.population;
+        }
+      }
+      if (maxNonCapPop > 0 && capBurg.population < Math.round(maxNonCapPop * 1.45)) {
+        capBurg.population = Math.round(maxNonCapPop * 1.45);
+        capBurg.garrisonCount = deriveBurgGarrison(capBurg.type, capBurg.population);
+        capBurg.garrisonMax = Math.round(capBurg.garrisonCount * 1.35);
+        capBurg.levyPool = Math.round(capBurg.population * 0.058);
+      }
+    }
+  }
+
+  // Consolidate solo courtier noble houses onto established noble houses in their realm so courts reflect real dynasties
+  const livingByHouse = new Map<string, Character[]>();
+  for (const ch of characters) {
+    if (ch.isAlive === false) continue;
+    const hKey = (ch.houseName || '').trim();
+    if (!hKey) continue;
+    const arr = livingByHouse.get(hKey) || [];
+    arr.push(ch);
+    livingByHouse.set(hKey, arr);
+  }
+  for (const ch of characters) {
+    if (ch.isAlive === false) continue;
+    const hKey = (ch.houseName || '').trim();
+    const members = hKey ? livingByHouse.get(hKey) || [] : [];
+    const isDisposableSoloCourtier =
+      members.length === 1 &&
+      ch.role !== 'Monarch' &&
+      ch.role !== 'Vassal Duke' &&
+      ch.role !== 'Vassal Count' &&
+      ch.role !== 'Vassal Baron' &&
+      !ch.houseName?.startsWith('Guild') &&
+      !ch.houseName?.startsWith('Syndicate') &&
+      !ch.houseName?.startsWith('Yeomanry') &&
+      !ch.houseName?.startsWith('The Crown');
+    if (isDisposableSoloCourtier) {
+      const peerHouseChar = characters.find(
+        (p) =>
+          p.id !== ch.id &&
+          p.isAlive !== false &&
+          p.realmId === ch.realmId &&
+          p.isNobleHouse !== false &&
+          p.houseName &&
+          (livingByHouse.get(p.houseName.trim())?.length || 0) >= 2 &&
+          (p.role === 'Vassal Duke' || p.role === 'Vassal Count')
+      );
+      if (peerHouseChar) {
+        const firstPart = (ch.name || '').split(' of ')[0].split(' ')[0] || 'Aelric';
+        ch.houseName = peerHouseChar.houseName;
+        ch.houseMotto = peerHouseChar.houseMotto;
+        ch.name = `${firstPart} of House ${peerHouseChar.houseName}`;
+        ch.isNobleHouse = true;
+        livingByHouse.get(peerHouseChar.houseName.trim())?.push(ch);
+      } else {
+        ch.isNobleHouse = false;
+        ch.hasPersonalBanner = false;
+        ch.coatOfArms = undefined;
+      }
     }
   }
 
@@ -3745,6 +4386,53 @@ function compileWorldState(
         castellan.isNobleHouse = subStyle.isNobleHouse;
         castellan.hasPersonalBanner = subStyle.isNobleHouse;
         characters.push(castellan);
+        if (castellan.isNobleHouse) {
+          const castSibFirst = nameRegistry.nextFirstName(bRealm.culture, 'Male', hName);
+          const castSib = generateStoryCharacter({
+            id: `char_${charCounter++}`,
+            name: `${castSibFirst} of House ${hName}`,
+            houseName: hName,
+            houseMotto: castellan.houseMotto,
+            title: `Kinsman of ${b.name}`,
+            role: 'Noble Scion',
+            gender: 'male',
+            age: Math.max(18, Math.min(34, castellan.age - prng.range(2, 12))),
+            realmId: bRealm.id,
+            countyId: bCounty.id,
+            liegeId: castellan.id,
+            educationDomain: 'martial',
+            prng,
+          });
+          castSib.titleTier = 'Baron';
+          castSib.isNobleHouse = true;
+          characters.push(castSib);
+        }
+        if (castellan.isNobleHouse && castellan.age >= 24 && !evaluateMarriageHindrance(castellan).hindered) {
+          const cSpHouse = countRuler?.isNobleHouse !== false && countRuler?.houseName ? countRuler.houseName : hName;
+          const cSpName = nameRegistry.nextFirstName(bRealm.culture, male ? 'Female' : 'Male', cSpHouse);
+          const cSpouse = generateStoryCharacter({
+            id: `char_${charCounter++}`,
+            name: `${cSpName} of House ${cSpHouse}`,
+            houseName: cSpHouse,
+            houseMotto: (countRuler?.houseMotto || prng.pick(cultPreset.mottos) as string) || 'Honor Above All',
+            title: male ? `Lady of ${b.name}` : `Lord Consort of ${b.name}`,
+            role: 'Consort',
+            gender: male ? 'female' : 'male',
+            age: Math.max(19, castellan.age - prng.range(0, 5)),
+            realmId: bRealm.id,
+            countyId: bCounty.id,
+            liegeId: castellan.id,
+            spouseId: castellan.id,
+            prng,
+          });
+          cSpouse.titleTier = 'Baron';
+          cSpouse.isNobleHouse = true;
+          castellan.spouseId = cSpouse.id;
+          const cWedYr = 1042 - Math.max(2, Math.min(castellan.age - 19, 10));
+          castellan.marriageYear = cWedYr;
+          cSpouse.marriageYear = cWedYr;
+          characters.push(cSpouse);
+        }
         b.ownerId = castellan.id;
         b.rulerTitle = castellan.title;
       } else {
@@ -3771,6 +4459,33 @@ function compileWorldState(
         b.ownerId = reeve.id;
         b.rulerTitle = reeve.title;
       }
+    }
+  }
+
+  // Synchronize county.baronyBurgIds strictly (<= 3 baronies per county)
+  for (const county of counties) {
+    const countyBurgs = burgs.filter((b) => b.countyId === county.id);
+    if (countyBurgs.length > 3) {
+      const cap = countyBurgs.find((b) => b.id === county.capitalBurgId) || countyBurgs[0];
+      const keep = [cap, ...countyBurgs.filter((b) => b.id !== cap.id).slice(0, 2)].map((b) => b.id);
+      const keepSet = new Set(keep);
+      for (const extra of countyBurgs) {
+        if (!keepSet.has(extra.id)) {
+          const fallbackCounty = counties.find(
+            (other) =>
+              other.id !== county.id &&
+              other.realmId === county.realmId &&
+              burgs.filter((b) => b.countyId === other.id).length < 3
+          );
+          if (fallbackCounty) {
+            extra.countyId = fallbackCounty.id;
+            fallbackCounty.baronyBurgIds = Array.from(new Set([...(fallbackCounty.baronyBurgIds || []), extra.id]));
+          }
+        }
+      }
+      county.baronyBurgIds = keep;
+    } else {
+      county.baronyBurgIds = Array.from(new Set(countyBurgs.map((b) => b.id)));
     }
   }
 
@@ -3824,6 +4539,82 @@ function compileWorldState(
     b.areaKm2 = Math.round(cellCount * 36);
   }
 
+  // 4d-bis. Bounded Commoner & Burgher Pool (1-2 persistent named residents per Burg with nuclear kin links)
+  const commonerRoles: Array<{ role: Character['role']; titlePrefix: string; domain: 'stewardship' | 'learning' | 'diplomacy' | 'martial' }> = [
+    { role: 'Yeoman Miller', titlePrefix: 'Miller', domain: 'stewardship' },
+    { role: 'Village Herbalist', titlePrefix: 'Herbalist', domain: 'learning' },
+    { role: 'Master Artisan', titlePrefix: 'Artisan', domain: 'stewardship' },
+    { role: 'Wandering Bard', titlePrefix: 'Minstrel', domain: 'diplomacy' },
+  ];
+  for (let bi = 0; bi < burgs.length; bi++) {
+    const b = burgs[bi];
+    const bRealm = realms.find((r) => r.id === b.stateId);
+    if (!bRealm) continue;
+    const pickedRole = commonerRoles[bi % commonerRoles.length];
+    const male1 = prng.next() < 0.6;
+    const fName1 = nameRegistry.nextFirstName(bRealm.culture, male1 ? 'Male' : 'Female', b.name);
+    const resident1 = generateStoryCharacter({
+      id: `char_cmn_${charCounter++}`,
+      name: generateCommonerFullName(fName1, bRealm.culture, b.name, pickedRole.role, `cmn1_${b.id}_${settings.seed}`),
+      houseName: '',
+      houseMotto: 'Hearth, Plow & Honest Bread',
+      title: `${pickedRole.titlePrefix} of ${b.name}`,
+      role: pickedRole.role,
+      gender: male1 ? 'male' : 'female',
+      age: prng.range(22, 52),
+      realmId: bRealm.id,
+      countyId: b.countyId,
+      liegeId: b.ownerId || bRealm.rulerId,
+      educationDomain: pickedRole.domain,
+      prng,
+    });
+    resident1.titleTier = 'Commoner';
+    resident1.isNobleHouse = false;
+    resident1.hasPersonalBanner = false;
+    resident1.coatOfArms = undefined;
+    resident1.homeBurgId = b.id;
+    resident1.treasury = prng.range(5, 22);
+    characters.push(resident1);
+
+    // Every 2nd burg gets a second commoner (spouse or sibling) so Kinslaying/victim kin ripples have real kin
+    if (bi % 2 === 0) {
+      const isSpouse = prng.next() < 0.65;
+      const male2 = isSpouse ? !male1 : prng.next() < 0.5;
+      const role2 = commonerRoles[(bi + 1) % commonerRoles.length];
+      const fName2 = nameRegistry.nextFirstName(bRealm.culture, male2 ? 'Male' : 'Female', b.name);
+      const resident2 = generateStoryCharacter({
+        id: `char_cmn_${charCounter++}`,
+        name: generateCommonerFullName(fName2, bRealm.culture, b.name, role2.role, `cmn2_${b.id}_${settings.seed}`),
+        houseName: '',
+        houseMotto: 'Hearth, Plow & Honest Bread',
+        title: `${role2.titlePrefix} of ${b.name}`,
+        role: role2.role,
+        gender: male2 ? 'male' : 'female',
+        age: Math.max(18, resident1.age + prng.range(-5, 5)),
+        realmId: bRealm.id,
+        countyId: b.countyId,
+        liegeId: b.ownerId || bRealm.rulerId,
+        educationDomain: role2.domain,
+        prng,
+      });
+      resident2.titleTier = 'Commoner';
+      resident2.isNobleHouse = false;
+      resident2.hasPersonalBanner = false;
+      resident2.coatOfArms = undefined;
+      resident2.homeBurgId = b.id;
+      resident2.treasury = prng.range(4, 18);
+      if (isSpouse) {
+        resident1.spouseId = resident2.id;
+        resident2.spouseId = resident1.id;
+      } else {
+        const sharedAnchorId = `anc_folk_${b.id}`;
+        resident1.knownFatherId = sharedAnchorId;
+        resident2.knownFatherId = sharedAnchorId;
+      }
+      characters.push(resident2);
+    }
+  }
+
   // 4e. Finalize Feudal Web (Vassal Chains, Treasuries & Population-Based Armies)
   for (const ch of characters) {
     ch.vassalIds = characters.filter((sub) => sub.isAlive !== false && sub.liegeId === ch.id).map((sub) => sub.id);
@@ -3843,10 +4634,9 @@ function compileWorldState(
       'Wandering Bard',
       'Peasant Folk Hero',
       'Village Bailiff',
-    ].includes(ch.role);
+    ].includes(ch.role) || ch.titleTier === 'Commoner';
 
-    if (isCommoner) {
-      ch.heldHoldingIds = [];
+    if (isCommoner && ch.heldHoldingIds.length === 0) {
       ch.treasury = prng.range(5, 22);
     } else if (ch.titleTier === 'King' || ch.titleTier === 'Emperor') {
       // Monarch's Privy Purse is distinct from Crown Fisc (realm.treasury)
@@ -3878,13 +4668,28 @@ function compileWorldState(
     loreEntities: [],
   });
 
-  // Calculate Interpersonal Opinions
+  // Calculate Interpersonal Opinions (nobles pairwise + commoner kin/liege links to keep O(N) fast)
+  const realmByIdMap = new Map(realms.map((r) => [r.id, r]));
   for (const charA of characters) {
+    const aIsCommoner = charA.titleTier === 'Commoner' && (charA.heldHoldingIds?.length || 0) === 0;
     for (const charB of characters) {
       if (charA.id === charB.id) continue;
+      if (
+        aIsCommoner &&
+        charB.id !== charA.spouseId &&
+        charB.id !== charA.liegeId &&
+        charB.knownFatherId !== charA.knownFatherId &&
+        charB.homeBurgId !== charA.homeBurgId
+      ) {
+        continue;
+      }
+      const bIsCommoner = charB.titleTier === 'Commoner' && (charB.heldHoldingIds?.length || 0) === 0;
+      if (!aIsCommoner && bIsCommoner && charB.liegeId !== charA.id && charB.countyId !== charA.countyId) {
+        continue;
+      }
       const sameRealm = charA.realmId === charB.realmId;
-      const realmA = realms.find((r) => r.id === charA.realmId);
-      const realmB = realms.find((r) => r.id === charB.realmId);
+      const realmA = realmByIdMap.get(charA.realmId);
+      const realmB = realmByIdMap.get(charB.realmId);
       const sameFaith = realmA?.religion === realmB?.religion;
       const sameCulture = realmA?.culture === realmB?.culture;
 
@@ -3947,11 +4752,203 @@ function compileWorldState(
   sagas.push(saga1.story, saga2.story);
   loreEntities.push(saga1.loreEntity, saga2.loreEntity);
 
+  // 5b. Grounded Sovereignty Charters for Small States (terrain redoubts, straits, buffer marches, free ports & holy sanctuaries)
+  for (const r of realms) {
+    const rCounties = counties.filter((c) => c.realmId === r.id);
+    const sovRank = getRealmSovereignRank(r);
+    const gov = getGovernmentProfile(r.government);
+    const isSmallState =
+      rCounties.length <= 4 ||
+      sovRank.titleTier === 'Duke' ||
+      sovRank.titleTier === 'Count' ||
+      gov.id === 'city_state' ||
+      gov.id === 'merchant_republic' ||
+      gov.id === 'prince_bishopric' ||
+      gov.id === 'theocratic_order' ||
+      gov.id === 'monastic_commonwealth';
+    if (!isSmallState) continue;
+
+    const rCells = cells.filter((c) => c.realmId === r.id);
+    const rBurgs = burgs.filter((b) => b.stateId === r.id);
+    const landBorderRealms = new Set<string>();
+    for (const c of rCells) {
+      for (const nIdx of r_neighbors[c.index] || []) {
+        const nRealmId = cells[nIdx]?.realmId;
+        if (nRealmId && nRealmId !== r.id) landBorderRealms.add(nRealmId);
+      }
+    }
+
+    const rCentroid =
+      rCells.length > 0
+        ? {
+            x: rCells.reduce((acc, c) => acc + c.x, 0) / rCells.length,
+            y: rCells.reduce((acc, c) => acc + c.y, 0) / rCells.length,
+          }
+        : { x: rBurgs[0]?.x || 500, y: rBurgs[0]?.y || 350 };
+
+    const largerNeighbors = realms
+      .filter((other) => {
+        if (other.id === r.id) return false;
+        const otherCounties = counties.filter((c) => c.realmId === other.id).length;
+        return otherCounties > Math.max(rCounties.length + 1, 4) || landBorderRealms.has(other.id);
+      })
+      .sort((a, b) => {
+        const aBorderBonus = landBorderRealms.has(a.id) ? 1000 : 0;
+        const bBorderBonus = landBorderRealms.has(b.id) ? 1000 : 0;
+        const aSize = counties.filter((c) => c.realmId === a.id).length;
+        const bSize = counties.filter((c) => c.realmId === b.id).length;
+        if (aBorderBonus !== bBorderBonus) return bBorderBonus - aBorderBonus;
+        return bSize - aSize;
+      });
+
+    const mountainRatio =
+      rCells.length > 0
+        ? rCells.filter((c) => c.reliefType === 'mountain' || c.elevation >= 0.56).length / rCells.length
+        : 0;
+    const wetlandForestRatio =
+      rCells.length > 0
+        ? rCells.filter((c) => c.reliefType === 'swamp' || c.biome === 'Misty Wetland' || c.reliefType === 'forest').length / rCells.length
+        : 0;
+    const coastalRatio = rCells.length > 0 ? rCells.filter((c) => c.isCoast).length / rCells.length : 0;
+    const holdsHolySite = religions.some((rel) => rBurgs.some((b) => b.id === rel.holySiteBurgId));
+    const portCount = rBurgs.filter((b) => b.type.includes('Port')).length;
+    const totalRoutes = rBurgs.reduce((acc, b) => acc + (b.connectedRouteCount || 0), 0);
+
+    const guarantors = largerNeighbors.slice(0, 2);
+    const guarantorIds = guarantors.map((g) => g.id);
+    const guarantorNames = guarantors.map((g) => g.name);
+
+    let charter: Realm['sovereigntyCharter'];
+
+    if (
+      holdsHolySite ||
+      gov.id === 'prince_bishopric' ||
+      gov.id === 'theocratic_order' ||
+      gov.id === 'monastic_commonwealth'
+    ) {
+      const sameFaithGuarantors = realms
+        .filter((other) => other.id !== r.id && other.religion === r.religion)
+        .sort((a, b) => (b.countyIds?.length || 0) - (a.countyIds?.length || 0))
+        .slice(0, 2);
+      const faithIds = sameFaithGuarantors.length > 0 ? sameFaithGuarantors.map((g) => g.id) : guarantorIds;
+      const faithNames = sameFaithGuarantors.length > 0 ? sameFaithGuarantors.map((g) => g.name) : guarantorNames;
+      const gClause = faithNames.length > 0 ? ` Upheld by ${faithNames.join(' and ')}.` : '';
+      charter = {
+        archetype: 'Sacred Sanctuary',
+        title: 'Consecrated Concordat & Inviolable See',
+        reason: `Recognized by the faithful of ${r.religion} as consecrated ground around ancient shrines; annexing this polity triggers sacred censure and pious retaliation.${gClause}`,
+        guarantorRealmIds: faithIds,
+        defenseBonusPct: 35,
+        deterrenceScore: 85,
+        sacredSanctuary: true,
+      };
+    } else if (landBorderRealms.size === 0 && coastalRatio >= 0.35) {
+      charter = {
+        archetype: 'Maritime Thalassocracy',
+        title: 'Insular Straits & Tide-Reef Bastion',
+        reason: `Separated from continental realms by treacherous straits and fortified shoals; patrolling war-galleys and coastal batteries deny heavy feudal armies an uncontested beachhead.`,
+        guarantorRealmIds: [],
+        defenseBonusPct: 45,
+        deterrenceScore: 82,
+      };
+    } else if (mountainRatio >= 0.34) {
+      charter = {
+        archetype: 'Alpine Bastion',
+        title: 'Highland Defiles & Switchback Citadels',
+        reason: `Guarded by sheer granite ridges and narrow snow-choked passes where disciplined local mountaineers turn back invading columns many times their number.`,
+        guarantorRealmIds: [],
+        defenseBonusPct: 50,
+        deterrenceScore: 86,
+      };
+    } else if (
+      gov.id === 'city_state' ||
+      gov.id === 'merchant_republic' ||
+      gov.id === 'free_imperial_league' ||
+      (portCount >= 1 && totalRoutes >= 3)
+    ) {
+      const gClause =
+        guarantorNames.length > 0
+          ? ` Neighboring crowns (${guarantorNames.join(', ')}) underwrite its neutrality rather than ruin their own bullion and credit.`
+          : '';
+      charter = {
+        archetype: 'Chartered Free Port',
+        title: 'Imperial Entrepôt & Guild Credit Charter',
+        reason: `Vital toll-free banking and maritime clearinghouse whose mints fund regional grain shipments and royal bonds.${gClause}`,
+        guarantorRealmIds: guarantorIds,
+        defenseBonusPct: 35,
+        deterrenceScore: 80,
+        tradeProtected: true,
+      };
+    } else if (landBorderRealms.size >= 2 && guarantors.length >= 2) {
+      charter = {
+        archetype: 'Buffer March',
+        title: 'Rival-Guaranteed Neutral Buffer March',
+        reason: `Wedged along the strategic frontier between ${guarantorNames[0]} and ${guarantorNames[1]}; neither rival crown permits the other to swallow these passes, jointly guaranteeing its independence.`,
+        guarantorRealmIds: guarantorIds,
+        defenseBonusPct: 30,
+        deterrenceScore: 88,
+      };
+    } else if (wetlandForestRatio >= 0.42) {
+      charter = {
+        archetype: 'Fenland Redoubt',
+        title: 'Sunken Causeways & Timbered Fenland',
+        reason: `Surrounded by tidal bogs, flooded river deltas, and tangled primeval woods where heavy cavalry and siege trains mire while light wardens hold the dikes.`,
+        guarantorRealmIds: [],
+        defenseBonusPct: 40,
+        deterrenceScore: 80,
+      };
+    } else {
+      const fallbackGuardian =
+        realms
+          .filter((other) => other.id !== r.id && other.id !== guarantors[0]?.id)
+          .sort((a, b) => {
+            const ca = burgs.find((bg) => bg.id === a.capitalBurgId);
+            const cb = burgs.find((bg) => bg.id === b.capitalBurgId);
+            const da = ca ? Math.hypot(ca.x - rCentroid.x, ca.y - rCentroid.y) : 9999;
+            const db = cb ? Math.hypot(cb.x - rCentroid.x, cb.y - rCentroid.y) : 9999;
+            return da - db;
+          })[0];
+      const finalGuarantors = Array.from(
+        new Set([...guarantorIds, ...(fallbackGuardian ? [fallbackGuardian.id] : [])])
+      ).slice(0, 2);
+      const finalNames = finalGuarantors
+        .map((id) => realms.find((x) => x.id === id)?.name)
+        .filter((n): n is string => Boolean(n));
+      charter = {
+        archetype: 'Buffer March',
+        title: 'Sworn Frontier March & Partition Accord',
+        reason:
+          finalNames.length >= 2
+            ? `Preserved by mutual frontier compacts between ${finalNames[0]} and ${finalNames[1]}, who rely on a neutral marcher lord to police border brigands without risking open war.`
+            : `Protected by deep-ditch frontier earthworks and ancient imperial treaties that levy heavy tolls on any trespassing host.`,
+        guarantorRealmIds: finalGuarantors,
+        defenseBonusPct: 32,
+        deterrenceScore: 78,
+      };
+    }
+
+    r.sovereigntyCharter = charter;
+    r.foundingLegend = `${r.foundingLegend} Endurance: ${charter.title} — ${charter.reason}`;
+
+    // Establish baseline cordiality between protected state and its guarantors (without forcing full alliance lock)
+    for (const gId of charter.guarantorRealmIds) {
+      const gRealm = realms.find((other) => other.id === gId);
+      if (!gRealm) continue;
+      r.diplomaticRelations = r.diplomaticRelations || {};
+      gRealm.diplomaticRelations = gRealm.diplomaticRelations || {};
+      r.diplomaticRelations[gId] = Math.max(r.diplomaticRelations[gId] ?? 0, 28);
+      gRealm.diplomaticRelations[r.id] = Math.max(gRealm.diplomaticRelations[r.id] ?? 0, 28);
+    }
+  }
+
   // Compile Core Lore Entities
   for (const r of realms) {
     const ruler = characters.find((c) => c.id === r.rulerId);
     const capital = burgs.find((b) => b.id === r.capitalBurgId);
     const rCounties = counties.filter((c) => c.realmId === r.id);
+    const charterMd = r.sovereigntyCharter
+      ? `\n### Sovereignty & Defense Rationale (${r.sovereigntyCharter.archetype})\n- **Charter**: ${r.sovereigntyCharter.title} (+${r.sovereigntyCharter.defenseBonusPct}% Homeland Defense)\n- **Basis of Independence**: ${r.sovereigntyCharter.reason}`
+      : '';
 
     loreEntities.push({
       id: `lore_${r.id}`,
@@ -3966,6 +4963,7 @@ function compileWorldState(
 - **Seat of Governance**: Citadel of ${capital ? capital.name : 'the Capital'}
 - **Cultural Heritage**: ${r.culture}
 - **State Religion**: ${r.religion}
+${charterMd}
 
 ### Feudal Fiefdoms
 Comprising ${rCounties.length} feudal counties:
@@ -3982,14 +4980,16 @@ ${r.foundingLegend}
   for (const ch of characters) {
     const realm = realms.find((r) => r.id === ch.realmId);
     const stats = computeCharacterStats(ch);
+    const houseLabel = formatHouseDisplayName(ch.houseName, ch.isNobleHouse);
+    const standingClause = ch.isNobleHouse !== false && houseLabel !== 'Commoner' ? `of ${houseLabel}` : `(${houseLabel})`;
     loreEntities.push({
       id: `lore_${ch.id}`,
       category: 'Dynasties & Dramatis Personae',
       name: `${ch.title}: ${ch.name}`,
-      summary: `${ch.role} of House ${ch.houseName} (${ch.aiArchetype}). Driven by ${ch.ambition.toLowerCase()}.`,
+      summary: `${ch.role} ${standingClause} (${ch.aiArchetype}). Driven by ${ch.ambition.toLowerCase()}.`,
       body_markdown: `
 ### Dramatis Persona
-- **House**: **${ch.houseName}** (Age ${ch.age}, ${ch.gender})
+- **Standing / House**: **${houseLabel}** (Age ${ch.age}, ${ch.gender})
 - **House Motto**: *"${ch.houseMotto}"*
 - **Court Station**: **${ch.role}** (${ch.title})
 - **Sovereign Allegiance**: ${realm ? realm.name : 'Independent'}
@@ -4162,6 +5162,9 @@ ${b.lore} The stone ramparts command the surrounding terrain with imposing majes
   recalculateCharacterRelationships(worldState);
   recalculateAllGravitas(worldState);
   CarryingCapacityEngine.updateAllBurgs(worldState, false);
+  for (const b of worldState.burgs) {
+    ensureBurgTaverns(b, worldState);
+  }
   return worldState;
 }
 
@@ -4206,35 +5209,61 @@ function generateStoryCharacter(params: {
     prng,
   } = params;
 
-  // 1. Pick 3 distinct non-conflicting Personality Traits
+  const accumulatedTraits: string[] = statusTrait ? [statusTrait] : [];
+
+  // 1. Congenital Traits (Rarity-tiered: rare/legendary traits like Genius, Giant, Dwarf, Albino, Bleeder, Imbecile stay truly scarce)
+  const congenitalTraits: string[] = [];
+  const RARE_CONGENITAL_IDS = new Set([
+    'genius', 'herculean', 'beautiful', 'pure_blooded', 'giant', 'dwarf', 'albino',
+    'scaly', 'hunchbacked', 'bleeder', 'imbecile', 'hideous', 'feeble',
+  ]);
+  const UNCOMMON_CONGENITAL_IDS = new Set([
+    'intelligent', 'robust', 'handsome', 'frail', 'stupid', 'ugly',
+  ]);
+  const congRoll = prng.next();
+  if (congRoll < 0.135) {
+    const allowedTier =
+      congRoll < 0.007 ? 'rare' : congRoll < 0.032 ? 'uncommon' : 'common';
+    const tierPool = CHARACTER_TRAITS.filter((t) => {
+      if (t.category !== 'congenital' || t.id === 'inbred') return false;
+      if (allowedTier === 'rare') return RARE_CONGENITAL_IDS.has(t.id);
+      if (allowedTier === 'uncommon') return UNCOMMON_CONGENITAL_IDS.has(t.id);
+      return !RARE_CONGENITAL_IDS.has(t.id) && !UNCOMMON_CONGENITAL_IDS.has(t.id);
+    });
+    const pickedCongenital = prngShuffle(tierPool, prng).find((t) =>
+      isTraitCompatibleWith(accumulatedTraits, t.name, gender)
+    );
+    if (pickedCongenital) {
+      congenitalTraits.push(pickedCongenital.name);
+      accumulatedTraits.push(pickedCongenital.name);
+    }
+  }
+
+  // 2. Pick 3 distinct non-conflicting Personality Traits (without forcing Brave+Wrathful on every male ruler)
   const allPersonalityTraits = CHARACTER_TRAITS.filter((t) => t.category === 'personality');
   const chosenPersonality: string[] = [];
-  const excludedOpposites = new Set<string>();
 
   const shuffledPersonality = prngShuffle(allPersonalityTraits, prng);
-  const prioritizedPersonality = shuffledPersonality.slice().sort((a, b) => {
-    const isBattleA = a.id === 'brave' || a.id === 'wrathful';
-    const isBattleB = b.id === 'brave' || b.id === 'wrathful';
-    if (gender === 'male') {
-      if (isBattleA && !isBattleB) return -1;
-      if (!isBattleA && isBattleB) return 1;
-    } else {
-      if (isBattleA && !isBattleB) return 1;
-      if (!isBattleA && isBattleB) return -1;
-    }
-    return 0;
-  });
+  const isExplicitWarriorRole =
+    role === 'Marshal' || role === 'Court Champion' || role === 'Captain of the Guard' || role === 'Hedge Knight';
+  const prioritizedPersonality =
+    isExplicitWarriorRole && prng.next() < 0.45
+      ? shuffledPersonality.slice().sort((a, b) => {
+          const isBattleA = a.id === 'brave' || a.id === 'wrathful';
+          const isBattleB = b.id === 'brave' || b.id === 'wrathful';
+          return (isBattleB ? 1 : 0) - (isBattleA ? 1 : 0);
+        })
+      : shuffledPersonality;
 
   for (const t of prioritizedPersonality) {
     if (chosenPersonality.length >= 3) break;
-    if (excludedOpposites.has(t.id)) continue;
+    if (!isTraitCompatibleWith(accumulatedTraits, t.name, gender)) continue;
 
     chosenPersonality.push(t.name);
-    excludedOpposites.add(t.id);
-    if (t.oppositeId) excludedOpposites.add(t.oppositeId);
+    accumulatedTraits.push(t.name);
   }
 
-  // 2. Assign Education Trait (Tiers 1-4)
+  // 3. Assign Education Trait (Tiers 1-4, stepping down tier if highest tier conflicts with e.g. Craven or Imbecile)
   let domain = educationDomain;
   if (!domain) {
     if (role === 'Marshal' || role === 'Court Champion' || role === 'Captain of the Guard' || role === 'Hedge Knight') {
@@ -4269,23 +5298,33 @@ function generateStoryCharacter(params: {
       ? prng.next() > 0.4 ? 4 : 3
       : prng.range(2, 4);
 
-  const matchedEdu = domainEducation.find((t) => t.tier === eduTier) || domainEducation[domainEducation.length - 1];
+  const compatibleEdu = domainEducation
+    .filter((t) => isTraitCompatibleWith(accumulatedTraits, t.name, gender))
+    .sort((a, b) => Math.abs((a.tier || 2) - eduTier) - Math.abs((b.tier || 2) - eduTier));
+  const matchedEdu = compatibleEdu[0] || domainEducation.find((t) => t.tier === 1) || domainEducation[0];
   const educationTrait = matchedEdu?.name || 'Skilled Tactician';
+  accumulatedTraits.push(educationTrait);
 
-  // 3. Congenital Traits (35% chance)
-  const congenitalTraits: string[] = [];
-  if (prng.next() < 0.35) {
-    const congenitalPool = CHARACTER_TRAITS.filter((t) => t.category === 'congenital');
-    congenitalTraits.push(prng.pick(congenitalPool).name);
-  }
-
-  // 4. Physical & Health Trauma Traits
+  // 4. Physical & Health Trauma Traits (severely limit rare madness/cursed ailments like Lunatic, Possessed, Leprous)
   const physicalHealthTraits: string[] = [];
-  const healthChance = age > 45 || role === 'Marshal' || role === 'Court Champion' ? 0.55 : 0.28;
+  const healthChance = age > 48 || role === 'Marshal' || role === 'Court Champion' ? 0.36 : 0.18;
+  const RARE_HEALTH_IDS = new Set(['lunatic', 'possessed', 'leprous', 'incapable', 'blind', 'great_pox', 'bubonic_plague', 'consumption']);
   if (prng.next() < healthChance) {
-    const healthPool = CHARACTER_TRAITS.filter((t) => t.category === 'health' && t.id !== 'pregnant');
-    if (healthPool.length > 0) {
-      physicalHealthTraits.push(prng.pick(healthPool).name);
+    const allowRareHealth = prng.next() < 0.04;
+    const healthPool = prngShuffle(
+      CHARACTER_TRAITS.filter((t) => {
+        if (t.category !== 'health' || t.id === 'pregnant') return false;
+        if (!allowRareHealth && RARE_HEALTH_IDS.has(t.id)) return false;
+        return true;
+      }),
+      prng
+    );
+    const pickedHealth = healthPool.find((t) =>
+      isTraitCompatibleWith(accumulatedTraits, t.name, gender)
+    );
+    if (pickedHealth) {
+      physicalHealthTraits.push(pickedHealth.name);
+      accumulatedTraits.push(pickedHealth.name);
     }
   }
 
@@ -4295,8 +5334,17 @@ function generateStoryCharacter(params: {
   // 6. Lifestyle & Infamy Traits
   const lifestyleTraits: string[] = [];
   if (prng.next() < 0.30) {
-    const lifePool = CHARACTER_TRAITS.filter((t) => t.category === 'lifestyle' || t.category === 'fame');
-    lifestyleTraits.push(prng.pick(lifePool).name);
+    const lifePool = prngShuffle(
+      CHARACTER_TRAITS.filter((t) => t.category === 'lifestyle' || t.category === 'fame'),
+      prng
+    );
+    const pickedLife = lifePool.find((t) =>
+      isTraitCompatibleWith(accumulatedTraits, t.name, gender)
+    );
+    if (pickedLife) {
+      lifestyleTraits.push(pickedLife.name);
+      accumulatedTraits.push(pickedLife.name);
+    }
   }
 
   // 7. Derive AI Archetype
@@ -4327,10 +5375,24 @@ function generateStoryCharacter(params: {
     baseProwess = isWarrior ? prng.range(13, 21) : prng.range(5, 12);
   }
 
-  // 9. Stress & Dread System
+  // 9. Stress & Dread System (filter coping outlet to avoid contradictory coping like Temperate+Drunkard or Gregarious+Isolation)
   const stress = prng.range(10, 150);
   const stressLevel: 0 | 1 | 2 | 3 = stress > 180 ? 2 : stress > 85 ? 1 : 0;
-  const stressCopingMechanism = stress > 85 ? prng.pick(['Drunkard', 'Flagellant', 'Profligate', 'Melancholic', 'Violent Outbursts', 'Isolation']) : undefined;
+  const copingOptions = (['Drunkard', 'Flagellant', 'Profligate', 'Melancholic', 'Violent Outbursts', 'Isolation'] as const).filter(
+    (opt) => {
+      if (opt === 'Isolation') return isTraitCompatibleWith(accumulatedTraits, 'Reclusive', gender);
+      if (opt === 'Violent Outbursts') {
+        return (
+          isTraitCompatibleWith(accumulatedTraits, 'Wrathful', gender) &&
+          !chosenPersonality.includes('Compassionate') &&
+          !chosenPersonality.includes('Forgiving')
+        );
+      }
+      return isTraitCompatibleWith(accumulatedTraits, opt, gender);
+    }
+  );
+  const stressCopingMechanism =
+    stress > 85 && copingOptions.length > 0 ? prng.pick(copingOptions) : undefined;
 
   const dread = ['Monarch', 'Marshal', 'Spymaster'].includes(role) ? prng.range(20, 65) : prng.range(0, 25);
   const prestige = prng.range(150, 1800);
@@ -4412,45 +5474,71 @@ function generateStoryCharacter(params: {
       ? flawCandidates
       : ['Stubborn pride in ancestral custom that resists necessary reform'];
 
-  // Match dark secrets to compatible moral/personality profiles
-  const secretPool = CHARACTER_SECRETS.filter((sec) => {
-    const s = sec.toLowerCase();
-    if (s.includes('poisoned') && (hasTrait('Compassionate', 'Honest', 'Forgiving') || aiArchetype === 'Honorable Paragon')) {
-      return false;
-    }
-    if (s.includes('illicit affair') && hasTrait('Chaste')) {
-      return false;
-    }
-    if (s.includes('forged') && hasTrait('Honest', 'Just')) {
-      return false;
-    }
-    if (s.includes('embezzled') && (hasTrait('Generous', 'Just', 'Honest') || !hasTrait('Greedy', 'Deceitful', 'Arbitrary'))) {
-      return false;
-    }
-    if ((s.includes('witchcraft') || s.includes('heretical')) && hasTrait('Zealous')) {
-      return false;
-    }
-    if (s.includes('bribed the grand inquisitor') && (hasTrait('Just', 'Compassionate') || aiArchetype === 'Honorable Paragon')) {
-      return false;
-    }
-    return true;
-  });
+  // Not every noble carries a dark secret: gate probability by personality, role, and flaws
+  const darkSecretProb = Math.max(
+    0.05,
+    Math.min(
+      0.72,
+      0.14 +
+        (hasTrait('Deceitful', 'Sadistic', 'Lustful', 'Greedy') ? 0.26 : 0) +
+        (hasTrait('Arbitrary', 'Cynical', 'Vengeful', 'Ambitious') ? 0.14 : 0) +
+        (role === 'Spymaster' || role === 'Smuggler King' ? 0.20 : 0) -
+        (hasTrait('Honest', 'Just', 'Compassionate') ? 0.10 : 0)
+    )
+  );
+  const darkSecrets: string[] = [];
+  const isHighNobleRole =
+    role === 'Monarch' ||
+    role === 'Vassal Duke' ||
+    role === 'Vassal Count' ||
+    role === 'Crown Heir' ||
+    role === 'Heir';
 
-  // Prefer trait-specific secrets when applicable
-  const weightedSecretPool: string[] = [];
-  for (const sec of secretPool) {
-    const s = sec.toLowerCase();
-    if (hasTrait('Lustful') && s.includes('illicit affair')) weightedSecretPool.push(sec, sec, sec);
-    else if (hasTrait('Greedy') && s.includes('embezzled')) weightedSecretPool.push(sec, sec, sec);
-    else if (hasTrait('Deceitful', 'Arbitrary') && (s.includes('forged') || s.includes('poisoned'))) weightedSecretPool.push(sec, sec);
-    else if (hasTrait('Cynical') && (s.includes('heretical') || s.includes('witchcraft'))) weightedSecretPool.push(sec, sec);
-    else if (hasTrait('Zealous', 'Sadistic') && s.includes('bribed the grand inquisitor')) weightedSecretPool.push(sec, sec);
-    else weightedSecretPool.push(sec);
+  if (age >= 16 && prng.next() < darkSecretProb) {
+    const secretPool = CHARACTER_SECRETS.filter((sec) => {
+      const s = sec.toLowerCase();
+      if (s.includes('ducal coronet') && !isHighNobleRole) {
+        return false;
+      }
+      if (s.includes('poisoned') && (hasTrait('Compassionate', 'Honest', 'Forgiving') || aiArchetype === 'Honorable Paragon')) {
+        return false;
+      }
+      if (s.includes('illicit affair') && hasTrait('Chaste')) {
+        return false;
+      }
+      if (s.includes('forged') && hasTrait('Honest', 'Just')) {
+        return false;
+      }
+      if (s.includes('embezzled') && (hasTrait('Generous', 'Just', 'Honest') || !hasTrait('Greedy', 'Deceitful', 'Arbitrary'))) {
+        return false;
+      }
+      if ((s.includes('witchcraft') || s.includes('heretical')) && hasTrait('Zealous')) {
+        return false;
+      }
+      if (s.includes('bribed the grand inquisitor') && (hasTrait('Just', 'Compassionate') || aiArchetype === 'Honorable Paragon')) {
+        return false;
+      }
+      return true;
+    });
+
+    const weightedSecretPool: string[] = [];
+    for (const sec of secretPool) {
+      const s = sec.toLowerCase();
+      if (hasTrait('Lustful') && s.includes('illicit affair')) weightedSecretPool.push(sec, sec, sec);
+      else if (hasTrait('Greedy') && s.includes('embezzled')) weightedSecretPool.push(sec, sec, sec);
+      else if (hasTrait('Deceitful', 'Arbitrary') && (s.includes('forged') || s.includes('poisoned'))) weightedSecretPool.push(sec, sec);
+      else if (hasTrait('Cynical') && (s.includes('heretical') || s.includes('witchcraft'))) weightedSecretPool.push(sec, sec);
+      else if (hasTrait('Zealous', 'Sadistic') && s.includes('bribed the grand inquisitor')) weightedSecretPool.push(sec, sec);
+      else weightedSecretPool.push(sec);
+    }
+    if (weightedSecretPool.length > 0) {
+      const pickedSecret = prng
+        .pick(weightedSecretPool)
+        .replace(/condemned by the high church\.?/gi, 'forbidden by sacred canon.')
+        .replace(/from the cathedral construction treasury/gi, 'from the temple construction treasury');
+      darkSecrets.push(pickedSecret);
+    }
   }
-  const darkSecrets =
-    weightedSecretPool.length > 0
-      ? [prng.pick(weightedSecretPool)]
-      : ['Quietly shields a disgraced kinsman in violation of a royal banishment writ.'];
 
   const oathCandidates: string[] = [];
   if (hasTrait('Brave', 'Wrathful', 'Vengeful') || domain === 'martial') {
@@ -4534,10 +5622,11 @@ function generateStoryCharacter(params: {
 
     ambition: prng.pick(ambitions),
     tragicFlaw: prng.pick(tragicFlaws),
-    darkSecret: darkSecrets[0],
+    darkSecret: darkSecrets[0] || 'None',
+    darkSecretRevealed: false,
     sacredOath: prng.pick(sacredOaths),
 
-    knownSecrets: darkSecrets,
+    knownSecrets: [],
     hooksHeld: [],
     hooksOnMe: [],
     opinions: {},
@@ -4548,8 +5637,9 @@ function generateStoryCharacter(params: {
     }),
   };
 
-  // Synchronize traits with the V17 trait engine immediately
+  // Synchronize traits with the V17 trait engine and initialize 1-2 skill passions
   syncCharacterTraits(newChar);
+  ensureCharacterPassions(newChar);
 
   return newChar;
 }
@@ -4816,7 +5906,7 @@ export function autoPopulateCurrentTerrain(existingWorld: WorldState): WorldStat
 
   const lockedRealms = (working.realms || []).filter((r) => r.lockedFromAutoSim);
   const lockedCounties = (working.counties || []).filter((c) => c.lockedFromAutoSim);
-  const lockedBurgs = (working.burgs || []).filter((b) => b.lockedFromAutoSim);
+  const lockedBurgs = (working.burgs || []).filter((b) => b.lockedFromAutoSim).map((b) => ({ ...b }));
   const lockedChars = (working.characters || []).filter((c) => c.lockedFromAutoSim);
 
   const mergedRealms = [
@@ -4839,10 +5929,30 @@ export function autoPopulateCurrentTerrain(existingWorld: WorldState): WorldStat
     ...generated.characters.filter((gc) => !lockedChars.some((lc) => lc.id === gc.id)),
   ];
 
-  // Re-bind locked burgs onto valid cells & preserve custom authored borders
+  // Re-bind locked burgs onto valid land cells & preserve custom authored borders/routes
   for (const lb of mergedBurgs) {
     if (!lb.lockedFromAutoSim) continue;
-    const cell = lb.cellIndex !== undefined ? generated.cells[lb.cellIndex] : undefined;
+    let cell = lb.cellIndex !== undefined ? generated.cells[lb.cellIndex] : undefined;
+    if (!cell || cell.elevation < seaLevel) {
+      let bestLand: WorldCell | undefined;
+      let bestDist = Infinity;
+      for (const candidate of generated.cells) {
+        if (candidate.elevation < seaLevel) continue;
+        const dist = Math.hypot(candidate.x - lb.x, candidate.y - lb.y);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestLand = candidate;
+        }
+      }
+      if (bestLand) {
+        cell = bestLand;
+        lb.cellIndex = bestLand.index;
+        if (bestDist > 24) {
+          lb.x = bestLand.x;
+          lb.y = bestLand.y;
+        }
+      }
+    }
     if (cell) {
       if (!lb.stateId || lb.stateId === 'independent') {
         lb.stateId = cell.realmId || mergedRealms[0]?.id || 'independent';
@@ -4853,6 +5963,21 @@ export function autoPopulateCurrentTerrain(existingWorld: WorldState): WorldStat
     }
   }
 
+  const customRoutes = (working.tradeNetwork?.routes || []).filter((r) => r.isCustom);
+  const customRouteIds = new Set(customRoutes.map((r) => r.id));
+  const customCaravans = (working.tradeNetwork?.caravans || []).filter((c) => customRouteIds.has(c.routeId));
+  const mergedTradeNetwork =
+    customRoutes.length > 0 && generated.tradeNetwork
+      ? {
+          ...generated.tradeNetwork,
+          routes: [
+            ...generated.tradeNetwork.routes.filter((r) => !customRouteIds.has(r.id)),
+            ...customRoutes,
+          ],
+          caravans: [...(generated.tradeNetwork.caravans || []), ...customCaravans],
+        }
+      : generated.tradeNetwork;
+
   const nextWorld: WorldState = {
     ...generated,
     realms: mergedRealms,
@@ -4861,6 +5986,9 @@ export function autoPopulateCurrentTerrain(existingWorld: WorldState): WorldStat
     characters: mergedChars,
     customRivers: working.customRivers || [],
     mapPins: working.mapPins || [],
+    customBorders: working.customBorders || [],
+    borderKindOverrides: working.borderKindOverrides ? { ...working.borderKindOverrides } : undefined,
+    tradeNetwork: mergedTradeNetwork,
     appMode: working.appMode || 'builder',
     playerRealmId:
       working.playerRealmId && mergedRealms.some((r) => r.id === working.playerRealmId)
@@ -4889,6 +6017,7 @@ export function placeCustomBurg(
     name?: string;
     type?: Burg['type'];
     realmId?: string;
+    countyId?: string;
     population?: number;
   }
 ): WorldState {
@@ -4896,7 +6025,7 @@ export function placeCustomBurg(
   let bestCell: WorldCell | null = null;
   let bestDist = Infinity;
   for (const c of world.cells) {
-    if (c.elevation < seaLevel) continue;
+    if (c.elevation < seaLevel || c.isLake) continue;
     const d = Math.hypot(c.x - x, c.y - y);
     if (d < bestDist) {
       bestDist = d;
@@ -4920,6 +6049,7 @@ export function placeCustomBurg(
     'independent';
   const realm = world.realms.find((r) => r.id === resolvedRealmId);
   const resolvedCountyId =
+    options?.countyId ||
     bestCell.countyId ||
     world.counties.find((ct) => ct.realmId === resolvedRealmId)?.id ||
     'unassigned';
@@ -4979,7 +6109,7 @@ export function placeCustomBurg(
     population: defaultPop,
     carryingCapacity: Math.round(defaultPop * 1.4),
     isCapital: chosenType === 'Capital Citadel',
-    tradeGood: exportsList[0] || 'Grain',
+    tradeGood: canonicalizeTradeGood(exportsList[0] || 'Grain'),
     culture: cultureName,
     exports: exportsList,
     imports: importsList,
@@ -4991,11 +6121,27 @@ export function placeCustomBurg(
     lockedFromAutoSim: true,
     ownerId: county?.rulerId || realm?.rulerId,
   };
+  ensureBurgTaverns(newBurg, world);
+
+  const isCapitalPlacement = chosenType === 'Capital Citadel' && resolvedRealmId !== 'independent';
+  const nextBurgs = [
+    ...world.burgs.map((b) =>
+      isCapitalPlacement && b.stateId === resolvedRealmId && b.isCapital
+        ? { ...b, isCapital: false }
+        : b
+    ),
+    newBurg,
+  ];
+  const nextRealms = isCapitalPlacement
+    ? world.realms.map((r) => (r.id === resolvedRealmId ? { ...r, capitalBurgId: newBurg.id } : r))
+    : world.realms;
 
   return {
     ...world,
-    burgs: [...world.burgs, newBurg],
+    burgs: nextBurgs,
+    realms: nextRealms,
     paintRevision: (world.paintRevision || 0) + 1,
+    territoryRevision: (world.territoryRevision || 0) + 1,
     burgRevision: (world.burgRevision || 0) + 1,
   };
 }

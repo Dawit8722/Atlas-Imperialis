@@ -111,10 +111,41 @@ export const SettlementBlueprintPanel: React.FC<SettlementBlueprintPanelProps> =
     });
   }, [blueprint.slots, slotStates, dev, filter]);
 
+  const isBuilderMode = world.appMode === 'builder';
+
   const runSlotUpgrade = (slotId: string) => {
     if (!onUpdateWorld) return;
     const next = cloneWorldState(world);
     const res = constructOrUpgradeBespokeSlot(burg.id, slotId, next);
+    if (!res.success && isBuilderMode) {
+      const targetBurg = next.burgs.find((b) => b.id === burg.id);
+      const slot = blueprint.slots.find((s) => s.id === slotId);
+      if (targetBurg && slot) {
+        if (!targetBurg.buildingSlots) targetBurg.buildingSlots = {};
+        const curLvl = targetBurg.buildingSlots[slotId]?.level || 0;
+        const nextDef = slot.levels.find((l) => l.level === curLvl + 1);
+        if (nextDef) {
+          targetBurg.buildingSlots[slotId] = {
+            level: nextDef.level,
+            dilapidated: false,
+            monthsUnmaintained: 0,
+          };
+          targetBurg.developmentLevel = Math.max(
+            targetBurg.developmentLevel ?? 10,
+            slot.unlockDev,
+            nextDef.minDev
+          );
+          targetBurg.lockedFromAutoSim = true;
+          next.burgRevision = (next.burgRevision || 0) + 1;
+          setNotice({
+            ok: true,
+            text: `Builder constructed ${nextDef.name} (Lv.${nextDef.level}) at ${targetBurg.name}.`,
+          });
+          onUpdateWorld(next);
+          return;
+        }
+      }
+    }
     setNotice({ ok: res.success, text: res.message });
     if (res.success) {
       onUpdateWorld(next);
@@ -383,7 +414,7 @@ export const SettlementBlueprintPanel: React.FC<SettlementBlueprintPanelProps> =
 
           const isHighlighted = hoveredSlotId === slot.id || selectedSlotId === slot.id;
 
-          if (!isUnlocked) {
+          if (!isUnlocked && !isBuilderMode) {
             return (
               <div
                 key={slot.id}
@@ -410,7 +441,7 @@ export const SettlementBlueprintPanel: React.FC<SettlementBlueprintPanelProps> =
                     </div>
                   </div>
                 </div>
-                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-stone-900 border border-stone-700 text-amber-400/90 shrink-0">
+                <span className="text-[11px] font-mono tabular-nums text-amber-400/90 shrink-0">
                   Dev {slot.unlockDev}
                 </span>
               </div>
@@ -496,9 +527,9 @@ export const SettlementBlueprintPanel: React.FC<SettlementBlueprintPanelProps> =
                   <button
                     type="button"
                     onClick={() => runSlotUpgrade(slot.id)}
-                    disabled={!onUpdateWorld || !canMeetDevForNext}
-                    className={`px-2.5 py-1.5 rounded-md text-[10px] font-semibold shrink-0 flex items-center gap-1 transition-colors ${
-                      canMeetDevForNext
+                    disabled={!onUpdateWorld || (!canMeetDevForNext && !isBuilderMode)}
+                    className={`px-2.5 py-1.5 rounded-md text-[10px] font-semibold shrink-0 flex items-center gap-1 transition-colors whitespace-nowrap ${
+                      canMeetDevForNext || isBuilderMode
                         ? 'bg-amber-600/25 hover:bg-amber-600/40 text-amber-200 border border-amber-500/50 cursor-pointer'
                         : 'bg-stone-900 text-stone-500 border border-stone-800 cursor-not-allowed'
                     }`}
@@ -507,6 +538,11 @@ export const SettlementBlueprintPanel: React.FC<SettlementBlueprintPanelProps> =
                       <>
                         <Coins className="w-3 h-3" />
                         {currentLvl === 0 ? 'Build' : 'Upgrade'}
+                      </>
+                    ) : isBuilderMode ? (
+                      <>
+                        <Hammer className="w-3 h-3" />
+                        {currentLvl === 0 ? 'Builder Place' : 'Builder Upgrade'}
                       </>
                     ) : (
                       <>
