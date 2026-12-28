@@ -1,6 +1,17 @@
 import { WorldState, Burg, BurgDemographics } from '../types/world';
-import { updateBurgFoodSecurity } from './economyEngine';
+import { worldRand } from './proceduralDepthCore';
+import { updateBurgFoodSecurity, isFamineGrainPrice } from './economyEngine';
 import { generateUniqueId } from './v17GrandStrategyEngine';
+import { ReligionEngine } from './religion/religionEngine';
+import { CultureEngine } from './culture/cultureEngine';
+import { computeBiomeClimateHabitability, getBurgMiningSummary } from './miningEngine';
+import { computeSettlementEconomicProfile } from './settlementDevelopmentEngine';
+import { hasBurgTech } from './techEngine';
+import { getRealmEffectiveMasteries } from './lifestyleEngine';
+import {
+  stepPendingRipplesMonthly,
+  stepSettlementLaborAndNeeds,
+} from './consequenceDensityEngine';
 
 // ============================================================================
 // ECOLOGICAL CARRYING CAPACITY & NATURAL DEMOGRAPHIC DYNAMICS
@@ -35,39 +46,69 @@ export class CarryingCapacityEngine {
       if (cell.elevation > 0.60) baseCap *= Math.max(0.55, 1.0 - (cell.elevation - 0.60) * 1.1);
     }
 
-    // Civic Development (aqueducts, sanitation, paved roads, irrigation canals)
-    const dev = burg.developmentLevel || 30;
-    baseCap *= 0.84 + (dev / 100) * 0.58;
+    // Civic Development, Devastation & Bespoke Infrastructure (aqueducts, sanitation, cisterns, granaries)
+    const econProfile = computeSettlementEconomicProfile(burg);
+    baseCap *= econProfile.carryingCapMult;
 
-    // Trade Route Connectivity lifts sustainable urban food supply
+    // Trade Route Connectivity lifts sustainable urban food supply (amplified by harbors/bourses)
     const routeCount = burg.connectedRouteCount || 1;
-    baseCap += Math.min(14000, routeCount * 1250);
+    baseCap += Math.min(18000, Math.round(routeCount * 1250 * Math.min(1.5, econProfile.tradeVolumeMult)));
 
-    // Infrastructure & Agricultural Building Expansions
-    const buildings = burg.buildings || [];
-    for (const bId of buildings) {
-      const lower = bId.toLowerCase();
-      if (lower.includes('mill') || lower.includes('silo') || lower.includes('granary')) {
-        const tier = lower.includes('_2') || lower.includes('imperial') || lower.includes('wind') ? 2 : 1;
-        baseCap += tier * 3800;
-      } else if (lower.includes('wall') || lower.includes('curtain')) {
-        baseCap += 1400;
-      } else if (lower.includes('keep') || lower.includes('citadel')) {
-        baseCap += 1800;
-      } else if (lower.includes('guild') || lower.includes('bourse')) {
-        baseCap += 2400;
+    // Bespoke Slot Carrying Capacity Expansions (falls back to legacy buildings scan if uninitialized)
+    if (econProfile.maintenance.carryingCapBonus > 0) {
+      baseCap += econProfile.maintenance.carryingCapBonus;
+    } else {
+      const buildings = burg.buildings || [];
+      for (const bId of buildings) {
+        const lower = bId.toLowerCase();
+        if (lower.includes('mill') || lower.includes('silo') || lower.includes('granary')) {
+          const tier = lower.includes('_2') || lower.includes('imperial') || lower.includes('wind') ? 2 : 1;
+          baseCap += tier * 3800;
+        } else if (lower.includes('wall') || lower.includes('curtain')) {
+          baseCap += 1400;
+        } else if (lower.includes('keep') || lower.includes('citadel')) {
+          baseCap += 1800;
+        } else if (lower.includes('guild') || lower.includes('bourse')) {
+          baseCap += 2400;
+        }
       }
     }
-    const weatherHarvestMod = w.activeWeatherMod?.harvestMult ?? 1.0;
+    const weatherHarvestMod = (w.activeWeatherMod?.harvestMult ?? 1.0) * (w.climateEpoch?.harvestMult ?? 1.0);
     baseCap *= Math.max(0.75, Math.min(1.15, 0.72 + weatherHarvestMod * 0.28));
-    if (w.activeWeather?.frozenSeaLanes && cell?.isCoast) {
+    if ((w.activeWeather?.frozenSeaLanes || w.climateEpoch?.frozenSeaLanes) && cell?.isCoast) {
       baseCap *= 0.92;
     }
     if (burg.isCapital) {
       baseCap *= 1.12;
     }
 
-    return Math.max(1400, Math.round(baseCap));
+    const realm = w.realms?.find((r) => r.id === burg.stateId);
+    const rel = ReligionEngine.getCompiledReligion(w, realm?.religionId || realm?.religion);
+    const cult = CultureEngine.getCompiledCulture(w, burg.cultureId || burg.culture || realm?.cultureId || realm?.culture);
+    const heldRelicsCount = (w.sacredRelics || []).filter((sr) => sr.holderBurgId === burg.id).length;
+    const relicUrbanPull = heldRelicsCount > 0 ? 1 + Math.min(0.08, heldRelicsCount * 0.04) : 1.0;
+    baseCap *= (rel?.carryingCapMult ?? 1.0) * (cult?.carryingCapMult ?? 1.0) * relicUrbanPull;
+
+    const habitability = computeBiomeClimateHabitability(cell, (burg.x || 1) * 31 + (burg.y || 1) * 17);
+    const mineSummary = getBurgMiningSummary(burg);
+    baseCap *= habitability.capMultiplier * mineSummary.carryingCapMult;
+
+    if (hasBurgTech(burg, 'heavy_moldboard_plow')) baseCap *= 1.12;
+    if (
+      hasBurgTech(burg, 'polder_drainage') &&
+      (cell?.isRiver || cell?.isCoast || cell?.biome === 'Misty Wetland')
+    ) {
+      baseCap *= 1.25;
+    }
+    if (hasBurgTech(burg, 'guild_charter_universities')) baseCap *= 1.12;
+    const realmEff = realm ? getRealmEffectiveMasteries(realm, w) : null;
+    const capBonus =
+      (realmEff?.has('polder_and_granary_warden') ? 0.1 * realmEff.strength('polder_and_granary_warden') : 0) +
+      (realmEff?.has('royal_estate_surveyor') ? 0.12 * realmEff.strength('royal_estate_surveyor') : 0) +
+      (realmEff?.has('grand_chirurgeon_warden') ? 0.08 * realmEff.strength('grand_chirurgeon_warden') : 0);
+    if (capBonus > 0) baseCap *= 1 + capBonus;
+
+    return Math.max(900, Math.round(baseCap));
   }
 
   /**
@@ -75,7 +116,8 @@ export class CarryingCapacityEngine {
    */
   static computeBurgDemographics(
     burg: Burg,
-    annualGrowthRatePct: number
+    annualGrowthRatePct: number,
+    w?: WorldState
   ): BurgDemographics {
     const pop = Math.max(100, burg.population || 1500);
     const dev = burg.developmentLevel || 30;
@@ -84,70 +126,86 @@ export class CarryingCapacityEngine {
     const hasCathedral = burg.isHolySite || buildings.some((b) => b.toLowerCase().includes('wonder') || b.toLowerCase().includes('cathedral'));
     const hasGuild = buildings.some((b) => b.toLowerCase().includes('guild') || b.toLowerCase().includes('bourse'));
 
-    // Base shares by settlement role
-    let artisanShare = 0.14;
-    let clergyShare = 0.04;
-    let urbanSharePct = 22;
+    // Base shares by settlement role (medieval continental target: ~78-82% peasantry, 14-18% artisans, 2-3% clergy, 1.2-1.8% garrisons)
+    let artisanShare = 0.06;
+    let clergyShare = 0.014;
+    let urbanSharePct = 12;
 
     if (burg.type === 'Capital Citadel') {
-      artisanShare = 0.40 + (dev / 100) * 0.08;
-      clergyShare = 0.09;
-      urbanSharePct = 76;
+      artisanShare = 0.16 + (dev / 100) * 0.04;
+      clergyShare = 0.030;
+      urbanSharePct = 56;
     } else if (burg.type === 'Royal Metropolis') {
-      artisanShare = 0.42 + (dev / 100) * 0.07;
-      clergyShare = 0.08;
-      urbanSharePct = 72;
+      artisanShare = 0.17 + (dev / 100) * 0.04;
+      clergyShare = 0.028;
+      urbanSharePct = 54;
     } else if (burg.type === 'Trade Port') {
-      artisanShare = 0.46 + (dev / 100) * 0.06;
-      clergyShare = 0.06;
-      urbanSharePct = 74;
-    } else if (burg.type === 'Market Town') {
-      artisanShare = 0.36 + (dev / 100) * 0.06;
-      clergyShare = 0.06;
+      artisanShare = 0.19 + (dev / 100) * 0.04;
+      clergyShare = 0.022;
       urbanSharePct = 58;
+    } else if (burg.type === 'Market Town') {
+      artisanShare = 0.13 + (dev / 100) * 0.03;
+      clergyShare = 0.022;
+      urbanSharePct = 40;
     } else if (burg.type === 'Ancient Sanctuary') {
-      artisanShare = 0.16;
-      clergyShare = 0.34;
-      urbanSharePct = 42;
+      artisanShare = 0.08;
+      clergyShare = 0.09;
+      urbanSharePct = 26;
     } else if (burg.type === 'Border Fortress') {
-      artisanShare = 0.16;
-      clergyShare = 0.05;
-      urbanSharePct = 36;
+      artisanShare = 0.07;
+      clergyShare = 0.016;
+      urbanSharePct = 20;
     } else if (burg.type === 'Fishing Port') {
-      artisanShare = 0.24;
-      clergyShare = 0.04;
-      urbanSharePct = 34;
+      artisanShare = 0.09;
+      clergyShare = 0.016;
+      urbanSharePct = 20;
     } else if (burg.type === 'Farming Village') {
-      artisanShare = 0.11;
-      clergyShare = 0.035;
-      urbanSharePct = 15;
+      artisanShare = 0.05;
+      clergyShare = 0.012;
+      urbanSharePct = 10;
     } else if (burg.type === 'Mountain Hamlet') {
-      artisanShare = 0.13;
-      clergyShare = 0.035;
-      urbanSharePct = 16;
+      artisanShare = 0.05;
+      clergyShare = 0.012;
+      urbanSharePct = 11;
     }
 
-    if (hasGuild) artisanShare += 0.04;
-    if (hasCathedral) clergyShare += 0.03;
+    const econProfile = computeSettlementEconomicProfile(burg);
+    const artisanDevLift = Math.max(-0.01, Math.min(0.03, (econProfile.artisanOutputMult - 1.0) * 0.025));
+    artisanShare = Math.max(0.04, Math.min(0.32, artisanShare + artisanDevLift));
+    if (hasGuild) artisanShare += 0.015;
+    if (hasCathedral) clergyShare += 0.008;
 
-    // Soldiery derived directly from garrison + watch
-    const rawGarrison = burg.garrisonCount || Math.round(pop * 0.035);
-    const soldiery = Math.min(Math.round(pop * 0.42), Math.max(12, rawGarrison));
-    const clergy = Math.max(4, Math.round(pop * clergyShare));
-    const artisans = Math.max(15, Math.round(Math.min(pop - soldiery - clergy - Math.round(pop * 0.18), pop * artisanShare)));
+    if (w) {
+      const realm = w.realms?.find((r) => r.id === burg.stateId);
+      const rel = ReligionEngine.getCompiledReligion(w, realm?.religionId || realm?.religion);
+      if (rel?.clericalShareBonus) {
+        clergyShare = Math.max(0.008, Math.min(0.16, clergyShare + rel.clericalShareBonus * 0.3));
+      }
+    }
+
+    // Soldiery derived from garrison + watch, capped realistically relative to settlement pop
+    const rawGarrison = burg.garrisonCount
+      ? Math.max(Math.round(pop * 0.012), Math.min(burg.garrisonCount, Math.round(pop * 0.024)))
+      : Math.round(pop * 0.014);
+    const soldiery = Math.min(Math.round(pop * 0.08), Math.max(8, rawGarrison));
+    const clergy = Math.max(2, Math.round(pop * clergyShare));
+    const minPeasantReserve = Math.round(pop * (burg.type === 'Farming Village' || burg.type === 'Mountain Hamlet' ? 0.88 : 0.62));
+    const artisans = Math.max(8, Math.round(Math.min(Math.max(0, pop - soldiery - clergy - minPeasantReserve), pop * artisanShare)));
     const peasantry = Math.max(20, pop - soldiery - clergy - artisans);
 
+    const urbanDevLift = Math.round(Math.max(-4, Math.min(8, (dev - 30) * 0.10)));
     return {
       peasantry,
       artisans,
       clergy,
       soldiery,
-      urbanSharePct: Math.min(92, Math.max(10, Math.round(urbanSharePct + (hasGuild ? 4 : 0)))),
+      urbanSharePct: Math.min(72, Math.max(8, Math.round(urbanSharePct + urbanDevLift + (hasGuild ? 3 : 0)))),
       annualGrowthRatePct: Math.round(annualGrowthRatePct * 100) / 100,
     };
   }
 
   static getUrbanPopulationFloor(burg: Burg): number {
+    if ((burg.devastation || 0) >= 60) return 500;
     if (burg.isCapital || burg.type === 'Capital Citadel') return 3500;
     if (burg.type === 'Royal Metropolis' || burg.type === 'Trade Port' || burg.type === 'Market Town') {
       return 1200;
@@ -291,7 +349,11 @@ export class CarryingCapacityEngine {
         charById
       );
       CarryingCapacityEngine.syncSettlementTierAndType(b, w);
-      b.demographics = CarryingCapacityEngine.computeBurgDemographics(b, annualGrowthPct);
+      b.demographics = CarryingCapacityEngine.computeBurgDemographics(b, annualGrowthPct, w);
+    }
+
+    if (applyDemographicTick) {
+      stepPendingRipplesMonthly(w);
     }
 
     // Automatic Capital Relocation if an official capital collapses (< 2,000 souls) while a loyal metropolis (> 20,000) thrives
@@ -322,19 +384,25 @@ export class CarryingCapacityEngine {
         CarryingCapacityEngine.syncSettlementTierAndType(cap, w);
         CarryingCapacityEngine.syncSettlementTierAndType(newCap, w);
         if (realm.rulerId) {
+          newCap.ownerId = realm.rulerId;
+          const newCapHolding = (w.holdings || []).find(
+            (h) => h.id === newCap.id || h.id === `holding_${newCap.id}`
+          );
+          if (newCapHolding) newCapHolding.ownerId = realm.rulerId;
           const monarch = charById.get(realm.rulerId);
           if (monarch) {
+            if (monarch.title) newCap.rulerTitle = monarch.title;
             monarch.countyId = newCap.countyId || monarch.countyId;
             monarch.provinceId = newCap.countyId || monarch.provinceId;
             monarch.homeBurgId = newCap.id;
           }
         }
         if (!w.history) w.history = [];
-        w.history.unshift({
+        w.history.push({
           id: generateUniqueId('hist_cap_reloc'),
           year: w.currentYear,
           title: `Seat of ${realm.name} Relocated to ${newCap.name}`,
-          category: 'Coronation',
+          category: 'Diplomacy',
           description: `With the old capital ${cap.name} hollowed to ${Math.round(cap.population || 0).toLocaleString()} souls, the Crown moved its royal chancery and seat of rule to the thriving city of ${newCap.name} (${Math.round(newCap.population || 0).toLocaleString()} citizens).`,
           realmId: realm.id,
           primaryActorId: realm.rulerId,
@@ -355,19 +423,17 @@ export class CarryingCapacityEngine {
     countyById?: Map<string, any>,
     charById?: Map<string, any>
   ): number {
-    if (applyDemographicTick && (b.riotCooldownMonths || 0) > 0) {
-      b.riotCooldownMonths = Math.max(0, (b.riotCooldownMonths || 0) - 1);
-    }
+    // riotCooldownMonths is decremented once per month in v17GrandStrategyEngine to avoid double-ticking.
 
     // A. Chronic Famine & Bread Riots (requires confirmed grain scarcity/inflation, resets on riot, decays rapidly when fed)
     const bGrain = w.economy?.burgMarkets?.[b.id]?.markets?.['Grain'];
-    const grainStressed = !bGrain || bGrain.currentPrice >= 3.2 || bGrain.stockpile <= 5;
+    const grainStressed = !bGrain || isFamineGrainPrice(bGrain.currentPrice) || bGrain.stockpile <= 5;
     if (b.foodSecurity === 'FAMINE' && b.isStarving && grainStressed) {
       b.starvingMonths = (b.starvingMonths || 0) + 1;
       const solLow = (b.standardOfLiving ?? 0.65) < 0.72;
       const cooldownClear = (b.riotCooldownMonths || 0) <= 0;
 
-      if (applyDemographicTick && cooldownClear && solLow && b.starvingMonths >= 3 && Math.random() < 0.28) {
+      if (applyDemographicTick && cooldownClear && solLow && b.starvingMonths >= 3 && worldRand(w, 'famine_riot', b.id, 'trigger') < 0.28) {
         const owner = b.ownerId ? (charById ? charById.get(b.ownerId) : w.characters?.find((c) => c.id === b.ownerId)) : undefined;
         if (owner) {
           owner.stress = Math.min(300, (owner.stress || 0) + 20);
@@ -376,12 +442,12 @@ export class CarryingCapacityEngine {
         }
 
         b.developmentLevel = Math.max(5, (b.developmentLevel || 30) - 2);
-        b.riotCooldownMonths = 12;
+        b.riotCooldownMonths = 24;
         const priorMonths = b.starvingMonths;
         b.starvingMonths = 0;
 
         if (!w.history) w.history = [];
-        w.history.unshift({
+        w.history.push({
           id: generateUniqueId('hist_famine_riot'),
           year: w.currentYear,
           title: `Bread Riots in ${b.name}`,
@@ -403,10 +469,52 @@ export class CarryingCapacityEngine {
     const dev = b.developmentLevel || 30;
     const season = w.currentSeason || 'Summer';
 
+    const realm = w.realms?.find((r) => r.id === b.stateId);
+    const county = countyById ? countyById.get(b.countyId) : w.counties?.find((c) => c.id === b.countyId);
+    const rel = ReligionEngine.getCompiledReligion(w, realm?.religionId || realm?.religion);
+    const burgRelProfile = ReligionEngine.getCompiledReligion(
+      w,
+      b.religionId || county?.religionId || county?.religion || realm?.religionId || realm?.religion
+    );
+    const burgCult = CultureEngine.getCompiledCulture(
+      w,
+      b.cultureId || b.culture || county?.cultureId || county?.culture || realm?.cultureId || realm?.culture
+    );
+    const realmCult = CultureEngine.getCompiledCulture(w, realm?.cultureId || realm?.culture);
+    const combinedLaws = ReligionEngine.resolveReligiousSocialLaws(
+      w,
+      realm?.religionId || realm?.religion,
+      CultureEngine.toLawOverrides(burgCult || realmCult)
+    );
+
+    // Cultural-Religious Unrest Floor (syncretism, foreign culture/faith, bonded labor, law friction)
+    const isForeignReligion = Boolean(rel && burgRelProfile && rel.id !== burgRelProfile.id);
+    const syncretismLevel = rel?.syncretismLevel ?? 0;
+    const foreignFaithFloor = isForeignReligion
+      ? (syncretismLevel >= 2 ? 0 : syncretismLevel === 1 ? 3 : 7)
+      : 0;
+    const isForeignCulture = Boolean(burgCult && realmCult && burgCult.id !== realmCult.id);
+    const foreignCultureFloor = isForeignCulture
+      ? Math.max(0, 5 + (burgCult?.unrestOffset || 0))
+      : 0;
+    const bondedLaborFloor = combinedLaws.laborPolicy === 'bonded_labor' ? 4 : 0;
+    const frictionFloor = combinedLaws.culturalReligiousFriction || 0;
+    const culturalRelOffset = Math.max(0, (rel?.unrestOffset || 0) + (burgCult?.unrestOffset || 0));
+    const heresyFloor = b.hasHeresy ? 4 : 0;
+    const computedUnrestFloor = Math.min(
+      28,
+      Math.max(0, foreignFaithFloor + foreignCultureFloor + bondedLaborFloor + frictionFloor + culturalRelOffset + heresyFloor)
+    );
+    b.unrestFloor = computedUnrestFloor;
+    if (applyDemographicTick) {
+      b.unrest = Math.max(computedUnrestFloor, b.unrest || 0);
+    }
+
     // Environmental & trade vitality (slightly faster peaceful growth & recovery)
     const tradePull = Math.min(0.00055, ((b.connectedRouteCount || 1) - 1) * 0.00013);
-    const devVitality = 0.00072 + (dev / 100) * 0.00072 + tradePull; // ~0.9% - 2.2% baseline annual potential
-    const weatherMod = w.activeWeatherMod?.harvestMult ?? 1.0;
+    const fertilityModifier = (rel?.fertilityMult ?? 1.0) * (burgCult?.fertilityMult ?? 1.0);
+    const devVitality = (0.00072 + (dev / 100) * 0.00072 + tradePull) * fertilityModifier; // ~0.9% - 2.2% baseline annual potential
+    const weatherMod = (w.activeWeatherMod?.harvestMult ?? 1.0) * (w.climateEpoch?.harvestMult ?? 1.0);
     const seasonalFactor = (season === 'Winter' ? 0.72 : season === 'Autumn' ? 1.15 : 1.0) * Math.max(0.6, weatherMod);
 
     let monthlyDeltaRate = 0;
@@ -443,7 +551,19 @@ export class CarryingCapacityEngine {
     );
     if (activePlague) {
       const crowdAmplifier = Math.max(0.85, Math.min(1.8, loadRatio));
-      let plagueLoss = (0.006 + activePlague.lethality * 0.014) * crowdAmplifier;
+      const epidemicContagionMult = Math.max(0.65, 1.0 - (rel?.epidemicResistanceBonus ?? 0));
+      let plagueLoss = (0.006 + activePlague.lethality * 0.014) * crowdAmplifier * epidemicContagionMult;
+      if (hasBurgTech(b, 'lazaretto_quarantines')) {
+        plagueLoss *= 0.75;
+      }
+      const bRealm = w.realms?.find((r) => r.id === b.stateId);
+      const bEff = bRealm ? getRealmEffectiveMasteries(bRealm, w) : null;
+      const plagueRelief =
+        (bEff?.has('physic_almoner') ? 0.2 * bEff.strength('physic_almoner') : 0) +
+        (bEff?.has('grand_chirurgeon_warden') ? 0.25 * bEff.strength('grand_chirurgeon_warden') : 0);
+      if (plagueRelief > 0) {
+        plagueLoss *= Math.max(0.5, 1 - plagueRelief);
+      }
       const medMarket = w.economy?.burgMarkets?.[b.id]?.markets?.['Apothecary Remedies'];
       const medStock = medMarket?.stockpile || 0;
       const medNeed = Math.max(1, medMarket?.monthlyConsumption || 2);
@@ -466,6 +586,24 @@ export class CarryingCapacityEngine {
       monthlyDeltaRate = Math.min(monthlyDeltaRate, 0) - 0.0018;
     }
 
+    // E. War Devastation Emigration & Ruin Mortality
+    const devPct = b.devastation || 0;
+    if (devPct >= 25) {
+      monthlyDeltaRate -= ((devPct - 20) / 100) * 0.012;
+    }
+
+    // F. Plague Era Modulator Tide Mortality (when no discrete w.epidemics object is active)
+    const tide = w.activeEraModulator;
+    if (
+      !activePlague &&
+      tide &&
+      /plague|pestilence|pox|blight|fever/i.test(`${tide.name} ${tide.description}`)
+    ) {
+      const crowdAmp = Math.max(0.85, Math.min(1.6, loadRatio));
+      const lazMult = hasBurgTech(b, 'lazaretto_quarantines') ? 0.45 : 1.0;
+      monthlyDeltaRate -= 0.004 * crowdAmp * lazMult;
+    }
+
     const annualGrowthRatePct = ((Math.pow(1 + monthlyDeltaRate, 12) - 1) * 100);
 
     if (applyDemographicTick) {
@@ -473,6 +611,67 @@ export class CarryingCapacityEngine {
       const popChangeRatio = nextPop / currentPop;
       b.population = nextPop;
       b.levyPool = Math.max(15, Math.round(nextPop * 0.042));
+
+      // Rolling 10-year peak population & post-cataclysm/plague labor scarcity multiplier
+      const prevPeak = b.rollingPeakPop10Yr ?? currentPop;
+      const nextPeak = Math.max(nextPop, Math.round(prevPeak * 0.992));
+      b.rollingPeakPop10Yr = nextPeak;
+      b.laborScarcityMult =
+        nextPop < nextPeak * 0.85
+          ? Math.min(1.5, Math.round((nextPeak / Math.max(1, nextPop)) * 100) / 100)
+          : 1.0;
+      stepSettlementLaborAndNeeds(b, realm, w);
+
+      // Stage 2 Popular Revolt Escalation: Grievance Petition / Guild Charter Ultimatum at sustained Unrest >= 65
+      const startYr = w.settings?.year ?? 1042;
+      if (b.grievancePetitionPending) {
+        if ((b.unrest || 0) < 40) {
+          b.grievancePetitionPending = undefined;
+        } else {
+          b.grievancePetitionPending.monthsWaiting = (b.grievancePetitionPending.monthsWaiting || 0) + 1;
+        }
+      } else if (
+        (b.unrest || 0) >= 65 &&
+        (b.riotCooldownMonths || 0) <= 0 &&
+        (b.rebellionCooldownUntilYear || 0) <= w.currentYear &&
+        (w.currentYear - startYr) >= 2 &&
+        !(w.activeSieges || []).some((s) => s.holdingId === b.id || s.holdingId === `holding_${b.id}`)
+      ) {
+        const petitionType: NonNullable<Burg['grievancePetitionPending']>['type'] = b.isStarving
+          ? 'grain_dole'
+          : (b.type === 'Trade Port' || b.type === 'Market Town' || b.type === 'Royal Metropolis') &&
+            (b.developmentLevel || 0) >= 52
+          ? 'guild_charter'
+          : combinedLaws.laborPolicy === 'bonded_labor'
+          ? 'serf_emancipation'
+          : 'tax_relief';
+
+        b.grievancePetitionPending = {
+          type: petitionType,
+          issuedYear: w.currentYear,
+          monthsWaiting: 0,
+        };
+        const petitionLabel =
+          petitionType === 'grain_dole'
+            ? 'Emergency Grain Dole'
+            : petitionType === 'guild_charter'
+            ? 'Free Municipal Guild Charter'
+            : petitionType === 'serf_emancipation'
+            ? 'Charter of Manorial Emancipation'
+            : 'Tax Relief Petition';
+        if (!w.history) w.history = [];
+        w.history.push({
+          id: generateUniqueId('hist_petition'),
+          year: w.currentYear,
+          title: `${petitionLabel} Demanded in ${b.name}`,
+          category: 'Diplomacy',
+          description: `Burghers and commons in ${b.name} (Unrest ${Math.round(b.unrest || 0)}%) delivered a formal ${petitionLabel.toLowerCase()} ultimatum to ${realm?.name || 'the Crown'}.`,
+          realmId: b.stateId,
+          primaryActorId: b.ownerId || realm?.rulerId,
+          rootCauseTag: 'popular_grievance',
+          meta: { burgId: b.id },
+        });
+      }
 
       // Propagate organic rural growth/decline without 1-decimal rounding stalls or urban-famine death spirals
       if (w.cells && b.countyId && Math.abs(popChangeRatio - 1) > 0.0001) {

@@ -1,4 +1,5 @@
 import {
+  ClimateTemplate,
   Season,
   WeatherEvent,
   WeatherType,
@@ -7,6 +8,7 @@ import {
 } from '../types/world';
 import { PRNG } from '../utils/proceduralNoise';
 import { OceanCurrentsEngine } from './oceanCurrentsEngine';
+import { counterUnit, nextDeterministicId, worldRand } from './proceduralDepthCore';
 
 export const SEASONS: Season[] = ['Spring', 'Summer', 'Autumn', 'Winter'];
 
@@ -47,23 +49,34 @@ export function getSeasonForMonth(month: number): Season {
 /**
  * Maps a 1..12 calendar month (and optional 0..1 intra-month progress)
  * onto the continuous [0, 4) seasonal phase centered at:
- * Spring=0 (Apr), Summer=1 (Jul), Autumn=2 (Oct), Winter=3 (Jan).
+ * Spring=0 (mid-Apr, 4.5), Summer=1 (mid-Jul, 7.5), Autumn=2 (mid-Oct, 10.5), Winter=3 (mid-Jan, 1.5).
  */
 export function getSeasonalPhaseForMonth(month: number, dayProgress = 0.5): number {
   const safeMonth = Number.isFinite(month) ? month : 1;
-  const safeDay = clamp(Number.isFinite(dayProgress) ? dayProgress : 0.5, 0, 1);
-  // Month 4 (mid-Spring) -> phase ~0.0; Month 7 -> 1.0; Month 10 -> 2.0; Month 1 -> 3.0
-  const raw = (safeMonth - 4 + safeDay) / 3;
+  const safeDay = clamp(Number.isFinite(dayProgress) ? dayProgress : 0.5, 0, 0.9999);
+  const raw = (safeMonth - 4.5 + safeDay) / 3;
   return ((raw % 4) + 4) % 4;
+}
+
+export function getEffectiveSeason(
+  season: Season,
+  climateTemplate?: ClimateTemplate
+): Season {
+  if (climateTemplate !== 'Southern Hemisphere') return season;
+  const idx = SEASONS.indexOf(season);
+  const safeIdx = idx < 0 ? 0 : idx;
+  return SEASONS[(safeIdx + 2) % 4];
 }
 
 export function computeSeasonalState(
   phase: number,
-  weatherEvent?: WeatherEvent
+  weatherEvent?: WeatherEvent,
+  climateTemplate?: ClimateTemplate
 ): SeasonalState {
-  // Normalize continuous phase to [0, 4)
+  // Normalize continuous phase to [0, 4) and invert hemisphere season when in Southern Hemisphere
   const safePhase = Number.isFinite(phase) ? phase : 0;
-  const normalizedPhase = ((safePhase % 4) + 4) % 4;
+  const rawPhase = climateTemplate === 'Southern Hemisphere' ? safePhase + 2 : safePhase;
+  const normalizedPhase = ((rawPhase % 4) + 4) % 4;
 
   // Raised-cosine bell weighting centered at season integers:
   // 0: Spring, 1: Summer, 2: Autumn, 3: Winter
@@ -81,25 +94,13 @@ export function computeSeasonalState(
   const autumnWeight = weights[2] / weightSum;
   const winterWeight = weights[3] / weightSum;
 
-  // Determine current season by dominant weight for scannability
-  let seasonIndex = 0;
-  let maxW = springWeight;
-  if (summerWeight > maxW) {
-    maxW = summerWeight;
-    seasonIndex = 1;
-  }
-  if (autumnWeight > maxW) {
-    maxW = autumnWeight;
-    seasonIndex = 2;
-  }
-  if (winterWeight > maxW) {
-    maxW = winterWeight;
-    seasonIndex = 3;
-  }
-
+  // Shift by +0.5 so each season spans [center - 0.5, center + 0.5) cleanly
+  // and transitionProgress advances monotonically 0 -> 1 across the current season
+  const shiftedPhase = (normalizedPhase + 0.5) % 4;
+  const seasonIndex = Math.floor(shiftedPhase);
   const currentSeason = SEASONS[seasonIndex];
   const nextSeason = SEASONS[(seasonIndex + 1) % 4];
-  const transitionProgress = normalizedPhase - Math.floor(normalizedPhase);
+  const transitionProgress = shiftedPhase - seasonIndex;
 
   // Smooth snowline elevation (Spring ~0.72, Summer ~0.84, Autumn ~0.66, Winter ~0.44)
   let baseSnowline =
@@ -116,9 +117,22 @@ export function computeSeasonalState(
     );
   }
 
-  // Pack ice alpha (peaks in deep winter, gracefully melts away)
-  let packIceAlpha = clamp(winterWeight * 1.25 - 0.1, 0, 1);
-  if (weatherEvent?.frozenSeaLanes) {
+  if (climateTemplate === 'Equatorial') {
+    baseSnowline = clamp(Math.max(baseSnowline, 0.86), 0.82, 0.94);
+  } else if (climateTemplate === 'Glacial Age') {
+    baseSnowline = clamp(baseSnowline - 0.16, 0.28, 0.68);
+  } else if (climateTemplate === 'Nordic Boreal') {
+    baseSnowline = clamp(baseSnowline - 0.08, 0.34, 0.78);
+  }
+
+  // Pack ice alpha (peaks in deep winter, suppressed in Equatorial, reinforced in Glacial Age)
+  let packIceAlpha =
+    climateTemplate === 'Equatorial'
+      ? 0
+      : climateTemplate === 'Glacial Age'
+      ? clamp(winterWeight * 1.15 + 0.22, 0.15, 1)
+      : clamp(winterWeight * 1.25 - 0.1, 0, 1);
+  if (weatherEvent?.frozenSeaLanes && climateTemplate !== 'Equatorial') {
     packIceAlpha = Math.max(packIceAlpha, 0.85);
   }
 
@@ -172,7 +186,7 @@ function hexToRgb(hex: string): [number, number, number] {
     ];
   }
   const clean = trimmed.replace('#', '');
-  if (clean.length === 3) {
+  if (clean.length === 3 || clean.length === 4) {
     return [
       parseInt(clean[0] + clean[0], 16) || 0,
       parseInt(clean[1] + clean[1], 16) || 0,
@@ -201,7 +215,8 @@ export function blend4Colors(
   const [r2, g2, b2] = hexToRgb(c2);
   const [r3, g3, b3] = hexToRgb(c3);
   const wSum = w0 + w1 + w2 + w3;
-  const inv = wSum > 0 && Math.abs(wSum - 1) > 0.001 ? 1 / wSum : 1;
+  if (wSum <= 0) return `rgb(${r0},${g0},${b0})`;
+  const inv = Math.abs(wSum - 1) > 0.001 ? 1 / wSum : 1;
   const r = clamp(Math.round((r0 * w0 + r1 * w1 + r2 * w2 + r3 * w3) * inv), 0, 255);
   const g = clamp(Math.round((g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3) * inv), 0, 255);
   const b = clamp(Math.round((b0 * w0 + b1 * w1 + b2 * w2 + b3 * w3) * inv), 0, 255);
@@ -219,13 +234,13 @@ export function lerpColorHex(hexA: string, hexB: string, t: number): string {
 }
 
 export function getRandomNextSeason(current: Season, prng?: PRNG): Season {
-  const r1 = prng ? prng.next() : Math.random();
+  const r1 = prng ? prng.next() : counterUnit('weather_season', 'shift', current, weatherEventSeq, 'r1');
   // 70% natural progression to next season, 30% unseasonal jump or anomaly shift
   if (r1 < 0.7) {
     return getNextSeason(current);
   }
   const remaining = SEASONS.filter((s) => s !== current);
-  const r2 = prng ? prng.next() : Math.random();
+  const r2 = prng ? prng.next() : counterUnit('weather_season', 'shift', current, weatherEventSeq, 'r2');
   return remaining[Math.floor(r2 * remaining.length)];
 }
 
@@ -370,16 +385,210 @@ const SEASONAL_TEMPLATES: Record<Season, SeasonalEventTemplate[]> = {
   ],
 };
 
+const EQUATORIAL_TEMPLATES: Record<Season, SeasonalEventTemplate[]> = {
+  Spring: [
+    {
+      type: 'Spring Thaw & Deluge',
+      title: 'The Great Equatorial Monsoon',
+      description:
+        'Warm moisture-laden trade winds converge over rainforest canopies, unleashing daily torrential downpours across river basins.',
+      effect: 'Flooded lowland tracks · Rivers surge with silt · Lush bumper harvests',
+      snowlineOffset: 0.16,
+      frozenSeaLanes: false,
+    },
+    {
+      type: 'Clear & Fair',
+      title: 'Humid Trade Breezes',
+      description:
+        'Warm coastal winds sweep across emerald archipelagos under scattered towering cumulus clouds.',
+      effect: 'Smooth coastal navigation · Steady tropical spice and timber exports',
+      snowlineOffset: 0.18,
+      frozenSeaLanes: false,
+    },
+  ],
+  Summer: [
+    {
+      type: 'Spring Thaw & Deluge',
+      title: 'High-Sun Convectional Rains',
+      description:
+        'Daily afternoon cloudbursts drench interior highlands and keep mangrove deltas brimming with freshwater.',
+      effect: 'High river flux · Muddy caravan roads · Peak canopy growth',
+      snowlineOffset: 0.20,
+      frozenSeaLanes: false,
+    },
+    {
+      type: 'Clear & Fair',
+      title: 'Golden Dry-Spell Trades',
+      description:
+        'A brief lull in the rain belt opens clear tropical skies and brisk favorable seas for merchant fleets.',
+      effect: 'Prime maritime trade window · Rapid overland carriage',
+      snowlineOffset: 0.22,
+      frozenSeaLanes: false,
+    },
+  ],
+  Autumn: [
+    {
+      type: 'Autumn Gale & Tempest',
+      title: 'Warm-Sea Tropical Cyclone',
+      description:
+        'A deep barometric trough spawns fierce warm-core squalls that batter leeward harbors and coastal palm groves.',
+      effect: 'Rough coastal swells · Port delays · Heavy rainfall inland',
+      snowlineOffset: 0.14,
+      frozenSeaLanes: false,
+    },
+    {
+      type: 'Spring Thaw & Deluge',
+      title: 'Return of the Wet Monsoon',
+      description:
+        'Reversing equatorial winds bring weeks of steady soaking rain to terraced valleys and coastal wetlands.',
+      effect: 'Swollen rivers and deltas · Replenished reservoirs',
+      snowlineOffset: 0.16,
+      frozenSeaLanes: false,
+    },
+  ],
+  Winter: [
+    {
+      type: 'Clear & Fair',
+      title: 'Balmy Dry-Season Skies',
+      description:
+        'Even at the solstice, tropical warmth lingers beneath gentle offshore breezes and clear starlit nights.',
+      effect: 'Mild dry-season harvest · Unhindered year-round sea lanes',
+      snowlineOffset: 0.18,
+      frozenSeaLanes: false,
+    },
+    {
+      type: 'Autumn Gale & Tempest',
+      title: 'Equatorial Squall Line',
+      description:
+        'Sudden warm thunderheads roll along the trade convergence, whipping coastal lagoons into whitecaps.',
+      effect: 'Short-lived harbor gusts · Rapid inland rainfall',
+      snowlineOffset: 0.15,
+      frozenSeaLanes: false,
+    },
+  ],
+};
+
+const GLACIAL_TEMPLATES: Record<Season, SeasonalEventTemplate[]> = {
+  Winter: SEASONAL_TEMPLATES.Winter,
+  Spring: [
+    {
+      type: 'Heavy Blizzard',
+      title: 'Late-Spring Glacial Squall',
+      description:
+        'Biting polar gales prolong the winter freeze, locking highland passes and outer fjords beneath drifted snow.',
+      effect: 'Delayed thaw · Heavy foraging strain · Mountain roads closed',
+      snowlineOffset: -0.22,
+      frozenSeaLanes: true,
+    },
+    {
+      type: 'Spring Thaw & Deluge',
+      title: 'Meltwater Breakup & Ice Floes',
+      description:
+        'Brief rising daylight cracks river ice and drives foaming meltwater surges past frozen lowland marshes.',
+      effect: 'Floating river ice · Treacherous crossings · Short spring melt',
+      snowlineOffset: -0.10,
+      frozenSeaLanes: false,
+    },
+    {
+      type: 'Clear & Fair',
+      title: 'Pale Frost Thaw',
+      description:
+        'Thin golden light warms south-facing slopes while deep valleys remain wrapped in gleaming frost.',
+      effect: 'Crisp travel conditions · Ice roads still passable',
+      snowlineOffset: -0.14,
+      frozenSeaLanes: false,
+    },
+  ],
+  Summer: [
+    {
+      type: 'Clear & Fair',
+      title: 'Brief Arctic Sun',
+      description:
+        'Long pale midsummer days melt lowland snowbanks and open coastal channels for a precious sailing season.',
+      effect: 'Ice-free summer harbors · Peak short-season foraging and timbering',
+      snowlineOffset: -0.02,
+      frozenSeaLanes: false,
+    },
+    {
+      type: 'Autumn Gale & Tempest',
+      title: 'Cold Subpolar Gale',
+      description:
+        'Fierce sleet-bearing winds sweep off the ice sheets across grey coastal waters and rocky tundra.',
+      effect: 'Rough icy seas · Delayed shipping · Early frost warning',
+      snowlineOffset: -0.12,
+      frozenSeaLanes: false,
+    },
+    {
+      type: 'Heavy Blizzard',
+      title: 'Unseasonal Ice-Sheet Tempest',
+      description:
+        'A cold dome spills down from the glaciers, burying highland pastures beneath mid-year sleet and snow.',
+      effect: 'Shortened growing season · High livestock and march attrition',
+      snowlineOffset: -0.18,
+      frozenSeaLanes: false,
+    },
+  ],
+  Autumn: [
+    {
+      type: 'Alpine Whiteout',
+      title: 'Early Polar Freeze',
+      description:
+        'Rime and freezing fog descend weeks early as coastal bays begin sealing with fresh sea ice.',
+      effect: 'Freezing harbors · Early winter stores sealed · Snowline drops sharply',
+      snowlineOffset: -0.22,
+      frozenSeaLanes: true,
+    },
+    {
+      type: 'Autumn Gale & Tempest',
+      title: 'Sleet Tempest of the Fjords',
+      description:
+        'Driving freezing rain and northern swells lash maritime towns before the long dark season settles in.',
+      effect: 'Icy rigging and rough coastal swells · High transit delays',
+      snowlineOffset: -0.16,
+      frozenSeaLanes: false,
+    },
+  ],
+};
+
+function getWeatherTemplatePool(
+  season: Season,
+  climateTemplate?: ClimateTemplate
+): SeasonalEventTemplate[] {
+  if (climateTemplate === 'Equatorial') {
+    return EQUATORIAL_TEMPLATES[season] || EQUATORIAL_TEMPLATES.Spring;
+  }
+  if (climateTemplate === 'Glacial Age') {
+    return GLACIAL_TEMPLATES[season] || GLACIAL_TEMPLATES.Winter;
+  }
+  const base = SEASONAL_TEMPLATES[season] || SEASONAL_TEMPLATES.Spring;
+  if (climateTemplate === 'Nordic Boreal') {
+    const filtered = base.filter((t) => t.type !== 'Scorching Heatwave');
+    return filtered.length > 0 ? filtered : base;
+  }
+  if (climateTemplate === 'Arid Steppe') {
+    const filtered = base.filter(
+      (t) => t.type !== 'Sea Pack Ice' && t.type !== 'Alpine Whiteout'
+    );
+    return filtered.length > 0 ? filtered : base;
+  }
+  return base;
+}
+
 let weatherEventSeq = 0;
 
 export function generateSeasonalWeather(
   season: Season,
   world?: WorldState,
-  prng?: PRNG
+  prng?: PRNG,
+  seasonAlreadyEffective = false
 ): WeatherEvent {
-  const templates = SEASONAL_TEMPLATES[season] || SEASONAL_TEMPLATES.Spring;
-  const r1 = prng ? prng.next() : Math.random();
-  const r2 = prng ? prng.next() : Math.random();
+  const climateTemplate = world?.settings?.climateTemplate;
+  const effectiveSeason = seasonAlreadyEffective
+    ? season
+    : getEffectiveSeason(season, climateTemplate);
+  const templates = getWeatherTemplatePool(effectiveSeason, climateTemplate);
+  const r1 = prng ? prng.next() : worldRand(world, 'weather_event', effectiveSeason, `t:${weatherEventSeq}`);
+  const r2 = prng ? prng.next() : worldRand(world, 'weather_event', effectiveSeason, `r:${weatherEventSeq}`);
   const tmpl = templates[Math.floor(r1 * templates.length)];
 
   const affectedRealm =
@@ -390,8 +599,8 @@ export function generateSeasonalWeather(
   weatherEventSeq = (weatherEventSeq + 1) % 100000;
 
   return {
-    id: `weather_${season.toLowerCase()}_${Date.now()}_${weatherEventSeq}`,
-    season,
+    id: nextDeterministicId(world, `weather_${effectiveSeason.toLowerCase()}`),
+    season: effectiveSeason,
     type: tmpl.type,
     title: tmpl.title,
     description: tmpl.description,
@@ -405,15 +614,20 @@ export function generateSeasonalWeather(
 export function generateSpontaneousAnomaly(
   season: Season,
   world?: WorldState,
-  prng?: PRNG
+  prng?: PRNG,
+  seasonAlreadyEffective = false
 ): WeatherEvent {
+  const climateTemplate = world?.settings?.climateTemplate;
+  const effectiveSeason = seasonAlreadyEffective
+    ? season
+    : getEffectiveSeason(season, climateTemplate);
   // Specifically pick an intense or disruptive weather anomaly (non Clear & Fair)
-  const all = SEASONAL_TEMPLATES[season] || SEASONAL_TEMPLATES.Spring;
+  const all = getWeatherTemplatePool(effectiveSeason, climateTemplate);
   const disruptive = all.filter((t) => t.type !== 'Clear & Fair');
   const pool = disruptive.length > 0 ? disruptive : all;
 
-  const r1 = prng ? prng.next() : Math.random();
-  const r2 = prng ? prng.next() : Math.random();
+  const r1 = prng ? prng.next() : worldRand(world, 'weather_anomaly', effectiveSeason, `t:${weatherEventSeq}`);
+  const r2 = prng ? prng.next() : worldRand(world, 'weather_anomaly', effectiveSeason, `r:${weatherEventSeq}`);
   const tmpl = pool[Math.floor(r1 * pool.length)];
 
   const affectedRealm =
@@ -424,8 +638,8 @@ export function generateSpontaneousAnomaly(
   weatherEventSeq = (weatherEventSeq + 1) % 100000;
 
   return {
-    id: `anomaly_${season.toLowerCase()}_${Date.now()}_${weatherEventSeq}`,
-    season,
+    id: nextDeterministicId(world, `anomaly_${effectiveSeason.toLowerCase()}`),
+    season: effectiveSeason,
     type: tmpl.type,
     title: `⚡ Climatic Anomaly: ${tmpl.title}`,
     description: tmpl.description,
@@ -550,7 +764,7 @@ export function recordWeatherAndTriggerDrift(
 
   if (weather.type === 'Scorching Heatwave') {
     streak += 1;
-  } else if (weather.type === 'Clear & Fair') {
+  } else if (weather.type === 'Clear & Fair' && weather.season !== 'Winter') {
     streak = Math.max(0, streak - 0.5);
   } else {
     streak = 0;
@@ -558,11 +772,22 @@ export function recordWeatherAndTriggerDrift(
 
   statefulWorld.heatwaveStreak = streak;
 
-  if (streak >= 2) {
+  if (weather.type === 'Scorching Heatwave' && streak >= 2) {
     return OceanCurrentsEngine.applyClimaticDrift(
       world,
       Math.floor(streak)
     );
+  }
+  if (
+    weather.type === 'Spring Thaw & Deluge' ||
+    weather.type === 'Autumn Gale & Tempest'
+  ) {
+    const recovery = OceanCurrentsEngine.applyClimaticRecovery(world, 1.0);
+    return { driftedCells: recovery.recoveredCells, summary: recovery.summary };
+  }
+  if (weather.type === 'Clear & Fair' && (weather.season !== 'Winter' || world.settings?.climateTemplate === 'Equatorial')) {
+    const recovery = OceanCurrentsEngine.applyClimaticRecovery(world, 0.45);
+    return { driftedCells: recovery.recoveredCells, summary: recovery.summary };
   }
   return { driftedCells: 0, summary: 'Climate Stable' };
 }

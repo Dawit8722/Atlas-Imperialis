@@ -1,8 +1,9 @@
 import React, { useMemo } from 'react';
-import type { BaseShape } from '../engine/heraldry';
+import type { BaseShape, HeraldicRankTier } from '../engine/heraldry';
 import type { CoatOfArmsData } from '../types/world';
 import {
   renderUnheraldedSealSvg,
+  resolveAchievementResult,
   resolveHeraldryResult,
   resolveImpaledMarriageResult,
 } from '../utils/heraldryBridge';
@@ -19,6 +20,11 @@ interface HeraldryShieldProps {
   className?: string;
   showTooltip?: boolean;
   unheralded?: boolean;
+  achievement?: boolean;
+  rankTier?: HeraldicRankTier;
+  motto?: string;
+  showMotto?: boolean;
+  showSupporters?: boolean;
 }
 
 export const HeraldryShield: React.FC<HeraldryShieldProps> = ({
@@ -33,9 +39,14 @@ export const HeraldryShield: React.FC<HeraldryShieldProps> = ({
   className = '',
   showTooltip = true,
   unheralded = false,
+  achievement = false,
+  rankTier = 'king',
+  motto,
+  showMotto,
+  showSupporters = true,
 }) => {
   const w = width ?? size;
-  const h = height ?? Math.round(w * 1.2);
+  const h = height ?? Math.round(w * (achievement ? 1.07 : 1.2));
 
   const result = useMemo(() => {
     if (unheralded && !coatOfArms) {
@@ -44,6 +55,19 @@ export const HeraldryShield: React.FC<HeraldryShieldProps> = ({
         blazon: 'Unheralded Commoner — No Personal Banner (Bestowable only by a Duke or King)',
       };
     }
+    if (achievement) {
+      return resolveAchievementResult(coatOfArms, seed, {
+        shape,
+        width: w,
+        height: h,
+        sheen,
+        outline,
+        rankTier,
+        motto,
+        showMotto,
+        showSupporters,
+      });
+    }
     return resolveHeraldryResult(coatOfArms, seed, {
       shape,
       width: w,
@@ -51,7 +75,7 @@ export const HeraldryShield: React.FC<HeraldryShieldProps> = ({
       sheen,
       outline,
     });
-  }, [coatOfArms, seed, shape, w, h, sheen, outline, unheralded]);
+  }, [coatOfArms, seed, shape, w, h, sheen, outline, unheralded, achievement, rankTier, motto, showMotto, showSupporters]);
 
   return (
     <span

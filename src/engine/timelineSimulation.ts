@@ -1,5 +1,6 @@
-import { WorldState, HistoricalEvent } from '../types/world';
+import { WorldState, HistoricalEvent, Character } from '../types/world';
 import { PRNG } from '../utils/proceduralNoise';
+import { makeUniqueId } from '../utils/uniqueId';
 import { computeCharacterStats, getRealmSovereignRank, stripRealmPrefix } from './fantasyTables';
 import { calculateCharacterFeudalStanding, hasEqualMartialGenderLaw } from './feudalEngine';
 import {
@@ -8,6 +9,7 @@ import {
   cleanupDeceasedAndEnsureSuccessors,
   demoteUnlandedNoblesToClaimants,
   ensureV17WorldInitialized,
+  evaluateOffensiveWarPowerBalance,
   isInitialPeaceGraceActive,
   killCharacter,
   RealmDiplomacyEngine,
@@ -36,10 +38,12 @@ import {
   recordCharacterMemory,
   refreshCharacterMoodAndStress,
 } from './personalityEngine';
-import { resolveBackgroundChronicleEvent } from './chronicleEventsEngine';
+import { resolveBackgroundChronicleEvent, pruneHistoryWithLandmarks } from './chronicleEventsEngine';
 import { rollDiceCheck } from './diceEngine';
 import { getActiveOptionalPlugins } from './optionalModules/pluginHost';
 import { formatHouseDisplayName } from './namingEngine';
+import { getPrestigeRank } from './characterStandingEngine';
+import { stepEraModulator } from './eraModulatorEngine';
 
 function runAnnualWorldEvents(
   newState: WorldState,
@@ -108,7 +112,7 @@ function runAnnualWorldEvents(
         recordRealmBudgetExtra(hostRealm, newState, 'diplomacyAndPatronage', hostFee);
       }
       newEvents.push({
-        id: `hist_tourney_${hostRealm.id}_${y}`,
+        id: makeUniqueId(`hist_tourney_${hostRealm.id}_${y}`),
         year: y,
         title: `Grand Tournament of ${hostBurg?.name || hostRealm.name}`,
         category: 'War & Conquest',
@@ -140,7 +144,7 @@ function runAnnualWorldEvents(
         }
       }
       newEvents.push({
-        id: `hist_tradefair_${hostBurg.id}_${y}`,
+        id: makeUniqueId(`hist_tradefair_${hostBurg.id}_${y}`),
         year: y,
         title: `Great Charter Fair of ${hostBurg.name}`,
         category: 'Diplomacy',
@@ -163,7 +167,7 @@ function runAnnualWorldEvents(
       hostRuler.prestige += 40;
       if (partnerRuler) partnerRuler.prestige += 40;
       newEvents.push({
-        id: `hist_concordat_${hostRealm.id}_${partner.id}_${y}`,
+        id: makeUniqueId(`hist_concordat_${hostRealm.id}_${partner.id}_${y}`),
         year: y,
         title: `Envoy Summit: ${hostRealm.name} & ${partner.name}`,
         category: 'Diplomacy',
@@ -178,7 +182,7 @@ function runAnnualWorldEvents(
     hostRuler.piety += 85;
     if (hostBurg) hostBurg.unrest = Math.max(0, (hostBurg.unrest || 0) - 2);
     newEvents.push({
-      id: `hist_synod_${hostRealm.id}_${y}`,
+      id: makeUniqueId(`hist_synod_${hostRealm.id}_${y}`),
       year: y,
       title: `High Synod of ${hostBurg?.name || hostRealm.name}`,
       category: 'Religious Schism',
@@ -197,7 +201,7 @@ function runAnnualWorldEvents(
       hostBurg.unrest = Math.max(0, (hostBurg.unrest || 0) - 4);
     }
     newEvents.push({
-      id: `hist_harvest_${hostRealm.id}_${y}`,
+      id: makeUniqueId(`hist_harvest_${hostRealm.id}_${y}`),
       year: y,
       title: `Abundant Harvest & Crown Hunt in ${hostRealm.name}`,
       category: 'Dynastic Drama',
@@ -231,7 +235,7 @@ function runAnnualWorldEvents(
     }
     hostRuler.piety += 35;
     newEvents.push({
-      id: `hist_omen_${hostRealm.id}_${y}`,
+      id: makeUniqueId(`hist_omen_${hostRealm.id}_${y}`),
       year: y,
       title: picked.title,
       category: 'Great Cataclysm',
@@ -250,6 +254,9 @@ function runAnnualLifeAndPolitics(
   skipEndRecalc: boolean = false
 ): void {
   const idx = buildWorldIndex(newState);
+
+  // 0. Dynamic macro-era modulator (8–12y climate/trade/pestilence/schism tide + baseline food cushion)
+  stepEraModulator(newState, y, newEvents);
 
   // 1. Age characters and check mortality
   for (const char of idx.livingChars) {
@@ -301,7 +308,7 @@ function runAnnualLifeAndPolitics(
           year: y,
           title: `Knighting & Feudal Aid: ${char.name}`,
           category: 'Dynastic Drama',
-          description: `Upon ${char.name} coming of age at 16, vassals of ${parentRealm.name} rendered ${knightingAid}g in customary Feudal Aid for his knighting ceremony (${ceremonyCost}g feast & armor).`,
+          description: `Upon ${char.name} reaching his sixteenth year, vassals of ${parentRealm.name} rendered ${knightingAid}g in customary Feudal Aid for his knighting ceremony (${ceremonyCost}g feast & armor).`,
           primaryActorId: char.id,
           realmId: parentRealm.id,
         });
@@ -325,22 +332,82 @@ function runAnnualLifeAndPolitics(
       mortalityMod *= 1.8;
     }
 
-    const baseMortality =
-      (char.age < 45
-        ? 0.008
-        : char.age < 60
-        ? 0.035
-        : char.age < 70
-        ? 0.09
-        : char.age < 80
-        ? 0.22
-        : char.age < 90
-        ? 0.45
-        : 0.80) * mortalityMod;
+    // Module 1.4: Infant & Childhood Mortality Curve (ages 0-15)
+    let baseMortality: number;
+    if (char.age <= 15) {
+      const homeBurg =
+        (idx.burgsByRealm.get(char.realmId) || []).find(
+          (b) => (char.homeBurgId && b.id === char.homeBurgId) || (char.countyId && b.countyId === char.countyId)
+        ) || (idx.burgsByRealm.get(char.realmId) || [])[0];
+      const realmHasEpidemic = (newState.epidemics || []).some((ep) => {
+        if ((ep.monthsRemaining || 0) <= 0) return false;
+        return ep.infectedProvinceIds.some(
+          (pid) => pid === char.provinceId || (newState.provinces || []).some((p) => p.id === pid && p.realmId === char.realmId)
+        );
+      });
+      const hasLazaretto = Boolean(
+        homeBurg?.buildings?.some((b) => /lazaret|hospital|infirmary|physician|almoner/i.test(b))
+      );
+
+      let hazard = char.age === 0 ? 0.24 : char.age <= 4 ? 0.06 : 0.02;
+      if (char.age === 0 && homeBurg?.foodSecurity === 'SECURE' && (homeBurg.standardOfLiving ?? 1) >= 1.5) {
+        hazard = Math.max(0.05, hazard - 0.05);
+      }
+      if (homeBurg?.foodSecurity === 'FAMINE' || homeBurg?.isStarving) {
+        hazard += char.age === 0 ? 0.12 : 0.06;
+      }
+      if (realmHasEpidemic && char.age <= 5) {
+        hazard *= hasLazaretto ? 1.5 : 2.0; // -25% plague deaths with Municipal Lazarettos
+      }
+      baseMortality = Math.min(0.85, hazard * mortalityMod);
+    } else {
+      baseMortality =
+        (char.age < 45
+          ? 0.008
+          : char.age < 60
+          ? 0.035
+          : char.age < 70
+          ? 0.09
+          : char.age < 80
+          ? 0.22
+          : char.age < 90
+          ? 0.45
+          : 0.80) * mortalityMod;
+    }
 
     if (prng.next() < baseMortality) {
-      const picked = pickContextualDeathCause(char, 'natural', () => prng.next());
+      const picked =
+        char.age <= 15
+          ? { cause: char.age === 0 ? 'Infant Fever' : 'Childhood Illness', category: 'Disease & Illness' as const }
+          : pickContextualDeathCause(char, 'natural', () => prng.next());
+      // Module 2.1: Check if death leaves a reigning monarch with 0 surviving heirs (heir-critical)
+      const realm = idx.realmById.get(char.realmId);
+      const isMonarchChild =
+        char.age <= 15 &&
+        realm &&
+        realm.rulerId &&
+        (realm.rulerId === char.knownFatherId || realm.rulerId === char.motherId);
       killCharacter(char, picked.cause, newState, picked.category);
+      if (isMonarchChild && realm?.rulerId) {
+        const ruler = idx.charById.get(realm.rulerId);
+        if (ruler && ruler.isAlive !== false) {
+          const remainingHeirs = (ruler.children || []).some((cid) =>
+            newState.characters.some((x) => x.id === cid && x.isAlive !== false)
+          );
+          if (!remainingHeirs) {
+            newEvents.push({
+              id: makeUniqueId(`hist_heir_loss_${char.id}_${y}`),
+              year: y,
+              title: `Tragedy in the Royal Nursery: ${char.name}`,
+              category: 'Dynastic Drama',
+              description: `${char.name} (age ${char.age}) died of ${picked.cause}, leaving ${ruler.name} of ${realm.name} with no surviving direct heir.`,
+              primaryActorId: ruler.id,
+              secondaryActorId: char.id,
+              realmId: realm.id,
+            });
+          }
+        }
+      }
     }
   }
 
@@ -365,22 +432,35 @@ function runAnnualLifeAndPolitics(
     });
   }
 
-  // 1E. Active Crown Regencies (Youth < 16, Imprisoned, Incapable, Infirm, or Mental Break L3)
+    // 1E. Active Crown Regencies (Youth < 16, Imprisoned, Incapable, Infirm, or Mental Break L3)
   for (const realm of newState.realms || []) {
     const ruler = realm.rulerId ? postIdx.charById.get(realm.rulerId) : undefined;
     if (!ruler || !ruler.isAlive) continue;
     const traits = collectAllCharacterTraits(ruler);
-    const needsRegency =
-      ruler.age < 16 ||
-      Boolean(ruler.isImprisoned) ||
-      traits.includes('Infirm') ||
-      traits.includes('Incapable') ||
-      (ruler.stressLevel ?? 0) >= 3;
+    const isMinor = ruler.age < 16;
+    const isCaptive = Boolean(ruler.isImprisoned);
+    const isIncapable = traits.includes('Incapable') || traits.includes('Infirm');
+    const isNervousCollapse = (ruler.stressLevel ?? 0) >= 3;
+    const isUnionViceroy = Boolean(realm.personalUnionWithRealmId && realm.regentId);
+    const needsRegency = isMinor || isCaptive || isIncapable || isNervousCollapse;
 
     if (!needsRegency) {
       ruler.regentId = undefined;
+      ruler.regencyReason = undefined;
+      if (!isUnionViceroy) {
+        realm.regentId = undefined;
+      }
       continue;
     }
+
+    const regencyReason: Character['regencyReason'] = isMinor
+      ? 'Minority'
+      : isCaptive
+      ? 'Royal Captivity'
+      : isIncapable
+      ? 'Incapacitated'
+      : 'Nervous Collapse';
+    ruler.regencyReason = regencyReason;
 
     const regentCand = ruler.regentId ? postIdx.charById.get(ruler.regentId) : undefined;
     let regent =
@@ -408,16 +488,17 @@ function runAnnualLifeAndPolitics(
       if (regent) {
         ruler.regentId = regent.id;
         newEvents.push({
-          id: `hist_regency_${realm.id}_${regent.id}_${y}`,
+          id: makeUniqueId(`hist_regency_${realm.id}_${regent.id}_${y}`),
           year: y,
           title: `Regency Proclaimed in ${realm.name}`,
-          category: 'Coronation',
+          category: 'Dynastic Drama',
           description: `${formatCharacterDisplayName(regent)} assumed the Regency Seal for ${ruler.name} (${
-            ruler.age < 16 ? `Minority, age ${ruler.age}` : ruler.isImprisoned ? 'Royal Captivity' : 'Infirmity'
+            isMinor ? `Minority, age ${ruler.age}` : `${regencyReason}, age ${ruler.age}`
           }).`,
           primaryActorId: regent.id,
           secondaryActorId: ruler.id,
           realmId: realm.id,
+          meta: { isSovereign: false, isRegencyEvent: true, regencyReason },
         });
       }
     }
@@ -425,9 +506,11 @@ function runAnnualLifeAndPolitics(
     if (regent) {
       const rTraits = new Set(collectAllCharacterTraits(regent).map((t) => t.toLowerCase()));
       if (rTraits.has('greedy') || rTraits.has('ambitious') || rTraits.has('deceitful')) {
-        const skim = Math.min(18, Math.max(3, Math.round((realm.treasury || 0) * 0.04)));
+        const availTreasury = Math.max(0, realm.treasury || 0);
+        const skim = Math.min(availTreasury, Math.min(18, Math.max(3, Math.round(availTreasury * 0.04))));
         if (skim >= 3) {
-          realm.treasury = Math.max(0, Math.round(((realm.treasury || 0) - skim) * 10) / 10);
+          realm.treasury = Math.max(0, Math.round((availTreasury - skim) * 10) / 10);
+          recordRealmBudgetExtra(realm, newState, 'administrationAndJustice', skim);
           regent.treasury = Math.round(((regent.treasury || 0) + skim) * 10) / 10;
           regent.dread = Math.min(100, (regent.dread || 10) + 4);
           if (!ruler.opinions) ruler.opinions = {};
@@ -450,7 +533,11 @@ function runAnnualLifeAndPolitics(
       );
 
       if (highUnrest || insolvent || activeFaction) {
-        const crownForce = Math.max(100, calculateCharacterFeudalStanding(ruler, newState).totalLevies);
+        const regencyStandingIdx = {
+          burgsByOwner: postIdx.burgsByOwner,
+          childrenByLiege: postIdx.vassalsByLiege,
+        };
+        const crownForce = Math.max(100, calculateCharacterFeudalStanding(ruler, newState, regencyStandingIdx).totalLevies);
         const realmAdults = (postIdx.livingByRealm.get(realm.id) || []).filter(
           (c) => c.id !== ruler.id && !c.isImprisoned && !c.isMonk && c.age >= 22
         );
@@ -460,7 +547,7 @@ function runAnnualLifeAndPolitics(
             const isAmbitiousRegent = regent?.id === c.id && (ct.has('ambitious') || ct.has('deceitful') || ct.has('greedy') || ct.has('callous'));
             const isPowerfulVassal =
               ['Vassal Duke', 'Royal Uncle', 'Marshal', 'Vassal Count'].includes(c.role) &&
-              calculateCharacterFeudalStanding(c, newState).totalLevies >= crownForce * 0.35;
+              calculateCharacterFeudalStanding(c, newState, regencyStandingIdx).totalLevies >= crownForce * 0.35;
             return (isAmbitiousRegent || isPowerfulVassal) && !ct.has('content') && !ct.has('craven');
           })
           .sort((a, b) => (b.dread || 0) + (b.baseIntrigue || 10) * 3 - ((a.dread || 0) + (a.baseIntrigue || 10) * 3))[0];
@@ -521,14 +608,15 @@ function runAnnualLifeAndPolitics(
           ruler.rivalId = usurperCand.id;
 
           newEvents.push({
-            id: `hist_palace_coup_${realm.id}_${usurperCand.id}_${y}`,
+            id: makeUniqueId(`hist_palace_coup_${realm.id}_${usurperCand.id}_${y}`),
             year: y,
-            title: `Palace Coup in ${realm.name}: ${usurperCand.name} Seizes the Throne`,
-            category: 'Dynastic Drama',
+            title: `Usurpation in ${realm.name}: ${usurperCand.name} Seizes the Throne`,
+            category: 'Coronation',
             description: `Amid ${highUnrest ? 'civic unrest' : 'empty crown vaults'}, ${formatCharacterDisplayName(usurperCand)} marched household troops into the citadel, deposed the child-sovereign ${ruler.name} (age ${ruler.age}), and claimed the crown of ${realm.name}.`,
             primaryActorId: usurperCand.id,
             secondaryActorId: ruler.id,
             realmId: realm.id,
+            meta: { isSovereign: true, fromRulerId: ruler.id, toRulerId: usurperCand.id },
           });
         }
       }
@@ -577,7 +665,7 @@ function runAnnualLifeAndPolitics(
       char.stress = Math.max(0, char.stress - 65);
 
       newEvents.push({
-        id: `hist_stress_${char.id}_${y}`,
+        id: makeUniqueId(`hist_stress_${char.id}_${y}`),
         year: y,
         title: `${char.name} Suffers Court Mental Strain`,
         category: 'Dynastic Drama',
@@ -588,41 +676,121 @@ function runAnnualLifeAndPolitics(
     }
   }
 
-  // 3. Trait-Driven Judicial Duels (Very Rare: ~1.5% and max 2 per year globally)
+  // 3. Trait-Driven Judicial Duels / Trial by Combat (Very Rare: ~0.45% and max 1 per year globally; Champions allowed)
+  const resolveJudicialCombatant = (
+    principal: Character,
+    realmPool: Character[],
+    excludeIds?: Set<string>
+  ): { fighter: Character | undefined; label: string; prowess: number } => {
+    const isMonarch =
+      principal.role === 'Monarch' || principal.titleTier === 'King' || principal.titleTier === 'Emperor';
+    const traits = new Set([
+      ...(principal.personalityTraits || []),
+      ...(principal.physicalHealthTraits || []),
+      ...(principal.lifestyleTraits || []),
+      ...(principal.v17Traits || []),
+    ]);
+    const physicallyIneligible =
+      principal.age >= 55 ||
+      traits.has('Maimed Arm') ||
+      traits.has('Maimed') ||
+      traits.has('Brutally Maimed') ||
+      traits.has('Shattered Knee') ||
+      traits.has('One-Legged') ||
+      traits.has('Frail') ||
+      traits.has('Incapable') ||
+      traits.has('Craven');
+
+    const wantsPersonalSovereignDuel =
+      isMonarch &&
+      !physicallyIneligible &&
+      (traits.has('Brave') || traits.has('Wrathful') || traits.has('Legendary Blademaster')) &&
+      prng.next() < 0.16;
+
+    const champ = realmPool.find(
+      (ch) =>
+        ch.id !== principal.id &&
+        !(excludeIds && excludeIds.has(ch.id)) &&
+        ch.isAlive &&
+        !ch.isImprisoned &&
+        ch.age >= 16 &&
+        (ch.role === 'Court Champion' || ch.role === 'Marshal' || ch.role === 'Captain of the Guard')
+    );
+
+    const shouldUseChampion =
+      isMonarch
+        ? !wantsPersonalSovereignDuel
+        : physicallyIneligible || (champ !== undefined && prng.next() < 0.55);
+
+    if (shouldUseChampion) {
+      if (champ) {
+        return {
+          fighter: champ,
+          label: `${champ.name} (Champion for ${principal.name})`,
+          prowess: (champ.baseProwess || 12) + getPrestigeRank(champ.prestige).knightProwessBonus,
+        };
+      }
+      return {
+        fighter: undefined,
+        label: `Sworn Champion (for ${principal.name})`,
+        prowess: 12,
+      };
+    }
+
+    return {
+      fighter: principal,
+      label: principal.name,
+      prowess: computeCharacterStats(principal).prowess + getPrestigeRank(principal.prestige).knightProwessBonus,
+    };
+  };
+
   let annualDuels = 0;
   for (const char of postIdx.livingChars) {
-    if (annualDuels >= 2) break;
-    if (!char.isAlive || !char.rivalId || char.isImprisoned || char.isMonk) continue;
+    if (annualDuels >= 1) break;
+    if (!char.isAlive || !char.rivalId || char.isImprisoned || char.isMonk || char.age < 16) continue;
     const rival = postIdx.charById.get(char.rivalId);
-    if (!rival || !rival.isAlive || rival.isImprisoned || rival.isMonk) continue;
+    if (!rival || !rival.isAlive || rival.isImprisoned || rival.isMonk || rival.age < 16) continue;
 
     if (
       (char.personalityTraits.includes('Brave') || char.personalityTraits.includes('Wrathful')) &&
-      prng.next() < 0.015
+      prng.next() < 0.0045
     ) {
       annualDuels++;
-      const statsA = computeCharacterStats(char);
-      const statsB = computeCharacterStats(rival);
-      const winA = statsA.prowess + prng.range(1, 10) >= statsB.prowess + prng.range(1, 10);
-      const victor = winA ? char : rival;
-      const loser = winA ? rival : char;
+      const cA = resolveJudicialCombatant(char, postIdx.livingByRealm.get(char.realmId) || [], new Set([rival.id]));
+      const excludeB = new Set<string>([char.id]);
+      if (cA.fighter?.id) excludeB.add(cA.fighter.id);
+      const cB = resolveJudicialCombatant(rival, postIdx.livingByRealm.get(rival.realmId) || [], excludeB);
+      if (cA.fighter?.id && cB.fighter?.id && cA.fighter.id === cB.fighter.id) {
+        cB.fighter = rival;
+        cB.label = rival.name;
+        cB.prowess = computeCharacterStats(rival).prowess + getPrestigeRank(rival.prestige).knightProwessBonus;
+      }
+      const winA = cA.prowess + prng.range(1, 10) >= cB.prowess + prng.range(1, 10);
+      const victorPrincipal = winA ? char : rival;
+      const loserPrincipal = winA ? rival : char;
+      const victorFighter = winA ? cA : cB;
+      const loserFighter = winA ? cB : cA;
 
-      victor.prestige += 150;
-      victor.dread = Math.min(100, victor.dread + 15);
-      loser.stress += 40;
-      if (!loser.physicalHealthTraits.includes('Scarred') && prng.next() < 0.6) {
-        grantCharacterTrait(loser, 'Scarred', 'physicalHealthTraits');
+      victorPrincipal.prestige += 150;
+      victorPrincipal.dread = Math.min(100, victorPrincipal.dread + 15);
+      if (victorFighter.fighter && victorFighter.fighter.id !== victorPrincipal.id) {
+        victorFighter.fighter.prestige += 75;
+      }
+      loserPrincipal.stress += 40;
+      const scarredTarget = loserFighter.fighter || loserPrincipal;
+      if (!scarredTarget.physicalHealthTraits.includes('Scarred') && prng.next() < 0.45) {
+        grantCharacterTrait(scarredTarget, 'Scarred', 'physicalHealthTraits');
       }
 
       newEvents.push({
-        id: `hist_duel_${victor.id}_${y}`,
+        id: makeUniqueId(`hist_duel_${victorPrincipal.id}_${y}`),
         year: y,
-        title: `Judicial Duel: ${victor.name} Defeats ${loser.name}`,
+        title: `Trial by Combat: ${victorFighter.label} Prevails`,
         category: 'War & Conquest',
-        description: `A bitter feud culminated in a formal trial by combat. ${victor.name} disarmed ${loser.name} in the list, winning great renown.`,
-        primaryActorId: victor.id,
-        secondaryActorId: loser.id,
-        realmId: victor.realmId,
+        description: `A bitter feud culminated in a rare judicial trial by combat. ${victorFighter.label} disarmed ${loserFighter.label} in the lists, upholding the honor of ${victorPrincipal.name}.`,
+        primaryActorId: victorPrincipal.id,
+        secondaryActorId: loserPrincipal.id,
+        realmId: victorPrincipal.realmId,
       });
     }
   }
@@ -649,6 +817,7 @@ function runAnnualLifeAndPolitics(
         if (ClaimAndWarEngine.isTargetAlreadyOverwhelmedOrAttackerBusy(r1.id, r2.id, newState)) continue;
         if (RealmDiplomacyEngine.areRealmsAllied(r1.id, r2.id, newState)) continue;
         if (RealmDiplomacyEngine.isUnderTruce(r1.id, r2.id, newState)) continue;
+        if (r1.suzerainRealmId === r2.id || r2.suzerainRealmId === r1.id) continue;
 
         const hasReclamationClaimOnR2 = (ruler1.claims || []).some((cl) => {
           const h = newState.holdings?.find((hh) => hh.id === cl.holdingId);
@@ -670,7 +839,11 @@ function runAnnualLifeAndPolitics(
           }
         }
         if (hasReclamationClaimOnR2 || ruler1.rivalId === ruler2.id || areEnemies || op <= -30 || diplomaticRel <= -30) {
-          rivalPairs.push({ atkRealmId: r1.id, defRealmId: r2.id, isReclamation: hasReclamationClaimOnR2 });
+          const warBal = evaluateOffensiveWarPowerBalance(r1.id, r2.id, newState);
+          const minRatio = hasReclamationClaimOnR2 ? 0.52 : 0.68;
+          if (warBal.powerRatio >= minRatio) {
+            rivalPairs.push({ atkRealmId: r1.id, defRealmId: r2.id, isReclamation: hasReclamationClaimOnR2 });
+          }
         }
       }
     }
@@ -705,7 +878,7 @@ function runAnnualLifeAndPolitics(
 
         const realmPool = postIdx.livingByRealm.get(char.realmId) || [];
         const spymaster = realmPool.find((s) => !s.isImprisoned && s.role === 'Spymaster');
-        if (spymaster && prng.next() < 0.32) {
+        if (spymaster && prng.next() < 0.24) {
           const detectRoll = rollDiceCheck({
             sides: 10,
             count: 2,
@@ -714,41 +887,72 @@ function runAnnualLifeAndPolitics(
             dc: 14,
           });
           if (detectRoll.tier === 'success' || detectRoll.tier === 'critical_success') {
-            const champion =
-              realmPool.find((ch) => ch.role === 'Court Champion' || ch.role === 'Marshal') ||
-              spymaster;
-            const combatRoll = rollDiceCheck({
-              sides: 10,
-              count: 2,
-              modifier: Math.floor(((char.baseProwess || 10) - (champion.baseProwess || 10)) / 2),
-              statName: 'Prowess Trial',
-              dc: 12,
-            });
-            if (combatRoll.tier === 'success' || combatRoll.tier === 'critical_success') {
-              char.prestige += 40;
-              newEvents.push({
-                id: `hist_smuggler_duel_win_${char.id}_${y}`,
-                year: y,
-                title: `Smuggler Trial by Combat: ${char.name}`,
-                category: 'War & Conquest',
-                description: `Exposed by Spymaster ${spymaster.name}, Smuggler King ${char.name} demanded Trial by Combat and bested ${champion.name} in the lists!`,
-                primaryActorId: char.id,
-                secondaryActorId: champion.id,
-                realmId: char.realmId,
-              });
-            } else {
+            const demandsTrialByCombat = prng.next() < 0.22;
+            if (!demandsTrialByCombat) {
               char.isImprisoned = true;
               char.stress = Math.min(300, (char.stress || 0) + 45);
               newEvents.push({
-                id: `hist_smuggler_caught_${char.id}_${y}`,
+                id: makeUniqueId(`hist_smuggler_caught_${char.id}_${y}`),
                 year: y,
                 title: `Smuggler Ring Broken: ${char.name}`,
                 category: 'Dynastic Drama',
-                description: `Spymaster ${spymaster.name} unmasked Smuggler King ${char.name}'s contraband ledgers; defeated in Trial by Combat, the syndicate lord was cast into the dungeon.`,
+                description: `Spymaster ${spymaster.name} unmasked Smuggler King ${char.name}'s contraband ledgers; Crown bailiffs seized the syndicate vaults and cast the ringleader into the dungeon.`,
                 primaryActorId: spymaster.id,
                 secondaryActorId: char.id,
                 realmId: char.realmId,
               });
+            } else {
+              const crownChamp =
+                realmPool.find(
+                  (ch) =>
+                    ch.id !== char.id &&
+                    !ch.isImprisoned &&
+                    (ch.role === 'Court Champion' || ch.role === 'Marshal' || ch.role === 'Captain of the Guard')
+                ) || spymaster;
+              const smugglerHiresChamp =
+                !char.personalityTraits.includes('Brave') &&
+                !char.personalityTraits.includes('Wrathful') &&
+                prng.next() < 0.6;
+              const smugglerChampLabel = smugglerHiresChamp
+                ? `a hired bravo champion (for ${char.name})`
+                : char.name;
+              const modChar = smugglerHiresChamp
+                ? 12
+                : (char.baseProwess || 10) + getPrestigeRank(char.prestige).knightProwessBonus;
+              const modChamp = (crownChamp.baseProwess || 10) + getPrestigeRank(crownChamp.prestige).knightProwessBonus;
+              const combatRoll = rollDiceCheck({
+                sides: 10,
+                count: 2,
+                modifier: Math.floor((modChar - modChamp) / 2),
+                statName: 'Prowess Trial',
+                dc: 12,
+              });
+              if (combatRoll.tier === 'success' || combatRoll.tier === 'critical_success') {
+                char.prestige += 40;
+                newEvents.push({
+                  id: makeUniqueId(`hist_smuggler_duel_win_${char.id}_${y}`),
+                  year: y,
+                  title: `Smuggler Trial by Combat: ${char.name}`,
+                  category: 'War & Conquest',
+                  description: `Exposed by Spymaster ${spymaster.name}, Smuggler King ${char.name} invoked a rare Trial by Combat; ${smugglerChampLabel} bested Crown Champion ${crownChamp.name} in the lists!`,
+                  primaryActorId: char.id,
+                  secondaryActorId: crownChamp.id,
+                  realmId: char.realmId,
+                });
+              } else {
+                char.isImprisoned = true;
+                char.stress = Math.min(300, (char.stress || 0) + 45);
+                newEvents.push({
+                  id: makeUniqueId(`hist_smuggler_caught_${char.id}_${y}`),
+                  year: y,
+                  title: `Smuggler Ring Broken: ${char.name}`,
+                  category: 'Dynastic Drama',
+                  description: `Spymaster ${spymaster.name} unmasked Smuggler King ${char.name}'s contraband ledgers; Crown Champion ${crownChamp.name} defeated ${smugglerChampLabel} in Trial by Combat, casting the syndicate lord into the dungeon.`,
+                  primaryActorId: spymaster.id,
+                  secondaryActorId: char.id,
+                  realmId: char.realmId,
+                });
+              }
             }
           }
         }
@@ -775,7 +979,8 @@ function runAnnualLifeAndPolitics(
         originRealm &&
         sponsorRealm &&
         !RealmDiplomacyEngine.isUnderTruce(sponsorRealm.id, originRealm.id, newState) &&
-        !ClaimAndWarEngine.isTargetAlreadyOverwhelmedOrAttackerBusy(sponsorRealm.id, originRealm.id, newState)
+        !ClaimAndWarEngine.isTargetAlreadyOverwhelmedOrAttackerBusy(sponsorRealm.id, originRealm.id, newState) &&
+        evaluateOffensiveWarPowerBalance(sponsorRealm.id, originRealm.id, newState).powerRatio >= 0.68
       ) {
         const diploRoll = rollDiceCheck({
           sides: 10,
@@ -800,7 +1005,7 @@ function runAnnualLifeAndPolitics(
               detail: `Persuaded ${sponsorRealm.name} to back my ancestral claim against ${originRealm.name}.`,
             });
             newEvents.push({
-              id: `hist_claimant_${char.id}_${y}`,
+              id: makeUniqueId(`hist_claimant_${char.id}_${y}`),
               year: y,
               title: `Exiled Claimant Strikes: ${char.name}`,
               category: 'War & Conquest',
@@ -841,7 +1046,7 @@ function runAnnualLifeAndPolitics(
         frontierBurg.treasury = Math.max(0, Math.round(((frontierBurg.treasury || 0) - loot) * 10) / 10);
       }
       newEvents.push({
-        id: `hist_merc_mutiny_${realm.id}_${y}`,
+        id: makeUniqueId(`hist_merc_mutiny_${realm.id}_${y}`),
         year: y,
         title: `Unpaid Mercenaries Mutiny in ${realm.name}`,
         category: 'Great Cataclysm',
@@ -869,7 +1074,7 @@ function runAnnualLifeAndPolitics(
       resolvedBgCount++;
       if (bg && prng.next() < 0.25) {
         newEvents.push({
-          id: `hist_bg_${lord.id}_${y}`,
+          id: makeUniqueId(`hist_bg_${lord.id}_${y}`),
           year: y,
           title: `Court Matter: ${bg.eventTitle}`,
           category: 'Dynastic Drama',
@@ -890,13 +1095,75 @@ function runAnnualLifeAndPolitics(
   }
 }
 
+function recordMissingCrownTransitions(
+  preRulers: Map<string, string>,
+  state: WorldState,
+  pendingEvents: HistoricalEvent[],
+  year: number
+): void {
+  const combined = [...pendingEvents, ...(state.history || [])];
+  const charById = new Map((state.characters || []).map((c) => [c.id, c]));
+  for (const r of state.realms || []) {
+    const prevRulerId = preRulers.get(r.id);
+    if (!prevRulerId || !r.rulerId || prevRulerId === r.rulerId) continue;
+    const alreadyLogged = combined.some(
+      (ev) =>
+        ev.year === year &&
+        (ev.category === 'Coronation' || ev.meta?.isSovereign === true) &&
+        (ev.realmId === r.id || ev.primaryActorId === r.rulerId) &&
+        ev.primaryActorId === r.rulerId &&
+        ev.meta?.isSovereign !== false
+    );
+    if (alreadyLogged) continue;
+    const prevRuler = charById.get(prevRulerId);
+    const nextRuler = charById.get(r.rulerId);
+    if (!nextRuler) continue;
+    const reasonText = prevRuler && !prevRuler.isAlive
+      ? `following the ${prevRuler.deathCategory === 'War & Violence' ? 'battlefield fall' : 'passing'} of ${prevRuler.name}`
+      : prevRuler
+      ? `succeeding ${prevRuler.name}`
+      : 'ascending to the vacant seat';
+    pendingEvents.push({
+      id: makeUniqueId(`hist_coron_${r.id}_${nextRuler.id}_${year}`),
+      year,
+      title: `Coronation of ${nextRuler.name} of ${r.name}`,
+      category: 'Coronation',
+      description: `${formatCharacterDisplayName(nextRuler)} ascended the throne of ${r.name} ${reasonText}.`,
+      primaryActorId: nextRuler.id,
+      secondaryActorId: prevRulerId,
+      realmId: r.id,
+      meta: { isSovereign: true, fromRulerId: prevRulerId, toRulerId: nextRuler.id },
+    });
+  }
+}
+
+function mergeAndPruneHistory(
+  existingHistory: HistoricalEvent[] | undefined,
+  newEvents: HistoricalEvent[],
+  maxLen = 1200,
+  world?: WorldState
+): HistoricalEvent[] {
+  const combined = [...newEvents, ...(existingHistory || [])];
+  return pruneHistoryWithLandmarks(combined, maxLen, world);
+}
+
+function recordSimulationWarning(state: WorldState, message: string): void {
+  const next = state.lastSimulationWarnings ? [...state.lastSimulationWarnings] : [];
+  if (next[next.length - 1] !== message) {
+    next.push(message);
+  }
+  state.lastSimulationWarnings = next.slice(-20);
+}
+
 export function advanceTimelineMonths(currentState: WorldState, monthsToAdvance: number): WorldState {
   const newState: WorldState = ensureV17WorldInitialized(cloneWorldState(currentState));
   const prng = new PRNG(`${newState.settings.seed}_m_${newState.currentYear}_${newState.month || 1}`);
   const newEvents: HistoricalEvent[] = [];
+  let preRulers = new Map((newState.realms || []).map((r) => [r.id, r.rulerId]));
 
   const safeMonths = Math.max(1, Math.min(24, Math.round(monthsToAdvance || 1)));
   newState.month = newState.month || 1;
+  let consecutiveMonthErrors = 0;
   for (let i = 0; i < safeMonths; i++) {
     try {
       const prevMonth = ((newState.month || 1) - 1) % 12;
@@ -944,15 +1211,23 @@ export function advanceTimelineMonths(currentState: WorldState, monthsToAdvance:
 
       // Settle Crown Fisc, General Ledger & Cash Flow LAST so all monthly/annual events reconcile cleanly
       processDebtLeverageAndDefaults(newState, 1);
+      consecutiveMonthErrors = 0;
     } catch (err) {
+      consecutiveMonthErrors += 1;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      recordSimulationWarning(
+        newState,
+        `Month ${newState.month}/${newState.currentYear} AC: ${errMsg}`
+      );
       console.error('Non-fatal monthly simulation step error:', err);
-      break;
+      newState.month = ((newState.month || 1) % 12) + 1;
+      if (consecutiveMonthErrors >= 3) break;
     }
   }
 
   try {
     cleanupDeceasedAndEnsureSuccessors(newState);
-    demoteUnlandedNoblesToClaimants(newState);
+    recordMissingCrownTransitions(preRulers, newState, newEvents, newState.currentYear);
     const endIdx = buildWorldIndex(newState);
     recalculateCharacterRelationships(newState, endIdx);
     recalculateAllGravitas(newState, endIdx);
@@ -960,13 +1235,17 @@ export function advanceTimelineMonths(currentState: WorldState, monthsToAdvance:
     console.error('Non-fatal post-month cleanup error:', err);
   }
   if (newEvents.length > 0) {
-    newState.history = [...newEvents, ...(newState.history || [])].slice(0, 650);
+    newState.history = mergeAndPruneHistory(newState.history, newEvents, 1200, newState);
   }
   newState.loreEntities = refreshLoreEntities(newState);
   return newState;
 }
 
-export function advanceTimeline(currentState: WorldState, yearsToAdvance: number): WorldState {
+export function advanceTimeline(
+  currentState: WorldState,
+  yearsToAdvance: number,
+  options?: { stepsPerYearOverride?: number }
+): WorldState {
   const newState: WorldState = ensureV17WorldInitialized(cloneWorldState(currentState));
   const safeYears = Math.max(1, Math.min(50, Math.round(yearsToAdvance || 1)));
   const prng = new PRNG(`${newState.settings.seed}_year_${newState.currentYear + safeYears}`);
@@ -974,11 +1253,14 @@ export function advanceTimeline(currentState: WorldState, yearsToAdvance: number
   const targetYear = newState.currentYear + safeYears;
   const newEvents: HistoricalEvent[] = [];
 
-  const stepsPerYear = safeYears >= 25 ? 1 : safeYears >= 5 ? 2 : 12;
+  const stepsPerYear =
+    options?.stepsPerYearOverride ?? (safeYears >= 25 ? 4 : safeYears >= 5 ? 6 : 12);
   const monthsPerStep = Math.max(1, Math.round(12 / stepsPerYear));
 
   for (let y = newState.currentYear + 1; y <= targetYear; y++) {
+    const yearPreRulers = new Map((newState.realms || []).map((r) => [r.id, r.rulerId]));
     newState.currentYear = y;
+    let consecutiveStepErrors = 0;
 
     for (let m = 0; m < stepsPerYear; m++) {
       try {
@@ -990,9 +1272,13 @@ export function advanceTimeline(currentState: WorldState, yearsToAdvance: number
           skipPostCleanup: true,
           skipEconomySettlement: isFinalStepOfYear,
         });
+        consecutiveStepErrors = 0;
       } catch (err) {
+        consecutiveStepErrors += 1;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        recordSimulationWarning(newState, `Year ${y} AC step ${m + 1}/${stepsPerYear}: ${errMsg}`);
         console.error(`Non-fatal simulation error in year ${y}:`, err);
-        break;
+        if (consecutiveStepErrors >= 3) break;
       }
     }
 
@@ -1002,13 +1288,17 @@ export function advanceTimeline(currentState: WorldState, yearsToAdvance: number
       // Settle final period of the year AFTER annual events (Tournaments, Trade Fairs, Knightings)
       processDebtLeverageAndDefaults(newState, monthsPerStep);
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      recordSimulationWarning(newState, `Annual politics ${y} AC: ${errMsg}`);
       console.error(`Non-fatal annual politics error in year ${y}:`, err);
     }
+    recordMissingCrownTransitions(yearPreRulers, newState, newEvents, y);
   }
 
   try {
+    const postPreRulers = new Map((newState.realms || []).map((r) => [r.id, r.rulerId]));
     cleanupDeceasedAndEnsureSuccessors(newState);
-    demoteUnlandedNoblesToClaimants(newState);
+    recordMissingCrownTransitions(postPreRulers, newState, newEvents, targetYear);
     const endIdx = buildWorldIndex(newState);
     recalculateCharacterRelationships(newState, endIdx);
     recalculateAllGravitas(newState, endIdx);
@@ -1016,19 +1306,23 @@ export function advanceTimeline(currentState: WorldState, yearsToAdvance: number
     console.error('Non-fatal post-year cleanup error:', err);
   }
 
-  newState.history = [...newEvents, ...(newState.history || [])].slice(0, 650);
+  newState.history = mergeAndPruneHistory(newState.history, newEvents, 1200, newState);
   newState.currentYear = targetYear;
   newState.loreEntities = refreshLoreEntities(newState);
-
   return newState;
 }
 
 function refreshLoreEntities(state: WorldState) {
   const entities = [...state.loreEntities];
   const charById = new Map(state.characters.map((c) => [c.id, c]));
+  const loreByCharKey = new Map<string, (typeof entities)[number]>();
+  const existingNames = new Set<string>();
 
   for (const existing of entities) {
+    if (existing.name) existingNames.add(existing.name);
+    if (existing.id) loreByCharKey.set(existing.id, existing);
     if (!existing.characterId) continue;
+    loreByCharKey.set(existing.characterId, existing);
     const char = charById.get(existing.characterId);
     if (char) {
       const houseText = formatHouseDisplayName(char.houseName, char.isNobleHouse);
@@ -1041,28 +1335,44 @@ function refreshLoreEntities(state: WorldState) {
     }
   }
 
-  for (const ev of state.history) {
-    if (ev.category === 'Death' && ev.primaryActorId) {
-      const existing = entities.find(
-        (e) => e.characterId === ev.primaryActorId || e.id === `lore_${ev.primaryActorId}`
-      );
-      if (existing && !existing.summary.startsWith('Late')) {
-        existing.summary = `Late ${existing.summary.replace(/^(Reigning|Living)\s+/i, '')} (d. ${ev.year})`;
+  if (loreByCharKey.size > 0) {
+    for (let i = 0; i < state.history.length; i++) {
+      const ev = state.history[i];
+      if (ev.category === 'Death' && ev.primaryActorId) {
+        const existing =
+          loreByCharKey.get(ev.primaryActorId) ||
+          loreByCharKey.get(`lore_${ev.primaryActorId}`);
+        if (existing && !existing.summary.startsWith('Late')) {
+          existing.summary = `Late ${existing.summary.replace(/^(Reigning|Living)\s+/i, '')} (d. ${ev.year})`;
+        }
       }
     }
   }
 
   for (const h of state.history.slice(0, 15)) {
-    if (!entities.some((e) => e.name.includes(`Year ${h.year}: ${h.title}`))) {
+    const dynName = `Year ${h.year}: ${h.title}`;
+    if (!existingNames.has(dynName)) {
+      existingNames.add(dynName);
       entities.push({
         id: `lore_dyn_${h.id}`,
         category: 'Chronicles & Historical Eras',
-        name: `Year ${h.year}: ${h.title}`,
+        name: dynName,
         summary: `[${h.category}] ${h.title} — Recorded in the royal annals of Year ${h.year}.`,
         body_markdown: `### Chronicle of Year ${h.year}\n- **Category**: ${h.category}\n\n### Recorded Account\n${h.description}`,
         tags: ['Chronicle', h.category],
       });
     }
+  }
+
+  if (entities.length > 450) {
+    const pruned: typeof entities = [];
+    const dynEntries: typeof entities = [];
+    for (const e of entities) {
+      if (e.id.startsWith('lore_dyn_')) dynEntries.push(e);
+      else pruned.push(e);
+    }
+    const keptDyn = dynEntries.length > 60 ? dynEntries.slice(-60) : dynEntries;
+    return [...pruned, ...keptDyn];
   }
 
   return entities;

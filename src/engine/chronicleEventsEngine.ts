@@ -1,7 +1,9 @@
 import { Character, HistoricalEvent, Realm, WorldState } from '../types/world';
 import { cloneWorldState } from '../utils/cloneWorldState';
+import { isLandmarkHistoryEntry, recordEvictedHistoryCounts } from '../utils/historyArchive';
+export { isLandmarkHistoryEntry, recordEvictedHistoryCounts };
 import { computeCharacterStats } from './fantasyTables';
-import { DiceRollResult } from './diceEngine';
+import { DiceRollMode, DiceRollResult, rollDiceCheck } from './diceEngine';
 import {
   collectAllCharacterTraits,
   computeAIStrategyWeight,
@@ -9,9 +11,16 @@ import {
   syncCharacterTraits,
 } from './v17TraitDB';
 import { RealmDiplomacyEngine } from './v17GrandStrategyEngine';
-import { recordRealmBudgetExtra } from './economyEngine';
+import { recordRealmBudgetExtra, recordRealmJournalEntry } from './economyEngine';
 import { recordCharacterMemory } from './personalityEngine';
 import { getActiveOptionalPlugins } from './optionalModules/pluginHost';
+import { ReligionEngine } from './religion/religionEngine';
+import { CultureEngine } from './culture/cultureEngine';
+import { evaluatePersonalDecisionAlignment, type DecisionAxis } from './religion/religionDynamicsEngine';
+import type { CommodityType } from '../types/economy';
+import { nextDeterministicId } from './proceduralDepthCore';
+import { appendToLedger, getChronicleFromLedger } from './canonicalLedgerEngine';
+import type { LedgerQueryFilter } from '../types/depth';
 
 export type ChronicleEventCategory =
   | 'Intrigue'
@@ -148,6 +157,21 @@ export function evaluateOptionTraitAlignment(
   };
 }
 
+/**
+ * Translates trait synergy/conflict into tabletop roll mode for chronicle event checks.
+ * Strong alignment (2+ matching traits with no conflict) grants Advantage (3d10 drop lowest).
+ * Acting against nature (conflict with no synergy) imposes Disadvantage (3d10 drop highest).
+ */
+export function computeChronicleOptionRollMode(alignment: OptionTraitAlignment): DiceRollMode {
+  if (alignment.matchedSynergy.length >= 2 && alignment.matchedConflicts.length === 0) {
+    return 'advantage';
+  }
+  if (alignment.matchedConflicts.length >= 1 && alignment.matchedSynergy.length === 0) {
+    return 'disadvantage';
+  }
+  return 'normal';
+}
+
 export function scoreEventOptionForAI(char: Character, option: EventOption, world?: WorldState): number {
   const alignment = evaluateOptionTraitAlignment(char, option);
   if (!alignment.isUnlocked || !canAffordEventOption(char, option, world)) return -9999;
@@ -167,7 +191,58 @@ export function scoreEventOptionForAI(char: Character, option: EventOption, worl
   if (hasCruel && /(forgive|burn the parchment|mercy|toleration|bread to the commons)/.test(text)) {
     score -= 45;
   }
+  const isMonarchActor =
+    char.role === 'Monarch' || char.titleTier === 'King' || char.titleTier === 'Emperor';
+  if (isMonarchActor && option.label.toLowerCase().includes('accept the duel in person')) {
+    const martialKing = allTraits.some(
+      (t) => t === 'Brave' || t === 'Wrathful' || t === 'Legendary Blademaster'
+    );
+    score -= martialKing ? 18 : 60;
+  }
+  if (isMonarchActor && option.label.toLowerCase().includes('command champion')) {
+    score += 22;
+  }
   score += Math.round((gravitasW + dynastyW) * 5);
+
+  if (world) {
+    const axes: Partial<Record<DecisionAxis, number>> = {};
+    if (/(pray|shrine|tithe|clergy|abbot|monastery|pilgrim|sanctuary|votive|blessing|penance)/.test(text)) axes.piety = 1;
+    if (/(mercy|forgive|pardon|clemency|alms|spare|relief|hospital|charity)/.test(text)) axes.mercy = 1;
+    if (/(inquisit|heresy|purge|crusade|smite|infidel|zeal|burn|excommun)/.test(text)) axes.zeal = 1;
+    if (/(bribe|tax|coin|gold|tariff|mint|confiscate|seize|exchequer|toll|loan|usury)/.test(text)) axes.avarice = 1;
+    if (/(duel|champion|honor|chival|gauntlet|sword|lance|combat)/.test(text)) axes.honor_duel = 1;
+    if (/(assize|court|verdict|judge|law|statute|wergild|charter|fair)/.test(text)) axes.justice_fairness = 1;
+    if (/(scholar|codex|library|academy|press|treatise|astronom|apothecary|chronicle)/.test(text)) axes.scholarship = 1;
+    if (/(tolerat|syncret|plural|stranger|foreign|minority|welcome|asylum)/.test(text)) axes.tolerance = 1;
+    if (/(fast|austere|frugal|humble|renounce|ascetic)/.test(text)) axes.austerity = 1;
+    if (/(envoy|treaty|embassy|parley|reconcile|concil|marry|betroth)/.test(text)) axes.diplomacy = 1;
+    if (/(usurp|ambition|crown|dominion|claim|subjugate|expand)/.test(text)) axes.ambition = 1;
+
+    const commodityKeywords: Array<[RegExp, CommodityType]> = [
+      [/\bwine\b|vineyard/, 'Wine'],
+      [/\bale\b|\bbeer\b|tavern/, 'Ale & Beer'],
+      [/spirit|brandy|liquor/, 'Distilled Spirits'],
+      [/\bsilk\b/, 'Silk'],
+      [/\bspice/, 'Spices'],
+      [/\biron\b|forge/, 'Iron'],
+      [/\bsilver\b/, 'Silver'],
+      [/\bgold\b|bullion/, 'Gold'],
+      [/incense|myrrh/, 'Incense'],
+      [/relic/, 'Holy Relics'],
+      [/paper|codex|codices|book|press/, 'Paper & Codices'],
+      [/blackpowder|gunpowder|bombard/, 'Blackpowder'],
+    ];
+    const mentionedGoods: CommodityType[] = [];
+    for (const [rx, comm] of commodityKeywords) {
+      if (rx.test(text)) mentionedGoods.push(comm);
+    }
+
+    if (Object.keys(axes).length > 0 || mentionedGoods.length > 0) {
+      const align = evaluatePersonalDecisionAlignment(char, world, axes, mentionedGoods);
+      score += Math.round(align.score * 0.65);
+    }
+  }
+
   return score;
 }
 
@@ -183,41 +258,100 @@ function formatHouseOrActor(char: Character, fallback?: string): string {
     : `House ${clean}`;
 }
 
-function isLandmarkHistoryEntry(ev: HistoricalEvent): boolean {
-  if (ev.warRecord) return true;
-  if (
-    ev.category === 'Coronation' ||
-    ev.category === 'Great Cataclysm' ||
-    ev.category === 'Assassination'
-  ) {
-    return true;
+
+
+export function pruneHistoryWithLandmarks(
+  combined: HistoricalEvent[],
+  maxLen = 4500,
+  world?: WorldState
+): HistoricalEvent[] {
+  const ordered = [...combined].sort((a, b) => (b.year || 0) - (a.year || 0));
+  if (ordered.length <= maxLen) return ordered;
+
+  // Keep the newest 65% intact, and trim routine chatter from older years first
+  const keepRecentCount = Math.floor(maxLen * 0.65);
+  const recent = ordered.slice(0, keepRecentCount);
+  const older = ordered.slice(keepRecentCount);
+
+  const pinned = older.filter((ev) => {
+    const id = (ev.id || '').toLowerCase();
+    return id === 'hist_1' || id === 'hist_2';
+  });
+  const pinnedIds = new Set(pinned.map((ev) => ev.id));
+
+  const otherLandmarks = older.filter((ev) => !pinnedIds.has(ev.id) && isLandmarkHistoryEntry(ev));
+  const routine = older.filter((ev) => !pinnedIds.has(ev.id) && !isLandmarkHistoryEntry(ev));
+  const remainingSlots = Math.max(0, maxLen - recent.length);
+
+  let keptLandmarks: HistoricalEvent[] = [...pinned.slice(0, remainingSlots)];
+  const slotsAfterPinned = Math.max(0, remainingSlots - keptLandmarks.length);
+
+  if (otherLandmarks.length <= slotsAfterPinned) {
+    keptLandmarks = [...keptLandmarks, ...otherLandmarks];
+  } else if (slotsAfterPinned > 0) {
+    // Preserve both earliest founding-era landmarks (tail of newest-first list) and newest landmarks
+    const oldestQuota = Math.max(1, Math.floor(slotsAfterPinned * 0.35));
+    const newestQuota = Math.max(0, slotsAfterPinned - oldestQuota);
+    const newestLandmarks = otherLandmarks.slice(0, newestQuota);
+    const oldestLandmarks = otherLandmarks.slice(
+      Math.max(newestQuota, otherLandmarks.length - oldestQuota)
+    );
+    keptLandmarks = [...keptLandmarks, ...newestLandmarks, ...oldestLandmarks];
   }
-  const id = (ev.id || '').toLowerCase();
-  return (
-    id === 'hist_1' ||
-    id === 'hist_2' ||
-    id.startsWith('hist_war_decl') ||
-    id.startsWith('hist_war_end') ||
-    id.startsWith('hist_peace') ||
-    id.startsWith('hist_custom_peace')
-  );
+
+  const routineSlots = Math.max(0, remainingSlots - keptLandmarks.length);
+  const keptOlder = [...keptLandmarks, ...routine.slice(0, routineSlots)].sort((a, b) => b.year - a.year);
+  if (world) {
+    const keptSet = new Set(keptOlder);
+    const evicted = older.filter((ev) => !keptSet.has(ev));
+    recordEvictedHistoryCounts(world, evicted);
+  }
+  return [...recent, ...keptOlder];
 }
 
 function pushHistoryEntry(world: WorldState, entry: HistoricalEvent): void {
-  if (!world.history) world.history = [];
-  world.history.unshift(entry);
-  if (world.history.length <= 650) return;
+  appendToLedger(world, {
+    id: entry.id,
+    year: entry.year,
+    month: (entry.meta?.month as number | undefined) ?? world.month ?? 1,
+    category: entry.category,
+    title: entry.title,
+    description: entry.description,
+    primaryActorId: entry.primaryActorId,
+    secondaryActorId: entry.secondaryActorId,
+    realmId: entry.realmId,
+    tags: entry.tags,
+    chainId: entry.chainId,
+    causeEventId: entry.causeEventId,
+    rootCauseTag: entry.rootCauseTag as Parameters<typeof appendToLedger>[1]['rootCauseTag'],
+    sourceSystem: entry.sourceSystem || 'chronicle_events',
+    warRecord: entry.warRecord,
+    meta: entry.meta,
+    mirrorToHistory: true,
+    evaluateCausation: true,
+  });
+  if (world.history && world.history.length > 4500) {
+    world.history = pruneHistoryWithLandmarks(world.history, 4500, world);
+  }
+}
 
-  // Keep the newest 450 entries intact, and trim routine chatter from older years first
-  const recent = world.history.slice(0, 450);
-  const older = world.history.slice(450);
-  const landmarks = older.filter(isLandmarkHistoryEntry);
-  const routine = older.filter((ev) => !isLandmarkHistoryEntry(ev));
-  const remainingSlots = Math.max(0, 650 - recent.length);
-  const keptOlder = [...landmarks.slice(0, remainingSlots), ...routine]
-    .slice(0, remainingSlots)
-    .sort((a, b) => b.year - a.year);
-  world.history = [...recent, ...keptOlder];
+export function getChronicleEntries(
+  world: WorldState,
+  filter?: LedgerQueryFilter
+): HistoricalEvent[] {
+  return getChronicleFromLedger(world, filter);
+}
+
+export function computeChronicleEventWealthScale(char: Character, realm?: Realm): number {
+  if (realm && realm.rulerId === char.id) {
+    const rep = realm.budget?.lastReport;
+    const monthlyRev = rep
+      ? (rep.domainTax || 0) + (rep.vassalTax || 0) + (rep.customsTariffs || 0) + (rep.mintingIncome || 0)
+      : Math.max(25, (realm.treasury || 100) * 0.15);
+    return Math.max(0.75, Math.min(4.0, monthlyRev / 60));
+  }
+  const personalTreasury = char.treasury ?? 50;
+  return Math.max(0.75, Math.min(3.5, personalTreasury / 60));
 }
 
 function spendOrEarnRealmOrPersonalGold(
@@ -225,21 +359,32 @@ function spendOrEarnRealmOrPersonalGold(
   realm: Realm | undefined,
   world: WorldState,
   delta: number,
-  budgetKey?: 'diplomacyAndPatronage' | 'religiousPatronage' | 'administrationAndJustice' | 'scutageAndAidsIncome'
+  budgetKey?: 'diplomacyAndPatronage' | 'religiousPatronage' | 'administrationAndJustice' | 'scutageAndAidsIncome' | 'militaryCapex'
 ): boolean {
-  const effectiveKey = delta > 0 ? 'scutageAndAidsIncome' : budgetKey;
+  const scale = computeChronicleEventWealthScale(char, realm);
+  const scaledDelta = Math.round(delta * scale * 10) / 10;
+  const effectiveKey = scaledDelta > 0 ? 'scutageAndAidsIncome' : budgetKey;
+
   if (realm && realm.rulerId === char.id) {
     const avail = Math.max(0, realm.treasury || 0);
-    if (delta < 0 && avail < Math.abs(delta)) return false;
-    realm.treasury = Math.max(0, Math.round((avail + delta) * 10) / 10);
+    if (scaledDelta < 0 && avail < Math.abs(scaledDelta)) return false;
+    realm.treasury = Math.max(0, Math.round((avail + scaledDelta) * 10) / 10);
     if (effectiveKey) {
-      recordRealmBudgetExtra(realm, world, effectiveKey, Math.abs(delta));
+      recordRealmBudgetExtra(realm, world, effectiveKey, Math.abs(scaledDelta));
     }
+    recordRealmJournalEntry(realm, world, {
+      statementScope: 'Operating',
+      debitAccount: scaledDelta > 0 ? 'Crown Fisc Cash Vault' : (effectiveKey || 'General Court Expense'),
+      creditAccount: scaledDelta > 0 ? 'Feudal Incidentals & Aids' : 'Crown Fisc Cash Vault',
+      amount: Math.abs(scaledDelta),
+      memo: `Chronicle event resolution (${char.name})`,
+      counterparty: char.name,
+    });
     return true;
   } else {
     const avail = Math.max(0, char.treasury || 0);
-    if (delta < 0 && avail < Math.abs(delta)) return false;
-    char.treasury = Math.max(0, Math.round((avail + delta) * 10) / 10);
+    if (scaledDelta < 0 && avail < Math.abs(scaledDelta)) return false;
+    char.treasury = Math.max(0, Math.round((avail + scaledDelta) * 10) / 10);
     return true;
   }
 }
@@ -248,8 +393,15 @@ function statMod(val: number): number {
   return Math.round((val - 10) * 0.5);
 }
 
-function findOtherRealm(world: WorldState, currentRealmId: string): Realm | undefined {
-  return world.realms.find((r) => r.id !== currentRealmId);
+function findOtherRealm(world: WorldState, currentRealmId: string, seedKey = ''): Realm | undefined {
+  const others = world.realms.filter((r) => r.id !== currentRealmId);
+  if (others.length === 0) return undefined;
+  let h = 2166136261;
+  for (let i = 0; i < seedKey.length; i++) {
+    h ^= seedKey.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return others[(h >>> 0) % others.length];
 }
 
 function findCourtierFallback(
@@ -280,6 +432,14 @@ export function generateChronicleEvent(
     world.burgs.find((b) => b.id === realm?.capitalBurgId) ||
     world.burgs.find((b) => b.stateId === realmId) ||
     world.burgs[0];
+  const charRel = ReligionEngine.getCompiledReligion(world, character.religionId || realm?.religionId || realm?.religion);
+  const charCult = CultureEngine.getCompiledCulture(world, character.cultureId || character.realmCultureId || realm?.cultureId || realm?.culture);
+  const clergyNoun = charRel?.clergyTitle || 'Prelate';
+  const clergyPlural = charRel?.clergyPlural || 'clergy';
+  const sanctuaryNoun = charRel?.sanctuaryNoun || 'sanctuary';
+  const pluralSanctuary = charRel?.pluralSanctuary || 'sanctuaries';
+  const sacredText = charRel?.sacredText || 'Sacred Writ';
+  const sealNoun = charRel?.sealNoun || 'synod seal';
 
   const rival = world.characters.find((c) => c.id === character.rivalId && c.isAlive !== false);
   const spouse = world.characters.find((c) => c.id === character.spouseId && c.isAlive !== false);
@@ -304,7 +464,7 @@ export function generateChronicleEvent(
     rival ||
     world.characters.find((c) => c.realmId !== realmId && c.isAlive !== false) ||
     courtier;
-  const foreignRealm = findOtherRealm(world, realmId);
+  const foreignRealm = findOtherRealm(world, realmId, `${character.id}_${world.currentYear}`);
   const foreignRuler = foreignRealm
     ? world.characters.find((c) => c.id === foreignRealm.rulerId && c.isAlive !== false)
     : undefined;
@@ -317,7 +477,7 @@ export function generateChronicleEvent(
 
   const ownedTraits = collectAllTraitNamesLower(character);
   const actorHouse = formatHouseOrActor(character);
-  const uid = `${world.currentYear}_${Date.now().toString(36)}`;
+  const uid = nextDeterministicId(world, 'ce');
 
   const candidates: Array<{ weight: number; build: () => ChronicleEvent }> = [
     // 1. Mental Break (rare priority only at stress >= 100 with 5-year cooldown)
@@ -331,7 +491,7 @@ export function generateChronicleEvent(
         title: 'Mental Break: The Burden of Feudal Rule',
         category: 'Mental Break',
         illustration: '⚡',
-        body: `The relentless demands of governance, whispered conspiracies behind velvet hangings, and the dread of betrayal have frayed ${character.name}'s composure. Tension throbs behind the temples like a siege battering ram against oak gates. A coping outlet must be chosen before judgment collapses.`,
+        body: `The relentless demands of governance, whispered conspiracies behind velvet hangings, and the dread of betrayal have frayed ${character.name}'s composure. Tension throbs behind the temples like a siege battering ram against oak gates. The mind seeks an outlet before judgment gives way.`,
         options: [
           {
             label: 'Drown the turmoil in spiced vintage and sweet cellar barrels',
@@ -366,7 +526,7 @@ export function generateChronicleEvent(
                 year: updated.currentYear,
                 title: `${char.name} Embraced the Cask`,
                 category: 'Dynastic Drama',
-                description: `${char.name} sought solace in the wine vaults (${roll.summary}).`,
+                description: `${char.name} sought solace in the wine vaults (${roll.tierLabel}).`,
                 primaryActorId: char.id,
                 realmId: char.realmId,
               });
@@ -409,7 +569,7 @@ export function generateChronicleEvent(
                 year: updated.currentYear,
                 title: `${char.name} Withdrew Into Solitude`,
                 category: 'Dynastic Drama',
-                description: `${char.name} sealed the inner chambers to weather courtly strain (${roll.summary}).`,
+                description: `${char.name} sealed the inner chambers to weather courtly strain (${roll.tierLabel}).`,
                 primaryActorId: char.id,
                 realmId: char.realmId,
               });
@@ -445,7 +605,7 @@ export function generateChronicleEvent(
                   year: updated.currentYear,
                   title: `Grueling Yard Drills for ${char.name}`,
                   category: 'Dynastic Drama',
-                  description: `${char.name} pushed hard in the training yard to shake off courtly dread (${roll.summary}).`,
+                  description: `${char.name} pushed hard in the training yard to shake off courtly dread (${roll.tierLabel}).`,
                   primaryActorId: char.id,
                   realmId: char.realmId,
                 });
@@ -469,7 +629,7 @@ export function generateChronicleEvent(
                 year: updated.currentYear,
                 title: `${char.name} Forged Iron Discipline`,
                 category: 'Dynastic Drama',
-                description: `${char.name} mastered inner turmoil through relentless martial training (${roll.summary}).`,
+                description: `${char.name} mastered inner turmoil through relentless martial training (${roll.tierLabel}).`,
                 primaryActorId: char.id,
                 realmId: char.realmId,
               });
@@ -534,7 +694,7 @@ export function generateChronicleEvent(
                   year: updated.currentYear,
                   title: `Royal Physicians Summoned for ${formatHouseOrActor(cur)}`,
                   category: 'Dynastic Drama',
-                  description: `${cur.name} retained master apothecaries during the vigil of ${expectantName} (${roll.summary}).`,
+                  description: `${cur.name} retained master apothecaries during the vigil of ${expectantName} (${roll.tierLabel}).`,
                   primaryActorId: cur.id,
                   realmId: cur.realmId,
                 });
@@ -569,7 +729,7 @@ export function generateChronicleEvent(
                   year: updated.currentYear,
                   title: `Chapel Vigil of ${formatHouseOrActor(cur)}`,
                   category: 'Religious Schism',
-                  description: `${cur.name} led prayers for the House's lineage (${roll.summary}).`,
+                  description: `${cur.name} led prayers for the House's lineage (${roll.tierLabel}).`,
                   primaryActorId: cur.id,
                   realmId: cur.realmId,
                 });
@@ -624,7 +784,7 @@ export function generateChronicleEvent(
                     year: updated.currentYear,
                     title: `Foiled Intrigue at ${realmName}`,
                     category: 'Dynastic Drama',
-                    description: `${cur.name}'s covert attempt to leverage ${vic.name} misfired in court (${roll.summary}).`,
+                    description: `${cur.name}'s covert attempt to leverage ${vic.name} misfired in court (${roll.tierLabel}).`,
                     primaryActorId: cur.id,
                     secondaryActorId: vic.id,
                     realmId: cur.realmId,
@@ -655,7 +815,7 @@ export function generateChronicleEvent(
                   year: updated.currentYear,
                   title: `Silent Leverage Over ${vic.name}`,
                   category: 'Dynastic Drama',
-                  description: `${cur.name} secured quiet mastery over ${vic.name} behind closed doors (${roll.summary}).`,
+                  description: `${cur.name} secured quiet mastery over ${vic.name} behind closed doors (${roll.tierLabel}).`,
                   primaryActorId: cur.id,
                   secondaryActorId: vic.id,
                   realmId: cur.realmId,
@@ -708,7 +868,7 @@ export function generateChronicleEvent(
                   year: updated.currentYear,
                   title: `The Great Scandal of ${vic.name}`,
                   category: 'Dynastic Drama',
-                  description: `${cur.name} publicly unmasked ${vic.name}'s secret before the court (${roll.summary}).`,
+                  description: `${cur.name} publicly unmasked ${vic.name}'s secret before the court (${roll.tierLabel}).`,
                   primaryActorId: cur.id,
                   secondaryActorId: vic.id,
                   realmId: cur.realmId,
@@ -749,7 +909,7 @@ export function generateChronicleEvent(
                   year: updated.currentYear,
                   title: `Mercy in ${realmName}`,
                   category: 'Dynastic Drama',
-                  description: `${cur.name} burned compromising letters rather than ruin ${vic.name} (${roll.summary}).`,
+                  description: `${cur.name} burned compromising letters rather than ruin ${vic.name} (${roll.tierLabel}).`,
                   primaryActorId: cur.id,
                   secondaryActorId: vic.id,
                   realmId: cur.realmId,
@@ -800,9 +960,9 @@ export function generateChronicleEvent(
       },
     },
 
-    // 4. Challenge at the Grand Melee (Warfare - rare duel challenge)
+    // 4. Challenge at the Grand Melee (Warfare - very rare trial by combat; champions always permitted)
     {
-      weight: 1,
+      weight: world.currentYear % 4 === 0 && (Boolean(character.rivalId) || stats.prowess >= 14) ? 1 : 0,
       build: () => ({
         id: 'tourney_trial_by_combat',
         title: 'Challenge at the Grand Melee',
@@ -841,7 +1001,7 @@ export function generateChronicleEvent(
                   year: updated.currentYear,
                   title: `${cur.name} Triumphs in Trial by Combat`,
                   category: 'War & Conquest',
-                  description: `${cur.name} defeated ${opp.name} in a ferocious melee duel (${roll.summary}).`,
+                  description: `${cur.name} defeated ${opp.name} in a ferocious melee duel (${roll.tierLabel}).`,
                   primaryActorId: cur.id,
                   secondaryActorId: opp.id,
                   realmId: cur.realmId,
@@ -865,7 +1025,7 @@ export function generateChronicleEvent(
                   year: updated.currentYear,
                   title: `${cur.name} Wounded in the Lists`,
                   category: 'Battle',
-                  description: `${opp.name} scarred ${cur.name} in a heated trial by combat (${roll.summary}).`,
+                  description: `${opp.name} scarred ${cur.name} in a heated trial by combat (${roll.tierLabel}).`,
                   primaryActorId: cur.id,
                   secondaryActorId: opp.id,
                   realmId: cur.realmId,
@@ -880,7 +1040,7 @@ export function generateChronicleEvent(
           {
             label: `Command Champion ${champion?.name || 'the Sworn Knight'} to fight for the Crown`,
             flavor: '"A sovereign does not bicker with every barking hound in the field."',
-            traitRequirements: ['Arrogant', 'Calm'],
+            traitRelief: ['Arrogant', 'Calm', 'Content', 'Just', 'Shrewd'],
             diceCheck: {
               statName: 'Champion Prowess',
               modifier: statMod(champion?.baseProwess || 16),
@@ -908,7 +1068,7 @@ export function generateChronicleEvent(
                 year: updated.currentYear,
                 title: `Crown Champion Prevailed at ${realmName}`,
                 category: 'War & Conquest',
-                description: `${cur.name}'s sworn champion defeated ${duelRival.name} before the court (${roll.summary}).`,
+                description: `${cur.name}'s sworn champion defeated ${duelRival.name} before the court (${roll.tierLabel}).`,
                 primaryActorId: cur.id,
                 secondaryActorId: duelRival.id,
                 realmId: cur.realmId,
@@ -1033,7 +1193,7 @@ export function generateChronicleEvent(
                   year: updated.currentYear,
                   title: `Sonnets in the Cloister of ${realmName}`,
                   category: 'Dynastic Drama',
-                  description: `Warm affection blossomed between ${cur.name} and ${romanticTarget.name} (${roll.summary}).`,
+                  description: `Warm affection blossomed between ${cur.name} and ${romanticTarget.name} (${roll.tierLabel}).`,
                   primaryActorId: cur.id,
                   secondaryActorId: romanticTarget.id,
                   realmId: cur.realmId,
@@ -1083,18 +1243,18 @@ export function generateChronicleEvent(
       },
     },
 
-    // 6. Abbot's Sacred Relic (Faith)
+    // 6. Clerical Reliquary (Faith)
     {
       weight: 5,
       build: () => ({
         id: 'abbots_sacred_relic',
-        title: "The Traveling Abbot's Reliquary",
+        title: `The Traveling ${clergyNoun}'s Reliquary`,
         category: 'Faith',
         illustration: '⛪',
-        body: `A dust-stained abbot arrives at ${capitalBurg?.name || 'the royal gates'} cradling a gilded cedar box. He swears it holds the preserved bone of a pre-conquest saint, claiming pilgrims already flock to touch its clasp and cure winter fevers.`,
+        body: `A dust-stained ${clergyNoun.toLowerCase()} arrives at ${capitalBurg?.name || 'the royal gates'} cradling a gilded cedar box, swearing it holds an anointed relic of ${charRel?.name || 'the Old Faith'} and claiming pilgrims already flock to touch its clasp and cure winter fevers.`,
         options: [
           {
-            label: 'Endow a stone shrine in the cathedral (-45g)',
+            label: `Endow a stone shrine at the ${sanctuaryNoun} (-45g)`,
             flavor: '"If faith binds the realm together, gold is well spent."',
             goldCost: 45,
             traitRequirements: ['Zealous', 'Generous', 'Theologian'],
@@ -1110,7 +1270,7 @@ export function generateChronicleEvent(
               const rlm = updated.realms.find((r) => r.id === cur.realmId);
               if (!spendOrEarnRealmOrPersonalGold(cur, rlm, updated, -45, 'religiousPatronage')) {
                 return {
-                  outcomeText: `Insufficient coin (45g required) to endow the cathedral shrine.`,
+                  outcomeText: `Insufficient coin (45g required) to endow the ${sanctuaryNoun} shrine.`,
                   updatedWorld: updated,
                 };
               }
@@ -1125,9 +1285,9 @@ export function generateChronicleEvent(
               pushHistoryEntry(updated, {
                 id: `hist_relic_${uid}`,
                 year: updated.currentYear,
-                title: `Shrine of the Saint Dedicated in ${realmName}`,
+                title: `Reliquary Shrine Dedicated in ${realmName}`,
                 category: 'Religious Schism',
-                description: `${cur.name} endowed a new reliquary shrine in ${capitalBurg?.name || realmName} (${roll.summary}).`,
+                description: `${cur.name} endowed a new reliquary shrine at the ${sanctuaryNoun} in ${capitalBurg?.name || realmName} (${roll.tierLabel}).`,
                 primaryActorId: cur.id,
                 realmId: cur.realmId,
               });
@@ -1140,8 +1300,8 @@ export function generateChronicleEvent(
             },
           },
           {
-            label: 'Inspect the Latin seals and expose any monkish forgery',
-            flavor: '"Truth needs no counterfeited bones."',
+            label: `Inspect the ${sealNoun} and expose any clerical forgery`,
+            flavor: '"Truth needs no counterfeited relics."',
             traitRequirements: ['Cynical', 'Scholar', 'Diligent'],
             diceCheck: { statName: 'Intrigue', modifier: statMod(stats.intrigue), dc: 12 },
             consequencesSummary: [
@@ -1156,7 +1316,7 @@ export function generateChronicleEvent(
               if (roll.tier === 'failure' || roll.tier === 'critical_failure') {
                 cur.piety = Math.max(0, cur.piety - 90);
                 return {
-                  outcomeText: `The bishops condemned the skeptical inquiry as impious (-90 Piety).`,
+                  outcomeText: `The ${clergyPlural} condemned the skeptical inquiry as impious (-90 Piety).`,
                   updatedWorld: updated,
                 };
               }
@@ -1171,7 +1331,7 @@ export function generateChronicleEvent(
                 year: updated.currentYear,
                 title: `Counterfeit Relic Exposed in ${realmName}`,
                 category: 'Religious Schism',
-                description: `${cur.name} uncovered forged monastic seals before the chapter (${roll.summary}).`,
+                description: `${cur.name} uncovered forged ${sealNoun}s before the ${sanctuaryNoun} chapter (${roll.tierLabel}).`,
                 primaryActorId: cur.id,
                 realmId: cur.realmId,
               });
@@ -1265,7 +1425,7 @@ export function generateChronicleEvent(
                 year: updated.currentYear,
                 title: `Merchant Charter Sealed at ${burg?.name || realmName}`,
                 category: 'Diplomacy',
-                description: `${cur.name} granted royal weighing privileges for ${gold}g (${roll.summary}).`,
+                description: `${cur.name} granted royal weighing privileges for ${gold}g (${roll.tierLabel}).`,
                 primaryActorId: cur.id,
                 realmId: cur.realmId,
               });
@@ -1311,7 +1471,7 @@ export function generateChronicleEvent(
                 year: updated.currentYear,
                 title: `Open Markets Proclaimed in ${burg?.name || realmName}`,
                 category: 'Diplomacy',
-                description: `${cur.name} struck down guild price-fixing and fostered free town trade (${roll.summary}).`,
+                description: `${cur.name} struck down guild price-fixing and fostered free town trade (${roll.tierLabel}).`,
                 primaryActorId: cur.id,
                 realmId: cur.realmId,
               });
@@ -1371,7 +1531,7 @@ export function generateChronicleEvent(
                 year: updated.currentYear,
                 title: `Frontier Accord: ${realmName} & ${foreignRealm?.name || 'Neighbors'}`,
                 category: 'Diplomacy',
-                description: `${cur.name} concluded quiet border assurances with ${foreignRealm?.name || 'foreign envoys'} (${roll.summary}).`,
+                description: `${cur.name} concluded quiet border assurances with ${foreignRealm?.name || 'foreign envoys'} (${roll.tierLabel}).`,
                 primaryActorId: cur.id,
                 secondaryActorId: foreignRuler?.id,
                 realmId: cur.realmId,
@@ -1420,7 +1580,7 @@ export function generateChronicleEvent(
                 year: updated.currentYear,
                 title: `Stolen Ciphers from ${foreignRealm?.name || 'Abroad'}`,
                 category: 'Diplomacy',
-                description: `${cur.name}'s agents copied secret dispatches during an incognito parley (${roll.summary}).`,
+                description: `${cur.name}'s agents copied secret dispatches during an incognito parley (${roll.tierLabel}).`,
                 primaryActorId: cur.id,
                 secondaryActorId: foreignRuler?.id,
                 realmId: cur.realmId,
@@ -1487,7 +1647,7 @@ export function generateChronicleEvent(
                   year: updated.currentYear,
                   title: `${targetHeir.name} Takes the Frontier Banners`,
                   category: 'Dynastic Drama',
-                  description: `${cur.name} outfitted ${targetHeir.name} with a household lance (-40g, ${roll.summary}).`,
+                  description: `${cur.name} outfitted ${targetHeir.name} with a household lance (-40g, ${roll.tierLabel}).`,
                   primaryActorId: cur.id,
                   secondaryActorId: targetHeir.id,
                   realmId: cur.realmId,
@@ -1581,7 +1741,7 @@ export function generateChronicleEvent(
                 year: updated.currentYear,
                 title: `Highways Cleared Around ${burg?.name || realmName}`,
                 category: 'Battle',
-                description: `${cur.name} routed ravine brigands and recovered ${loot}g of plundered coin (${roll.summary}).`,
+                description: `${cur.name} routed ravine brigands and recovered ${loot}g of plundered coin (${roll.tierLabel}).`,
                 primaryActorId: cur.id,
                 realmId: cur.realmId,
               });
@@ -1678,7 +1838,7 @@ export function generateChronicleEvent(
                 year: updated.currentYear,
                 title: `Wondrous Draught at ${realmName}`,
                 category: 'Dynastic Drama',
-                description: `${cur.name} drank a rare botanical elixir and emerged invigorated (${roll.summary}).`,
+                description: `${cur.name} drank a rare botanical elixir and emerged invigorated (${roll.tierLabel}).`,
                 primaryActorId: cur.id,
                 realmId: cur.realmId,
               });
@@ -1705,7 +1865,7 @@ export function generateChronicleEvent(
               cur.piety += piety;
               if (roll.tier !== 'failure') cur.prestige += 60;
               return {
-                outcomeText: `The cathedral chapter lauded ${cur.name}'s orthodoxy (+${piety} Piety).`,
+                outcomeText: `The ${sanctuaryNoun} chapter lauded ${cur.name}'s orthodoxy (+${piety} Piety).`,
                 updatedWorld: updated,
               };
             },
@@ -1843,7 +2003,7 @@ export function generateChronicleEvent(
                 year: updated.currentYear,
                 title: `Winter Relief in ${burg?.name || realmName}`,
                 category: 'Diplomacy',
-                description: `${cur.name} broke grain speculators and fed the commons (${roll.summary}).`,
+                description: `${cur.name} broke grain speculators and fed the commons (${roll.tierLabel}).`,
                 primaryActorId: cur.id,
                 realmId: cur.realmId,
               });
@@ -1926,11 +2086,11 @@ export function generateChronicleEvent(
         title: 'The Charcoal Preacher of the Marches',
         category: 'Faith',
         illustration: '🔥',
-        body: `A charismatic mendicant draws hundreds to open hillside sermons across ${realmName}, condemning gilded cathedrals and preaching austerity. Local bishops clamor for iron chains, while town artisans applaud the call for fair tithes.`,
+        body: `A charismatic mendicant draws hundreds to open hillside sermons across ${realmName}, condemning gilded ${pluralSanctuary} and preaching austerity. Local ${clergyPlural} clamor for iron chains, while town artisans applaud the call for fair tithes.`,
         options: [
           {
-            label: 'Convene a public theological disputation at the cathedral',
-            flavor: '"Sharp Scripture refutes error better than cold iron."',
+            label: `Convene a public theological disputation at the ${sanctuaryNoun}`,
+            flavor: `"Sharp words from ${sacredText} refute error better than cold iron."`,
             traitRequirements: ['Theologian', 'Scholar', 'Patient'],
             diceCheck: { statName: 'Learning', modifier: statMod(stats.learning), dc: 12 },
             consequencesSummary: [
@@ -1944,7 +2104,7 @@ export function generateChronicleEvent(
               if (roll.tier === 'failure' || roll.tier === 'critical_failure') {
                 cur.piety = Math.max(0, cur.piety - 50);
                 return {
-                  outcomeText: `The mendicant out-quoted the cathedral dean before cheering crowds (-50 Piety).`,
+                  outcomeText: `The mendicant out-quoted the presiding ${clergyNoun.toLowerCase()} before cheering crowds (-50 Piety).`,
                   updatedWorld: updated,
                 };
               }
@@ -1957,7 +2117,7 @@ export function generateChronicleEvent(
                 year: updated.currentYear,
                 title: `Great Synod of ${realmName}`,
                 category: 'Religious Schism',
-                description: `${cur.name} chaired a learned synod reconciling frontier dissenters (${roll.summary}).`,
+                description: `${cur.name} chaired a learned synod reconciling frontier dissenters (${roll.tierLabel}).`,
                 primaryActorId: cur.id,
                 realmId: cur.realmId,
               });
@@ -1975,7 +2135,7 @@ export function generateChronicleEvent(
             consequencesSummary: [
               'Success: +80g Treasury, calmer towns, -75 Piety',
               'Critical: +115g Treasury & +1 Burg Dev',
-              'Failure: Bishops furious (-120 Piety)',
+              `Failure: ${clergyPlural} furious (-120 Piety)`,
             ],
             execute: (char, w, roll) => {
               const updated = cloneWorldState(w);
@@ -1985,7 +2145,7 @@ export function generateChronicleEvent(
               cur.piety = Math.max(0, cur.piety - (roll.tier === 'failure' ? 120 : 75));
               if (roll.tier === 'failure' || roll.tier === 'critical_failure') {
                 return {
-                  outcomeText: `Abbots thundered from every pulpit against royal laxity (-120 Piety).`,
+                  outcomeText: `Leading ${clergyPlural} thundered from every ${sanctuaryNoun} against royal laxity (-120 Piety).`,
                   updatedWorld: updated,
                 };
               }
@@ -2042,7 +2202,7 @@ export function generateChronicleEvent(
                 year: updated.currentYear,
                 title: `Ancient Charter Unearthed by ${cur.name}`,
                 category: 'Coronation',
-                description: `Subterranean vaults yielded antique royal seals affirming ${formatHouseOrActor(cur)}'s lineage (${roll.summary}).`,
+                description: `Subterranean vaults yielded antique royal seals affirming ${formatHouseOrActor(cur)}'s lineage (${roll.tierLabel}).`,
                 primaryActorId: cur.id,
                 realmId: cur.realmId,
               });
@@ -2073,6 +2233,295 @@ export function generateChronicleEvent(
                 outcomeText: `Melted the vault silver into bright coin (+${gold}g Treasury).`,
                 updatedWorld: updated,
               };
+            },
+          },
+        ],
+      }),
+    },
+
+    // 16. Border Hearth-Rite Scandal (Religion)
+    {
+      weight: 4,
+      build: () => ({
+        id: 'border_hearth_rite_scandal',
+        title: `Hearth-Rites Outside the ${sanctuaryNoun}`,
+        category: 'Faith',
+        illustration: '🕯️',
+        body: `Shire bailiffs report villages along ${realmName}'s marches weaving solstice garlands and pouring milk upon threshold stones, blending old ${charCult?.name || 'folk'} devotion with ${charRel?.name || 'state worship'}. Local ${clergyPlural} demand an example.`,
+        options: [
+          {
+            label: 'Harmonize the custom within canonical blessings',
+            flavor: '"Let old hearths kneel beneath new rafters."',
+            traitRequirements: ['Compassionate', 'Diplomat', 'Gregarious'],
+            diceCheck: { statName: 'Diplomacy', modifier: statMod(stats.diplomacy), dc: 11 },
+            consequencesSummary: [
+              'Success: Lower local unrest, +65 Prestige',
+              'Failure: Zelots murmur (-60 Piety)',
+            ],
+            execute: (char, w, roll) => {
+              const updated = cloneWorldState(w);
+              const cur = updated.characters.find((c) => c.id === char.id)!;
+              const burg = capitalBurg ? updated.burgs.find((b) => b.id === capitalBurg.id) : undefined;
+              if (roll.tier === 'failure' || roll.tier === 'critical_failure') {
+                cur.piety = Math.max(0, cur.piety - 60);
+                return { outcomeText: `Strict ${clergyPlural} condemned the compromise (-60 Piety).`, updatedWorld: updated };
+              }
+              cur.prestige += 65;
+              if (burg) burg.unrest = Math.max(burg.unrestFloor || 0, (burg.unrest || 0) - 5);
+              return { outcomeText: `Villagers cheered the tolerant charter (+65 Prestige, calmer shires).`, updatedWorld: updated };
+            },
+          },
+          {
+            label: `Enforce ${sacredText} and seize pagan tokens`,
+            flavor: '"One altar, one creed, one crown."',
+            traitRequirements: ['Zealous', 'Just', 'Stubborn'],
+            diceCheck: { statName: 'Learning', modifier: statMod(stats.learning), dc: 11 },
+            consequencesSummary: [
+              'Success: +140 Piety, +4 Unrest',
+              'Failure: Defiant marches (+8 Unrest)',
+            ],
+            execute: (char, w, roll) => {
+              const updated = cloneWorldState(w);
+              const cur = updated.characters.find((c) => c.id === char.id)!;
+              const burg = capitalBurg ? updated.burgs.find((b) => b.id === capitalBurg.id) : undefined;
+              cur.piety += roll.tier === 'failure' ? 40 : 140;
+              if (burg) burg.unrest = Math.min(100, (burg.unrest || 0) + (roll.tier === 'failure' ? 8 : 4));
+              return { outcomeText: `${clergyNoun} enforcers burned the solstice tokens (+Piety, rising border grumbling).`, updatedWorld: updated };
+            },
+          },
+        ],
+      }),
+    },
+
+    // 17. Unwed Handfasting Dispute (Religion & Kinship)
+    {
+      weight: 3,
+      build: () => ({
+        id: 'unwed_handfasting_dispute',
+        title: 'Contested Handfasting Vows',
+        category: 'Dynasty',
+        illustration: '💍',
+        body: `Two border scions pledged hearth-vows by ${charCult?.name || 'ancestral'} handfasting without ${/^[aeiou]/i.test(clergyNoun) ? 'an' : 'a'} ${clergyNoun}'s blessing. Now an elder kinsman petitions your bench to bar the union under ${sacredText}.`,
+        options: [
+          {
+            label: 'Recognize the ancestral handfasting oath',
+            flavor: '"A vow sworn before kin binds honor."',
+            traitRequirements: ['Compassionate', 'Forgiving', 'Gregarious'],
+            diceCheck: { statName: 'Diplomacy', modifier: statMod(stats.diplomacy), dc: 11 },
+            consequencesSummary: ['Success: +80 Prestige & +15 Dynasty goodwill', 'Failure: Clergy displeasure (-45 Piety)'],
+            execute: (char, w, roll) => {
+              const updated = cloneWorldState(w);
+              const cur = updated.characters.find((c) => c.id === char.id)!;
+              if (roll.tier === 'failure' || roll.tier === 'critical_failure') {
+                cur.piety = Math.max(0, cur.piety - 45);
+                return { outcomeText: `Ecclesiastical scribes entered a protest (-45 Piety).`, updatedWorld: updated };
+              }
+              cur.prestige += 80;
+              return { outcomeText: `Kinfolk praised the merciful ruling (+80 Prestige).`, updatedWorld: updated };
+            },
+          },
+          {
+            label: 'Levy statutory marriage fine for the sanctuary',
+            flavor: '"Custom bows to canon registry."',
+            traitRequirements: ['Just', 'Greedy', 'Zealous'],
+            diceCheck: { statName: 'Stewardship', modifier: statMod(stats.stewardship), dc: 10 },
+            consequencesSummary: ['Success: +50g Treasury & +85 Piety'],
+            execute: (char, w) => {
+              const updated = cloneWorldState(w);
+              const cur = updated.characters.find((c) => c.id === char.id)!;
+              const rlm = updated.realms.find((r) => r.id === cur.realmId);
+              spendOrEarnRealmOrPersonalGold(cur, rlm, updated, 50, 'scutageAndAidsIncome');
+              cur.piety += 85;
+              return { outcomeText: `Collected canonical registry dues (+50g Treasury, +85 Piety).`, updatedWorld: updated };
+            },
+          },
+        ],
+      }),
+    },
+
+    // 18. Runaway Wards at the Sanctuary Gate (Religion & Labor)
+    {
+      weight: 3,
+      build: () => ({
+        id: 'runaway_wards_at_the_gate',
+        title: `Runaways Knocking at the ${sanctuaryNoun}`,
+        category: 'Faith',
+        illustration: '🚪',
+        body: `Bonded laborers fleeing a frontier manor claim sanctuary inside the ${sanctuaryNoun} of ${capitalBurg?.name || realmName}. Their lord's bailiffs hammer at the doors demanding surrender.`,
+        options: [
+          {
+            label: `Shield the fugitives behind the ${sealNoun} of Sanctuary`,
+            flavor: `"No sword crosses the threshold of the ${sanctuaryNoun.toLowerCase()}."`,
+            traitRequirements: ['Just', 'Zealous', 'Compassionate'],
+            diceCheck: { statName: 'Learning', modifier: statMod(stats.learning), dc: 11 },
+            consequencesSummary: ['Success: +120 Piety, Clergy pleased', 'Failure: -30 Prestige'],
+            execute: (char, w, roll) => {
+              const updated = cloneWorldState(w);
+              const cur = updated.characters.find((c) => c.id === char.id)!;
+              if (roll.tier === 'failure' || roll.tier === 'critical_failure') {
+                cur.prestige = Math.max(0, cur.prestige - 30);
+                return { outcomeText: `Magnates grumbled at protected runaways (-30 Prestige).`, updatedWorld: updated };
+              }
+              cur.piety += 120;
+              return { outcomeText: `${clergyPlural} acclaimed the defense of sanctuary (+120 Piety).`, updatedWorld: updated };
+            },
+          },
+          {
+            label: 'Return them to their lord for a bailiff bounty (+45g)',
+            flavor: '"Order requires fields to be tilled."',
+            traitRequirements: ['Callous', 'Greedy', 'Arbitrary'],
+            diceCheck: { statName: 'Stewardship', modifier: statMod(stats.stewardship), dc: 10 },
+            consequencesSummary: ['Success: +45g Treasury, -80 Piety, +3 Tyranny'],
+            execute: (char, w) => {
+              const updated = cloneWorldState(w);
+              const cur = updated.characters.find((c) => c.id === char.id)!;
+              const rlm = updated.realms.find((r) => r.id === cur.realmId);
+              spendOrEarnRealmOrPersonalGold(cur, rlm, updated, 45, 'scutageAndAidsIncome');
+              cur.piety = Math.max(0, cur.piety - 80);
+              if (rlm) rlm.tyranny = Math.min(100, (rlm.tyranny || 0) + 3);
+              return { outcomeText: `Delivered the captives to their lord (+45g, -80 Piety, +3 Tyranny).`, updatedWorld: updated };
+            },
+          },
+        ],
+      }),
+    },
+
+    // 19. City Air Frees Charter Asylum (Culture)
+    {
+      weight: charCult?.allowsFreeCityAsylum ? 6 : 3,
+      build: () => ({
+        id: 'city_air_asylum',
+        title: '"City Air Makes Free" — Guild Charter Dispute',
+        category: 'Stewardship',
+        illustration: '🏙️',
+        body: `Master artisans of ${capitalBurg?.name || realmName} invoke ancient ${charCult?.name || 'burgher'} franchise, sheltering bonded migrants who have worked within the city walls for a year and a day.`,
+        options: [
+          {
+            label: 'Confirm the Free-Burg Guild Franchise',
+            flavor: '"Looms and kilns make the crown richer than iron collars."',
+            traitRequirements: ['Diligent', 'Just', 'Generous'],
+            diceCheck: { statName: 'Stewardship', modifier: statMod(stats.stewardship), dc: 11 },
+            consequencesSummary: ['Success: +1 Burg Dev, +55 Prestige', 'Failure: Rural lords grumble'],
+            execute: (char, w, roll) => {
+              const updated = cloneWorldState(w);
+              const cur = updated.characters.find((c) => c.id === char.id)!;
+              const burg = capitalBurg ? updated.burgs.find((b) => b.id === capitalBurg.id) : undefined;
+              cur.prestige += 55;
+              if (burg && roll.tier !== 'failure' && roll.tier !== 'critical_failure') {
+                burg.developmentLevel = Math.min(100, (burg.developmentLevel || 20) + 1);
+              }
+              return { outcomeText: `Artisan workshops swelled with free apprentices (+1 Burg Dev, +55 Prestige).`, updatedWorld: updated };
+            },
+          },
+          {
+            label: 'Uphold rural lordship warrants (+60g)',
+            flavor: '"Manor rolls precede guild wax."',
+            traitRequirements: ['Callous', 'Greedy', 'Arbitrary'],
+            diceCheck: { statName: 'Intrigue', modifier: statMod(stats.intrigue), dc: 10 },
+            consequencesSummary: ['Success: +60g Treasury, +4 Burg Unrest'],
+            execute: (char, w) => {
+              const updated = cloneWorldState(w);
+              const cur = updated.characters.find((c) => c.id === char.id)!;
+              const rlm = updated.realms.find((r) => r.id === cur.realmId);
+              const burg = capitalBurg ? updated.burgs.find((b) => b.id === capitalBurg.id) : undefined;
+              spendOrEarnRealmOrPersonalGold(cur, rlm, updated, 60, 'scutageAndAidsIncome');
+              if (burg) burg.unrest = Math.min(100, (burg.unrest || 0) + 4);
+              return { outcomeText: `Guildhalls closed shutters in quiet protest (+60g Treasury, +4 Unrest).`, updatedWorld: updated };
+            },
+          },
+        ],
+      }),
+    },
+
+    // 20. Cross-Border Ransom Courtship (Culture & Romance)
+    {
+      weight: charCult?.allowsRansomCourtship ? 6 : 3,
+      build: () => ({
+        id: 'cross_border_ransom_courtship',
+        title: `Mock Abduction & Bride-Ransom in ${realmName}`,
+        category: 'Romance',
+        illustration: '🐎',
+        body: `A dashing border rider galloped off with a noble ward by mutual glance, offering ceremonial silver and cattle to seal a ${charCult?.name || 'traditional'} ransom-courtship—while the guardian cries ward-seizure!`,
+        options: [
+          {
+            label: 'Seal the Bride-Ransom Charter (-40g)',
+            flavor: '"Where silver pays pride, feuds end in wedding songs."',
+            goldCost: 40,
+            traitRequirements: ['Gregarious', 'Diplomat', 'Generous'],
+            diceCheck: { statName: 'Diplomacy', modifier: statMod(stats.diplomacy), dc: 11 },
+            consequencesSummary: ['Success: +110 Prestige, feud averted'],
+            execute: (char, w) => {
+              const updated = cloneWorldState(w);
+              const cur = updated.characters.find((c) => c.id === char.id)!;
+              const rlm = updated.realms.find((r) => r.id === cur.realmId);
+              if (!spendOrEarnRealmOrPersonalGold(cur, rlm, updated, -40, 'diplomacyAndPatronage')) {
+                return { outcomeText: `Insufficient coin (40g) for the ceremonial bride-ransom.`, updatedWorld: updated };
+              }
+              cur.prestige += 110;
+              return { outcomeText: `Silver goblets clinked instead of steel (+110 Prestige, house honor mended).`, updatedWorld: updated };
+            },
+          },
+          {
+            label: 'Indict the rider for Ward Seizure',
+            flavor: '"Noble wards are no outlaw spoils."',
+            traitRequirements: ['Just', 'Wrathful', 'Zealous'],
+            diceCheck: { statName: 'Stewardship', modifier: statMod(stats.stewardship), dc: 11 },
+            consequencesSummary: ['Success: +90 Prestige & +15 Guardian goodwill'],
+            execute: (char, w) => {
+              const updated = cloneWorldState(w);
+              const cur = updated.characters.find((c) => c.id === char.id)!;
+              cur.prestige += 90;
+              return { outcomeText: `Bailiffs issued writs defending strict wardship law (+90 Prestige).`, updatedWorld: updated };
+            },
+          },
+        ],
+      }),
+    },
+
+    // 21. Ward Guard Stipend Crisis (Culture & Warfare)
+    {
+      weight: 4,
+      build: () => ({
+        id: 'ward_guard_stipend_crisis',
+        title: `${charCult?.unitNoun || 'Household'} Muster Stipends`,
+        category: 'Warfare',
+        illustration: '🛡️',
+        body: `Veteran ${charCult?.unitNoun || 'household retainers'} clang spears outside the courtyard in ${capitalBurg?.name || realmName}, protesting salt-tax arrears before the spring campaign muster.`,
+        options: [
+          {
+            label: `Pay the ${charCult?.unitNoun || 'retainer'} silver bonus (-45g)`,
+            flavor: '"Warm hearths buy iron shields."',
+            goldCost: 45,
+            traitRequirements: ['Generous', 'Brave', 'Strategist'],
+            diceCheck: { statName: 'Martial', modifier: statMod(stats.martial), dc: 10 },
+            consequencesSummary: ['Success: +25 Men-at-Arms, +70 Prestige'],
+            execute: (char, w) => {
+              const updated = cloneWorldState(w);
+              const cur = updated.characters.find((c) => c.id === char.id)!;
+              const rlm = updated.realms.find((r) => r.id === cur.realmId);
+              if (!spendOrEarnRealmOrPersonalGold(cur, rlm, updated, -45, 'militaryCapex')) {
+                return { outcomeText: `Insufficient coin (45g) to settle the muster arrears.`, updatedWorld: updated };
+              }
+              cur.menAtArms = (cur.menAtArms || 0) + 25;
+              cur.prestige += 70;
+              return { outcomeText: `The ${charCult?.unitNoun || 'guards'} roared loyalty (+25 Men-at-Arms, +70 Prestige)!`, updatedWorld: updated };
+            },
+          },
+          {
+            label: `Rally them by ${charCult?.name || 'ancestral'} war-oath`,
+            flavor: '"Glory awaits those who keep faith without coin!"',
+            traitRequirements: ['Brave', 'Proud', 'August'],
+            diceCheck: { statName: 'Diplomacy', modifier: statMod(stats.diplomacy), dc: 12 },
+            consequencesSummary: ['Success: +95 Prestige & free muster', 'Failure: -20 Men-at-Arms'],
+            execute: (char, w, roll) => {
+              const updated = cloneWorldState(w);
+              const cur = updated.characters.find((c) => c.id === char.id)!;
+              if (roll.tier === 'failure' || roll.tier === 'critical_failure') {
+                cur.menAtArms = Math.max(0, (cur.menAtArms || 0) - 20);
+                return { outcomeText: `Grumbling ${charCult?.unitNoun || 'retainers'} deserted the watch (-20 Men-at-Arms).`, updatedWorld: updated };
+              }
+              cur.prestige += 95;
+              return { outcomeText: `Shields hammered stone in roaring accord (+95 Prestige)!`, updatedWorld: updated };
             },
           },
         ],
@@ -2165,13 +2614,25 @@ export function generateChronicleEvent(
     }
   }
 
-  // Wrap every option.execute so traitRelief (-Stress) & traitConflicts (+Stress) automatically apply consistently
-  return {
-    ...selectedEvent,
-    options: selectedEvent.options.map((opt) => {
-      const baseExecute = opt.execute;
+const wScale = computeChronicleEventWealthScale(character, realm);
+    // Wrap every option.execute so traitRelief (-Stress) & traitConflicts (+Stress) automatically apply consistently
+    return {
+      ...selectedEvent,
+      options: selectedEvent.options.map((opt) => {
+        const scaledGoldCost = opt.goldCost ? Math.round(opt.goldCost * wScale) : undefined;
+        const scaledSummary = opt.consequencesSummary.map((s) =>
+          s.replace(/([+-]?)(\d+)g\b/g, (_m, sign: string, num: string) => `${sign}${Math.round(Number(num) * wScale)}g`)
+        );
+        const scaledLabel = opt.label.replace(
+          /([+-]?)(\d+)g\b/g,
+          (_m, sign: string, num: string) => `${sign}${Math.round(Number(num) * wScale)}g`
+        );
+              const baseExecute = opt.execute;
       return {
         ...opt,
+        label: scaledLabel,
+        goldCost: scaledGoldCost,
+        consequencesSummary: scaledSummary,
         execute: (char, w, roll) => {
           const alignment = evaluateOptionTraitAlignment(char, opt);
           const res = baseExecute(char, w, roll);
@@ -2187,8 +2648,12 @@ export function generateChronicleEvent(
               note = ` [In Character (${alignment.matchedRelief.join(', ')}): -${alignment.reliefAmount} Stress]`;
             }
           }
+          const scaledOutcome = res.outcomeText.replace(
+            /([+-]?)(\d+)g\b/g,
+            (_m, sign: string, num: string) => `${sign}${Math.round(Number(num) * wScale)}g`
+          );
           return {
-            outcomeText: note ? `${res.outcomeText}${note}` : res.outcomeText,
+            outcomeText: note ? `${scaledOutcome}${note}` : scaledOutcome,
             updatedWorld: res.updatedWorld,
           };
         },
@@ -2217,38 +2682,22 @@ export function resolveBackgroundChronicleEvent(
 
   const chosen = ranked[0]?.opt || ev.options[0];
   const alignment = evaluateOptionTraitAlignment(char, chosen);
-  const d1 = Math.floor(rollFn() * 10) + 1;
-  const d2 = Math.floor(rollFn() * 10) + 1;
-  const rawSum = d1 + d2;
-  const mod = chosen.diceCheck.modifier + alignment.synergyBonus;
-  const total = rawSum + mod;
-  const dc = chosen.diceCheck.dc;
-  const tier: DiceRollResult['tier'] =
-    total >= dc + 6
-      ? 'critical_success'
-      : total >= dc
-      ? 'success'
-      : total >= dc - 3
-      ? 'partial'
-      : total <= dc - 8
-      ? 'critical_failure'
-      : 'failure';
-
-  const syntheticRoll: DiceRollResult = {
+  const rollMode = computeChronicleOptionRollMode(alignment);
+  const statLabel =
+    alignment.synergyBonus > 0
+      ? `${chosen.diceCheck.statName} + Trait`
+      : chosen.diceCheck.statName;
+  const roll = rollDiceCheck({
     sides: 10,
-    rolls: [d1, d2],
-    rawSum,
-    modifier: mod,
-    total,
-    dc,
-    statName: chosen.diceCheck.statName,
-    diceLabel: '2d10',
-    tier,
-    tierLabel: tier.replace('_', ' ').toUpperCase(),
-    summary: `2d10(${rawSum}) + ${mod} = ${total} vs DC ${dc}`,
-  };
+    count: 2,
+    modifier: chosen.diceCheck.modifier + alignment.synergyBonus,
+    statName: statLabel,
+    dc: chosen.diceCheck.dc,
+    rollMode,
+    rng: rollFn,
+  });
 
-  const res = chosen.execute(char, world, syntheticRoll);
+  const res = chosen.execute(char, world, roll);
   return {
     eventTitle: ev.title,
     chosenLabel: chosen.label,

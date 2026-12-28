@@ -14,22 +14,22 @@ import {
   WorldState,
 } from '../types/world';
 import { cloneWorldState } from '../utils/cloneWorldState';
+import { makeUniqueId } from '../utils/uniqueId';
 import { canAddTrait, collectAllCharacterTraits, syncCharacterTraits } from './v17TraitDB';
 import { CHARACTER_TRAITS, getLowerTitleTier, getRealmSovereignRank } from './fantasyTables';
 import {
-  generateNobleArms,
-  generateRealmHeraldry,
+  buildUsedHeraldrySet,
   generateUniqueHouseHeraldry,
   syncWorldBanners,
 } from '../utils/heraldryBridge';
 import { buildCustomTradeRoute, regenerateTradeRoutes } from './tradeRouteEngine';
+import { ReligionEngine, buildFallbackSpecFromLegacyReligion } from './religion/religionEngine';
+import { CultureEngine } from './culture/cultureEngine';
+import { lowercaseLeadingWord, sanitizeHouseName } from './namingEngine';
 
 export function resolvePlayerRealm(world: WorldState): Realm | undefined {
-  if (world.playerRealmId === null) return undefined;
-  if (world.playerRealmId) {
-    return world.realms.find((r) => r.id === world.playerRealmId) || world.realms[0];
-  }
-  return world.realms[0];
+  if (!world.playerRealmId) return undefined;
+  return world.realms.find((r) => r.id === world.playerRealmId);
 }
 
 export interface RealmEditPatch {
@@ -58,8 +58,20 @@ export function updateRealm(
     realm.name = patch.name.trim();
   }
   if (patch.color !== undefined) realm.color = patch.color;
-  if (patch.culture !== undefined && patch.culture.trim()) realm.culture = patch.culture.trim();
-  if (patch.religion !== undefined && patch.religion.trim()) realm.religion = patch.religion.trim();
+  if (patch.culture !== undefined && patch.culture.trim()) {
+    realm.culture = patch.culture.trim();
+    const matchedCult = (next.cultures || []).find(
+      (c) => c.name.toLowerCase() === realm.culture.toLowerCase() || c.id === realm.culture
+    );
+    if (matchedCult) realm.cultureId = matchedCult.id;
+  }
+  if (patch.religion !== undefined && patch.religion.trim()) {
+    realm.religion = patch.religion.trim();
+    const matchedRel = (next.religions || []).find(
+      (r) => r.name.toLowerCase() === realm.religion.toLowerCase() || r.id === realm.religion
+    );
+    if (matchedRel) realm.religionId = matchedRel.id;
+  }
   if (patch.government !== undefined && patch.government.trim()) realm.government = patch.government.trim();
   if (patch.societyType !== undefined && patch.societyType.trim()) realm.societyType = patch.societyType.trim();
   if (patch.foundingLegend !== undefined) realm.foundingLegend = patch.foundingLegend;
@@ -149,8 +161,22 @@ export function updateCounty(
     county.development = Math.max(1, Math.min(100, Math.round(patch.development)));
   }
   if (patch.color !== undefined) county.color = patch.color;
-  if (patch.culture !== undefined && patch.culture.trim()) county.culture = patch.culture.trim();
-  if (patch.religion !== undefined && patch.religion.trim()) county.religion = patch.religion.trim();
+  if (patch.culture !== undefined && patch.culture.trim()) {
+    const trimmedCulture = patch.culture.trim();
+    county.culture = trimmedCulture;
+    const matchedCult = (next.cultures || []).find(
+      (c) => c.name.toLowerCase() === trimmedCulture.toLowerCase() || c.id === trimmedCulture
+    );
+    if (matchedCult) county.cultureId = matchedCult.id;
+  }
+  if (patch.religion !== undefined && patch.religion.trim()) {
+    const trimmedReligion = patch.religion.trim();
+    county.religion = trimmedReligion;
+    const matchedRel = (next.religions || []).find(
+      (r) => r.name.toLowerCase() === trimmedReligion.toLowerCase() || r.id === trimmedReligion
+    );
+    if (matchedRel) county.religionId = matchedRel.id;
+  }
   if (patch.coatOfArms !== undefined) {
     county.coatOfArms = patch.coatOfArms;
     county.customHeraldry = true;
@@ -223,7 +249,7 @@ export function updateHouse(
 ): WorldState {
   const next = cloneWorldState(world);
   const cleanOld = oldHouseName.trim();
-  const cleanNew = patch.houseName?.trim() || cleanOld;
+  const cleanNew = sanitizeHouseName(patch.houseName) || sanitizeHouseName(cleanOld) || cleanOld;
   if (!cleanOld) return next;
 
   const oldLower = cleanOld.toLowerCase();
@@ -248,7 +274,7 @@ export function updateHouse(
       const charLore = next.loreEntities.find((e) => e.id === `lore_${ch.id}`);
       if (charLore) {
         charLore.name = `${ch.title}: ${ch.name}`;
-        charLore.summary = `${ch.role} of House ${ch.houseName} (${ch.aiArchetype}). Driven by ${(ch.ambition || 'ambition').toLowerCase()}.`;
+        charLore.summary = `${ch.role} of House ${ch.houseName} (${ch.aiArchetype}). Driven by ${lowercaseLeadingWord(ch.ambition, 'ambition')}.`;
         if (charLore.tags) {
           charLore.tags = charLore.tags.map((t) => (t.toLowerCase() === oldLower ? cleanNew : t));
         }
@@ -324,7 +350,13 @@ export function updateBurg(
     burg.developmentLevel = Math.max(1, Math.min(100, Math.round(patch.developmentLevel)));
   }
   if (patch.lore !== undefined) burg.lore = patch.lore;
-  if (patch.culture !== undefined && patch.culture.trim()) burg.culture = patch.culture.trim();
+  if (patch.culture !== undefined && patch.culture.trim()) {
+    burg.culture = patch.culture.trim();
+    const matchedCult = (next.cultures || []).find(
+      (c) => c.name.toLowerCase() === burg.culture.toLowerCase() || c.id === burg.culture
+    );
+    if (matchedCult) burg.cultureId = matchedCult.id;
+  }
   if (patch.coatOfArms !== undefined) {
     burg.coatOfArms = patch.coatOfArms;
     burg.customHeraldry = true;
@@ -437,6 +469,52 @@ export function deleteBurg(world: WorldState, burgId: string): WorldState {
       caravans: next.tradeNetwork.caravans.filter((cv) => !removedRouteIds.has(cv.routeId)),
     };
   }
+
+  // Reassign or clear religious holy sites, relics, sacred orders, pilgrimage routes, and army targets
+  for (const rel of next.religions || []) {
+    if (rel.holySiteBurgId === burgId || rel.centerBurgId === burgId) {
+      const alt =
+        next.burgs.find((b) => b.religionId === rel.id && b.isCapital) ||
+        next.burgs.find((b) => b.religionId === rel.id);
+      if (rel.holySiteBurgId === burgId) rel.holySiteBurgId = alt ? alt.id : '';
+      if (rel.centerBurgId === burgId) rel.centerBurgId = alt ? alt.id : undefined;
+      syncReligionLoreEntry(next, rel);
+    }
+  }
+  for (const relic of next.sacredRelics || []) {
+    if (relic.holderBurgId === burgId) {
+      const alt =
+        next.burgs.find((b) => b.stateId === relic.holderRealmId && b.isCapital) ||
+        next.burgs.find((b) => b.religionId === relic.originReligionId);
+      if (alt) {
+        relic.holderBurgId = alt.id;
+        relic.holderRealmId = alt.stateId;
+      }
+    }
+  }
+  for (const order of next.sacredOrders || []) {
+    if (order.headquartersBurgId === burgId) {
+      const alt =
+        next.burgs.find((b) => b.religionId === order.religionId && b.isCapital) ||
+        next.burgs.find((b) => b.religionId === order.religionId);
+      if (alt) order.headquartersBurgId = alt.id;
+    }
+  }
+  if (next.pilgrimageRoutes) {
+    next.pilgrimageRoutes = next.pilgrimageRoutes.filter(
+      (pr) => pr.fromBurgId !== burgId && pr.toBurgId !== burgId
+    );
+  }
+  if (next.armies) {
+    const removedHoldingIds = new Set([burgId, `holding_${burgId}`]);
+    for (const army of next.armies) {
+      if (removedHoldingIds.has(army.targetHoldingId)) {
+        army.targetHoldingId = '';
+        army.orderType = 'auto';
+      }
+    }
+  }
+  syncReligionFollowerCounts(next);
 
   next.burgRevision = (next.burgRevision || 0) + 1;
   next.paintRevision = (next.paintRevision || 0) + 1;
@@ -568,7 +646,9 @@ export function updateCharacter(
   }
   if (patch.role !== undefined) char.role = patch.role;
   if (patch.title !== undefined && patch.title.trim()) char.title = patch.title.trim();
-  if (patch.houseName !== undefined && patch.houseName.trim()) char.houseName = patch.houseName.trim();
+  if (patch.houseName !== undefined && sanitizeHouseName(patch.houseName)) {
+    char.houseName = sanitizeHouseName(patch.houseName);
+  }
   if (patch.baseDiplomacy !== undefined) char.baseDiplomacy = clampStat(patch.baseDiplomacy);
   if (patch.baseMartial !== undefined) char.baseMartial = clampStat(patch.baseMartial);
   if (patch.baseStewardship !== undefined) char.baseStewardship = clampStat(patch.baseStewardship);
@@ -614,7 +694,15 @@ export function updateCharacter(
     char.spouseId = patch.spouseId || undefined;
     if (char.spouseId) {
       const newSpouse = next.characters.find((c) => c.id === char.spouseId);
-      if (newSpouse) newSpouse.spouseId = char.id;
+      if (newSpouse) {
+        if (newSpouse.spouseId && newSpouse.spouseId !== char.id) {
+          const displaced = next.characters.find((c) => c.id === newSpouse.spouseId);
+          if (displaced && displaced.spouseId === newSpouse.id) {
+            displaced.spouseId = undefined;
+          }
+        }
+        newSpouse.spouseId = char.id;
+      }
     }
   }
   if (patch.liegeId !== undefined) {
@@ -625,7 +713,7 @@ export function updateCharacter(
   const lore = next.loreEntities.find((e) => e.id === `lore_${char.id}`);
   if (lore) {
     lore.name = `${char.title}: ${char.name}`;
-    lore.summary = `${char.role} of House ${char.houseName} (${char.aiArchetype}). Driven by ${(char.ambition || 'ambition').toLowerCase()}.`;
+    lore.summary = `${char.role} of House ${char.houseName} (${char.aiArchetype}). Driven by ${lowercaseLeadingWord(char.ambition, 'ambition')}.`;
     lore.tags = ['Character', char.houseName, char.role, char.aiArchetype];
     lore.stateId = realm?.id || char.realmId;
   }
@@ -658,7 +746,7 @@ export function createCustomCharacter(
   input: CreateCustomCharacterInput
 ): WorldState {
   const next = cloneWorldState(world);
-  const id = `char_custom_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  const id = makeUniqueId('char_custom');
   const alive = input.isAlive !== false;
   const age = Math.max(0, Math.min(120, Math.round(input.age)));
   const realm = next.realms.find((r) => r.id === input.realmId) || next.realms[0];
@@ -682,12 +770,13 @@ export function createCustomCharacter(
   const resolvedTier: TitleTier =
     input.role === 'Monarch' ? sovTier : getLowerTitleTier(sovTier, rawTier);
 
+  const cleanCustomHouse = sanitizeHouseName(input.houseName) || 'Aldercrest';
   const newChar: Character = {
     id,
     name: input.name.trim(),
-    houseName: input.houseName.trim(),
+    houseName: cleanCustomHouse,
     houseMotto: input.houseMotto?.trim() || existingHouseMember?.houseMotto || 'Honor & Steel',
-    title: input.title?.trim() || `${input.role} of House ${input.houseName.trim()}`,
+    title: input.title?.trim() || `${input.role} of House ${cleanCustomHouse}`,
     role: input.role,
     titleTier: resolvedTier,
     gender: input.gender,
@@ -790,7 +879,7 @@ export function addCustomBorderEdge(
   const next = cloneWorldState(world);
   const existing = next.customBorders ? [...next.customBorders] : [];
   existing.push({
-    id: `border_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+    id: makeUniqueId('border'),
     kind,
     points: points.map((p) => ({ x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10 })),
     label: label?.trim() || undefined,
@@ -896,18 +985,31 @@ export function updateCulture(
     if (patch.heritage !== undefined && patch.heritage.trim()) culture.heritage = patch.heritage.trim();
     if (patch.languageGroup !== undefined && patch.languageGroup.trim()) culture.languageGroup = patch.languageGroup.trim();
     if (patch.color !== undefined) culture.color = patch.color;
+    if (culture.proceduralSpec) {
+      culture.proceduralSpec.name = nextName;
+    }
+    CultureEngine.clearCache();
   }
 
   if (nextName !== prevName) {
     const prevLower = prevName.toLowerCase();
     for (const r of next.realms || []) {
-      if ((r.culture || '').trim().toLowerCase() === prevLower) r.culture = nextName;
+      if ((r.culture || '').trim().toLowerCase() === prevLower) {
+        r.culture = nextName;
+        if (culture) r.cultureId = culture.id;
+      }
     }
     for (const c of next.counties || []) {
-      if ((c.culture || '').trim().toLowerCase() === prevLower) c.culture = nextName;
+      if ((c.culture || '').trim().toLowerCase() === prevLower) {
+        c.culture = nextName;
+        if (culture) c.cultureId = culture.id;
+      }
     }
     for (const b of next.burgs || []) {
-      if ((b.culture || '').trim().toLowerCase() === prevLower) b.culture = nextName;
+      if ((b.culture || '').trim().toLowerCase() === prevLower) {
+        b.culture = nextName;
+        if (culture) b.cultureId = culture.id;
+      }
     }
     for (const lore of next.loreEntities || []) {
       if (lore.tags) {
@@ -937,6 +1039,19 @@ export interface ReligionEditPatch {
   color?: string;
   tenets?: string[];
   zealousness?: number;
+}
+
+function syncReligionFollowerCounts(next: WorldState): void {
+  const counts = new Map<string, number>();
+  for (const b of next.burgs || []) {
+    if (b.religionId) counts.set(b.religionId, (counts.get(b.religionId) || 0) + 1);
+    if (b.minorityReligionId && b.minorityReligionId !== b.religionId) {
+      counts.set(b.minorityReligionId, (counts.get(b.minorityReligionId) || 0) + 1);
+    }
+  }
+  for (const rel of next.religions || []) {
+    rel.followerBurgsCount = counts.get(rel.id) || 0;
+  }
 }
 
 function syncReligionLoreEntry(next: WorldState, religion: Religion, prevName?: string): void {
@@ -1004,7 +1119,10 @@ export function updateReligion(
     if (patch.sacredText !== undefined) religion.sacredText = patch.sacredText.trim() || undefined;
     if (patch.pilgrimageRite !== undefined) religion.pilgrimageRite = patch.pilgrimageRite.trim() || undefined;
     if (patch.sacredMyth !== undefined && patch.sacredMyth.trim()) religion.sacredMyth = patch.sacredMyth.trim();
-    if (patch.holySiteBurgId !== undefined) religion.holySiteBurgId = patch.holySiteBurgId;
+    if (patch.holySiteBurgId !== undefined) {
+      religion.holySiteBurgId = patch.holySiteBurgId;
+      religion.centerBurgId = patch.holySiteBurgId || undefined;
+    }
     if (patch.symbol !== undefined && patch.symbol.trim()) religion.symbol = patch.symbol.trim();
     if (patch.color !== undefined) religion.color = patch.color;
     if (patch.tenets !== undefined) {
@@ -1020,16 +1138,27 @@ export function updateReligion(
     if (patch.zealousness !== undefined && Number.isFinite(patch.zealousness)) {
       religion.zealousness = Math.max(0, Math.min(100, Math.round(patch.zealousness)));
     }
+    if (religion.proceduralSpec) {
+      religion.proceduralSpec.customName = religion.name;
+      religion.proceduralSpec.centerBurgId = religion.centerBurgId || religion.holySiteBurgId || undefined;
+    }
     syncReligionLoreEntry(next, religion, prevName);
+    ReligionEngine.clearCache();
   }
 
   if (nextName !== prevName) {
     const prevLower = prevName.toLowerCase();
     for (const r of next.realms || []) {
-      if ((r.religion || '').trim().toLowerCase() === prevLower) r.religion = nextName;
+      if ((r.religion || '').trim().toLowerCase() === prevLower) {
+        r.religion = nextName;
+        if (religion) r.religionId = religion.id;
+      }
     }
     for (const c of next.counties || []) {
-      if ((c.religion || '').trim().toLowerCase() === prevLower) c.religion = nextName;
+      if ((c.religion || '').trim().toLowerCase() === prevLower) {
+        c.religion = nextName;
+        if (religion) c.religionId = religion.id;
+      }
     }
     for (const lore of next.loreEntities || []) {
       if (lore.tags) {
@@ -1070,7 +1199,7 @@ export function createReligion(
     const m = /^religion_(\d+)$/.exec(r.id);
     if (m) maxIdx = Math.max(maxIdx, parseInt(m[1], 10));
   }
-  const newId = `religion_${maxIdx + 1}_${Date.now().toString(36)}`;
+  const newId = makeUniqueId(`religion_${maxIdx + 1}`);
   const tenets = (input.tenets || []).map((t) => t.trim()).filter(Boolean);
   const famRoot = (input.theologyFamily || 'Sacred').split(/[,\s]+/)[0] || 'Sacred';
   const doctrine =
@@ -1086,6 +1215,7 @@ export function createReligion(
       (input.sacredMyth || '').trim() ||
       `First revealed when sacred law was inscribed upon stone for the faithful of ${uniqueName}.`,
     holySiteBurgId: input.holySiteBurgId || '',
+    centerBurgId: input.holySiteBurgId || undefined,
     symbol: (input.symbol || '☀️').trim(),
     color: input.color || '#EAB308',
     theologyFamily: (input.theologyFamily || 'Custom Tradition').trim(),
@@ -1095,25 +1225,42 @@ export function createReligion(
     tenets,
     zealousness: Math.max(0, Math.min(100, Math.round(input.zealousness ?? 55))),
   };
+  created.proceduralSpec = input.proceduralSpec || buildFallbackSpecFromLegacyReligion(created);
 
   next.religions.push(created);
   syncReligionLoreEntry(next, created);
+  ReligionEngine.clearCache();
 
   if (input.assignRealmIds?.length || input.assignCountyIds?.length) {
     const realmSet = new Set(input.assignRealmIds || []);
     const countySet = new Set(input.assignCountyIds || []);
+    const affectedCountyIds = new Set<string>();
     for (const r of next.realms || []) {
       if (realmSet.has(r.id)) {
         r.religion = created.name;
+        r.religionId = created.id;
       }
     }
     for (const c of next.counties || []) {
       if (countySet.has(c.id) || (input.cascadeRealmCounties !== false && realmSet.has(c.realmId))) {
         c.religion = created.name;
+        c.religionId = created.id;
+        affectedCountyIds.add(c.id);
+      }
+    }
+    for (const b of next.burgs || []) {
+      if (affectedCountyIds.has(b.countyId) || realmSet.has(b.stateId)) {
+        b.religionId = created.id;
+      }
+    }
+    for (const ch of next.characters || []) {
+      if (realmSet.has(ch.realmId)) {
+        ch.realmReligionId = created.id;
       }
     }
   }
 
+  syncReligionFollowerCounts(next);
   next.paintRevision = (next.paintRevision || 0) + 1;
   next.territoryRevision = (next.territoryRevision || 0) + 1;
   return { world: next, religion: created };
@@ -1133,22 +1280,42 @@ export function deleteReligion(
   if (idx === -1) return next;
 
   const [removed] = list.splice(idx, 1);
-  const fallback =
-    (replacementReligionName && list.find((r) => r.name === replacementReligionName)?.name) ||
-    list[0].name;
+  const fallbackRel =
+    (replacementReligionName && list.find((r) => r.name === replacementReligionName)) ||
+    list[0];
+  const fallback = fallbackRel.name;
+  const fallbackId = fallbackRel.id;
   const removedLower = removed.name.trim().toLowerCase();
 
   for (const r of next.realms || []) {
-    if ((r.religion || '').trim().toLowerCase() === removedLower) r.religion = fallback;
+    if (r.religionId === removed.id || (r.religion || '').trim().toLowerCase() === removedLower) {
+      r.religion = fallback;
+      r.religionId = fallbackId;
+    }
   }
   for (const c of next.counties || []) {
-    if ((c.religion || '').trim().toLowerCase() === removedLower) c.religion = fallback;
+    if (c.religionId === removed.id || (c.religion || '').trim().toLowerCase() === removedLower) {
+      c.religion = fallback;
+      c.religionId = fallbackId;
+    }
+  }
+  for (const b of next.burgs || []) {
+    if (b.religionId === removed.id) {
+      b.religionId = fallbackId;
+    }
+  }
+  for (const ch of next.characters || []) {
+    if (ch.realmReligionId === removed.id) {
+      ch.realmReligionId = fallbackId;
+    }
   }
   if (next.loreEntities) {
     next.loreEntities = next.loreEntities.filter(
       (l) => l.id !== `lore_${removed.id}` && l.name.trim().toLowerCase() !== removedLower
     );
   }
+  ReligionEngine.clearCache();
+  syncReligionFollowerCounts(next);
 
   next.paintRevision = (next.paintRevision || 0) + 1;
   next.territoryRevision = (next.territoryRevision || 0) + 1;
@@ -1169,23 +1336,41 @@ export function assignReligionToTerritories(
     (r) => r.id === religionNameOrId || r.name.toLowerCase() === religionNameOrId.trim().toLowerCase()
   );
   const resolvedName = targetRel?.name || religionNameOrId.trim();
+  const resolvedId = targetRel?.id;
   if (!resolvedName) return next;
 
   const realmSet = new Set(options.realmIds || []);
   const countySet = new Set(options.countyIds || []);
+  const affectedCountyIds = new Set<string>();
   const cascade = options.cascadeRealmCounties !== false;
 
   for (const r of next.realms || []) {
     if (realmSet.has(r.id)) {
       r.religion = resolvedName;
+      if (resolvedId) r.religionId = resolvedId;
     }
   }
   for (const c of next.counties || []) {
     if (countySet.has(c.id) || (cascade && realmSet.has(c.realmId))) {
       c.religion = resolvedName;
+      if (resolvedId) c.religionId = resolvedId;
+      affectedCountyIds.add(c.id);
+    }
+  }
+  if (resolvedId) {
+    for (const b of next.burgs || []) {
+      if (affectedCountyIds.has(b.countyId) || (cascade && realmSet.has(b.stateId))) {
+        b.religionId = resolvedId;
+      }
+    }
+    for (const ch of next.characters || []) {
+      if (realmSet.has(ch.realmId)) {
+        ch.realmReligionId = resolvedId;
+      }
     }
   }
 
+  syncReligionFollowerCounts(next);
   next.paintRevision = (next.paintRevision || 0) + 1;
   next.territoryRevision = (next.territoryRevision || 0) + 1;
   return next;
@@ -1231,24 +1416,25 @@ export function randomizeEntityHeraldry(
 ): WorldState {
   heraldryRandCounter = (heraldryRandCounter + 1) % 1_000_000;
   const seed = `rand_${kind}_${id}_${Date.now()}_${heraldryRandCounter}_${Math.floor(Math.random() * 99999)}`;
+  const usedSigs = buildUsedHeraldrySet(world);
   if (kind === 'realm') {
-    const arms = generateRealmHeraldry(seed);
+    const arms = generateUniqueHouseHeraldry(seed, usedSigs, { isSovereign: true });
     return updateRealm(world, id, { heraldry: arms });
   }
   if (kind === 'county') {
-    const arms = generateNobleArms(seed, { isLanded: true });
+    const arms = generateUniqueHouseHeraldry(seed, usedSigs, { isLanded: true });
     return updateCounty(world, id, { coatOfArms: arms });
   }
   if (kind === 'burg') {
-    const arms = generateNobleArms(seed, { isLanded: true, shape: 'heater' });
+    const arms = generateUniqueHouseHeraldry(seed, usedSigs, { isLanded: true, shape: 'heater' });
     return updateBurg(world, id, { coatOfArms: arms });
   }
   if (kind === 'house') {
-    const arms = generateNobleArms(seed, { isLanded: true });
+    const arms = generateUniqueHouseHeraldry(seed, usedSigs, { isLanded: true });
     return updateHouse(world, id, undefined, { coatOfArms: arms });
   }
   const ch = world.characters.find((c) => c.id === id);
-  const arms = generateNobleArms(seed, {
+  const arms = generateUniqueHouseHeraldry(seed, usedSigs, {
     gender: ch?.gender,
     isLanded: true,
   });

@@ -1,5 +1,10 @@
-import React from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { HistoricalEvent, Season } from '../types/world';
+import {
+  AutoPauseRules,
+  PlaystyleMode,
+  AUTO_PAUSE_LABELS,
+} from '../utils/uxPreferences';
 import {
   Play,
   Pause,
@@ -11,6 +16,7 @@ import {
   Leaf,
   Snowflake,
   Dices,
+  SlidersHorizontal,
 } from 'lucide-react';
 
 interface TimelineBarProps {
@@ -29,6 +35,11 @@ interface TimelineBarProps {
   simSpeed?: number;
   onChangeSimSpeed?: (speed: number) => void;
   isBuilderMode?: boolean;
+  pauseReason?: string | null;
+  autoPauseRules?: AutoPauseRules;
+  playstyleMode?: PlaystyleMode;
+  onToggleAutoPauseRule?: (key: keyof AutoPauseRules) => void;
+  onApplyAutoPausePreset?: (mode: PlaystyleMode) => void;
 }
 
 const SEASON_META: Record<
@@ -74,7 +85,33 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
   simSpeed = 1,
   onChangeSimSpeed,
   isBuilderMode = false,
+  pauseReason = null,
+  autoPauseRules,
+  playstyleMode = 'ruler',
+  onToggleAutoPauseRule,
+  onApplyAutoPausePreset,
 }) => {
+  const [isPauseMenuOpen, setIsPauseMenuOpen] = useState(false);
+  const pauseMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!isPauseMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (pauseMenuRef.current && !pauseMenuRef.current.contains(e.target as Node)) {
+        setIsPauseMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsPauseMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [isPauseMenuOpen]);
+
   const latestEvent = recentEvents[0];
   const lockedTitle = 'Switch to Simulator Mode to advance time';
   const seasonMeta = SEASON_META[currentSeason] || SEASON_META.Spring;
@@ -146,6 +183,83 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
                 <Play className="w-3.5 h-3.5" />
               )}
             </button>
+          )}
+
+          {autoPauseRules && onToggleAutoPauseRule && (
+            <div ref={pauseMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setIsPauseMenuOpen((v) => !v)}
+                disabled={isBuilderMode}
+                title="Auto-Pause Rules"
+                aria-label="Auto-Pause Rules"
+                className={`p-1.5 rounded-md transition-colors cursor-pointer ${
+                  isBuilderMode
+                    ? 'text-stone-600 cursor-not-allowed'
+                    : isPauseMenuOpen
+                    ? 'bg-stone-800 text-amber-200'
+                    : 'text-stone-400 hover:bg-stone-800 hover:text-stone-200'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+              </button>
+
+              {isPauseMenuOpen && (
+                <div className="fixed bottom-12 left-3 sm:absolute sm:bottom-full sm:left-0 sm:mb-2 w-72 rounded-xl border border-white/[0.12] bg-stone-950/98 backdrop-blur-xl shadow-2xl p-3.5 z-[80] space-y-3 text-left">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-cinzel text-xs font-semibold text-amber-100">
+                      Auto-Pause Rules
+                    </span>
+                    {onApplyAutoPausePreset && (
+                      <div className="flex items-center gap-1 bg-stone-900 p-0.5 rounded-md">
+                        {(['ruler', 'observer'] as const).map((mode) => (
+                          <button
+                            key={mode}
+                            type="button"
+                            onClick={() => onApplyAutoPausePreset(mode)}
+                            className={`px-2 py-0.5 rounded text-[10px] font-medium cursor-pointer transition-colors ${
+                              playstyleMode === mode
+                                ? 'bg-stone-800 text-amber-200'
+                                : 'text-stone-400 hover:text-stone-200'
+                            }`}
+                          >
+                            {mode === 'ruler' ? 'Ruler' : 'Observer'}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5">
+                    {AUTO_PAUSE_LABELS.map((item) => {
+                      const enabled = Boolean(autoPauseRules[item.key]);
+                      return (
+                        <button
+                          key={item.key}
+                          type="button"
+                          onClick={() => onToggleAutoPauseRule(item.key)}
+                          className="w-full flex items-center justify-between gap-3 px-2 py-1.5 rounded-lg hover:bg-white/[0.04] text-left cursor-pointer"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-[11px] font-medium text-stone-200 leading-tight">
+                              {item.label}
+                            </p>
+                            <p className="text-[10px] text-stone-500 truncate">{item.hint}</p>
+                          </div>
+                          <span
+                            className={`text-[10px] font-mono shrink-0 ${
+                              enabled ? 'text-amber-300' : 'text-stone-600'
+                            }`}
+                          >
+                            {enabled ? 'On' : 'Off'}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
           )}
 
           {onChangeSimSpeed && (
@@ -240,9 +354,15 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
         </div>
       </div>
 
-      {/* Latest Chronicle Headline */}
+      {/* Pause Reason or Latest Chronicle Headline */}
       <div className="hidden md:flex items-center justify-center min-w-0 flex-1">
-        {latestEvent ? (
+        {pauseReason && !isPlaying ? (
+          <span className="inline-flex items-center gap-2 text-xs text-amber-200 truncate max-w-2xl">
+            <span className="font-semibold">Paused</span>
+            <span className="text-stone-600" aria-hidden="true">·</span>
+            <span className="text-stone-300 truncate">{pauseReason}</span>
+          </span>
+        ) : latestEvent ? (
           <button
             type="button"
             onClick={onOpenChronicles}

@@ -1,6 +1,7 @@
 import { ModManifest, ModValidationReport } from './types';
 import { globalModRegistry } from './registryManager';
 import { seedVanillaModRegistries } from './vanillaBootstrap';
+import { makeUniqueId } from '../../utils/uniqueId';
 
 const BROWSER_MODS_KEY = 'realmsmith_installed_mods_v1';
 
@@ -58,7 +59,7 @@ export function applyAndValidateMods(mods: ModManifest[]): ModValidationReport {
 
 export function createSampleModManifest(): ModManifest {
   return {
-    id: `custom_pack_${Date.now().toString(36)}`,
+    id: makeUniqueId('custom_pack'),
     name: 'Chronicle Expansion Sample',
     version: '1.0.0',
     author: 'Worldsmith',

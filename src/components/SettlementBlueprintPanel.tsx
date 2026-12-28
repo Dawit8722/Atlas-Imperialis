@@ -16,7 +16,7 @@ import type { Burg, WorldState } from '../types/world';
 import {
   getSettlementBlueprint,
   ensureBurgBuildingSlots,
-  computeBurgBuildingMaintenance,
+  computeSettlementEconomicProfile,
   evaluateBurgPromotionStatus,
   calculateRebuildCost,
   constructOrUpgradeBespokeSlot,
@@ -65,7 +65,8 @@ export const SettlementBlueprintPanel: React.FC<SettlementBlueprintPanelProps> =
 
   const blueprint = useMemo(() => getSettlementBlueprint(burg.type), [burg.type]);
   const slotStates = useMemo(() => ensureBurgBuildingSlots(burg), [burg]);
-  const maint = useMemo(() => computeBurgBuildingMaintenance(burg), [burg]);
+  const econProfile = useMemo(() => computeSettlementEconomicProfile(burg, world), [burg, world]);
+  const maint = econProfile.maintenance;
   const promo = useMemo(() => evaluateBurgPromotionStatus(burg, world), [burg, world]);
   const patchRebuild = useMemo(() => calculateRebuildCost(burg, world, 0.25), [burg, world]);
   const fullRebuild = useMemo(() => calculateRebuildCost(burg, world, 1.0), [burg, world]);
@@ -248,8 +249,15 @@ export const SettlementBlueprintPanel: React.FC<SettlementBlueprintPanelProps> =
             <div className="text-emerald-300 font-semibold mt-0.5">+{maint.taxBonus.toFixed(1)}g/mo</div>
           </div>
           <div className="px-2">
-            <div className="text-[10px] text-stone-400 uppercase font-sans">Garrison</div>
-            <div className="text-sky-300 font-semibold mt-0.5">+{maint.garrisonBonus.toLocaleString()}</div>
+            <div className="text-[10px] text-stone-400 uppercase font-sans">Dev Growth</div>
+            <div
+              className={`font-semibold mt-0.5 ${
+                econProfile.devGrowth.annualRate >= 0 ? 'text-amber-300' : 'text-rose-400'
+              }`}
+            >
+              {econProfile.devGrowth.annualRate >= 0 ? '+' : ''}
+              {econProfile.devGrowth.annualRate.toFixed(2)}/yr
+            </div>
           </div>
           <div className="px-2 last:pr-0">
             <div className="text-[10px] text-stone-400 uppercase font-sans">Status</div>
@@ -257,6 +265,68 @@ export const SettlementBlueprintPanel: React.FC<SettlementBlueprintPanelProps> =
               {devastation > 0 ? `${devastation}% Damaged` : 'Intact'}
             </div>
           </div>
+        </div>
+
+        {/* Development Economic Impact Strip */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-white/[0.07] text-[10px] font-mono tabular-nums">
+          <div className="rounded-lg bg-stone-950/60 px-2 py-1.5 border border-white/[0.05]">
+            <div className="text-[9px] text-stone-400 uppercase font-sans">Primary Output</div>
+            <div className="text-stone-100 font-semibold mt-0.5">×{econProfile.primaryOutputMult.toFixed(2)}</div>
+          </div>
+          <div className="rounded-lg bg-stone-950/60 px-2 py-1.5 border border-white/[0.05]">
+            <div className="text-[9px] text-stone-400 uppercase font-sans">Artisan Craft</div>
+            <div className="text-amber-200 font-semibold mt-0.5">×{econProfile.artisanOutputMult.toFixed(2)}</div>
+          </div>
+          <div className="rounded-lg bg-stone-950/60 px-2 py-1.5 border border-white/[0.05]">
+            <div className="text-[9px] text-stone-400 uppercase font-sans">Trade Volume</div>
+            <div className="text-sky-200 font-semibold mt-0.5">×{econProfile.tradeVolumeMult.toFixed(2)}</div>
+          </div>
+          <div className="rounded-lg bg-stone-950/60 px-2 py-1.5 border border-white/[0.05]">
+            <div className="text-[9px] text-stone-400 uppercase font-sans">Tax Efficiency</div>
+            <div className="text-emerald-200 font-semibold mt-0.5">×{econProfile.taxEfficiencyMult.toFixed(2)}</div>
+          </div>
+        </div>
+
+        {/* Compact Annual Dev Drivers Summary */}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-stone-400 pt-1">
+          <span>
+            Infra <span className="text-stone-200 font-mono">+{econProfile.devGrowth.infrastructure.toFixed(2)}</span>
+          </span>
+          <span>
+            Trade <span className="text-sky-300 font-mono">+{econProfile.devGrowth.tradeProsperity.toFixed(2)}</span>
+          </span>
+          <span>
+            Prosperity <span className="text-emerald-300 font-mono">+{econProfile.devGrowth.prosperityAndFood.toFixed(2)}</span>
+          </span>
+          {econProfile.devGrowth.regionalDiffusion > 0 && (
+            <span>
+              Diffusion <span className="text-amber-300 font-mono">+{econProfile.devGrowth.regionalDiffusion.toFixed(2)}</span>
+            </span>
+          )}
+          {econProfile.devGrowth.taxPolicyDelta !== 0 && (
+            <span>
+              Tax Policy{' '}
+              <span className={`font-mono ${econProfile.devGrowth.taxPolicyDelta > 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                {econProfile.devGrowth.taxPolicyDelta > 0 ? '+' : ''}
+                {econProfile.devGrowth.taxPolicyDelta.toFixed(2)}
+              </span>
+            </span>
+          )}
+          {(econProfile.devGrowth.unrestAndPlagueDrag + econProfile.devGrowth.devastationDrag + econProfile.devGrowth.dilapidationDrag) < 0 && (
+            <span>
+              Drag{' '}
+              <span className="text-rose-300 font-mono">
+                {(
+                  econProfile.devGrowth.unrestAndPlagueDrag +
+                  econProfile.devGrowth.devastationDrag +
+                  econProfile.devGrowth.dilapidationDrag
+                ).toFixed(2)}
+              </span>
+            </span>
+          )}
+          {econProfile.devGrowth.softCapFactor < 1 && (
+            <span className="text-amber-400/90 font-mono">Soft Cap ×{econProfile.devGrowth.softCapFactor.toFixed(2)}</span>
+          )}
         </div>
       </div>
 

@@ -12,9 +12,11 @@ export interface SelectedTerritoryMask {
 
 interface ResolveTerritoryParams {
   selectionFocus?: SelectionFocus;
+  selectedRealmId?: string;
   selectedCountyId?: string;
   selectedBurgId?: string;
   selectedCharacterId?: string;
+  realms?: Realm[];
   counties: County[];
   burgs: Burg[];
   characters?: Character[];
@@ -187,8 +189,30 @@ function resolveCountyOrDuchyMask(
   };
 }
 
+function resolveRealmMask(
+  realmId: string,
+  realms: Realm[],
+  cells: WorldCell[]
+): SelectedTerritoryMask | null {
+  const cellSet = new Set<number>();
+  for (let r = 0; r < cells.length; r++) {
+    if (cells[r]?.realmId === realmId) {
+      cellSet.add(r);
+    }
+  }
+  if (cellSet.size === 0) return null;
+  const realm = realms.find((rm) => rm.id === realmId);
+  return {
+    kind: 'realm',
+    label: realm?.name || 'State',
+    cellSet,
+    ...TERRITORY_STYLES.realm,
+  };
+}
+
 function resolveCharacterMask(
   selChar: Character,
+  realms: Realm[],
   counties: County[],
   burgs: Burg[],
   characters: Character[],
@@ -200,7 +224,7 @@ function resolveCharacterMask(
     selChar.titleTier === 'King' ||
     selChar.titleTier === 'Emperor'
   ) {
-    return null;
+    return selChar.realmId ? resolveRealmMask(selChar.realmId, realms, cells) : null;
   }
 
   const isDuke = selChar.titleTier === 'Duke' || selChar.role === 'Vassal Duke';
@@ -271,9 +295,11 @@ export function resolveSelectedTerritoryMask(
 ): SelectedTerritoryMask | null {
   const {
     selectionFocus,
+    selectedRealmId,
     selectedCountyId,
     selectedBurgId,
     selectedCharacterId,
+    realms = [],
     counties,
     burgs,
     characters = [],
@@ -281,7 +307,7 @@ export function resolveSelectedTerritoryMask(
   } = params;
 
   if (selectionFocus === 'realm') {
-    return null;
+    return selectedRealmId ? resolveRealmMask(selectedRealmId, realms, cells) : null;
   }
 
   if (selectionFocus === 'burg' || (!selectionFocus && selectedBurgId)) {
@@ -340,8 +366,12 @@ export function resolveSelectedTerritoryMask(
   if (selectionFocus === 'character' || (!selectionFocus && selectedCharacterId)) {
     const selChar = characters.find((c) => c.id === selectedCharacterId);
     if (selChar) {
-      return resolveCharacterMask(selChar, counties, burgs, characters, cells);
+      return resolveCharacterMask(selChar, realms, counties, burgs, characters, cells);
     }
+  }
+
+  if (!selectionFocus && selectedRealmId) {
+    return resolveRealmMask(selectedRealmId, realms, cells);
   }
 
   return null;
@@ -352,6 +382,7 @@ export function resolveHoveredTerritoryMask(params: {
   hoveredBurg: Burg | null;
   zoom: number;
   seaLevel: number;
+  selectionFocus?: 'auto' | SelectionFocus;
   counties: County[];
   burgs: Burg[];
   realms?: Realm[];
@@ -364,6 +395,7 @@ export function resolveHoveredTerritoryMask(params: {
     hoveredBurg,
     zoom,
     seaLevel,
+    selectionFocus = 'auto',
     counties,
     burgs,
     realms = [],
@@ -391,8 +423,8 @@ export function resolveHoveredTerritoryMask(params: {
 
   if (!resolvedRealmId && !resolvedCountyId) return null;
 
-  // Tier 0 (Zoomed-Out State View < 1.25x): highlight the entire State / Realm so players can select states cleanly
-  if (zoom < 1.25 && resolvedRealmId) {
+  // Tier 0 (Zoomed-Out State View < 1.25x, or explicit Realm focus): highlight the entire State / Realm
+  if ((selectionFocus === 'realm' || (selectionFocus === 'auto' && zoom < 1.25)) && resolvedRealmId) {
     const realmSet = new Set<number>();
     for (let r = 0; r < cells.length; r++) {
       if (cells[r]?.realmId === resolvedRealmId && cells[r].elevation >= seaLevel) {
@@ -424,8 +456,11 @@ export function resolveHoveredTerritoryMask(params: {
       activeSelectionMask.cellSet.has(targetCellIdx)
   );
 
-  // Tier 1 (Meso 1.25x–1.9x): highlight Duchy unless drilling down inside a selected Duchy
-  if (zoom < 1.9 && !hoveringInsideSelectedDuchy) {
+  // Tier 1 (Meso 1.25x–1.9x, or explicit Duchy focus): highlight Duchy unless drilling down inside a selected Duchy
+  const shouldHighlightDuchy =
+    selectionFocus === 'duchy' ||
+    (selectionFocus === 'auto' && zoom < 1.9 && !hoveringInsideSelectedDuchy);
+  if (shouldHighlightDuchy) {
     let duchyCounty: County | undefined = isDuchyCounty(cellCounty)
       ? cellCounty
       : undefined;

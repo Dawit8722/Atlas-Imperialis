@@ -607,25 +607,59 @@ export function FlowEconomyPanels({
               </h3>
 
               <div className="divide-y divide-white/[0.07] border border-white/[0.08] rounded-md bg-stone-950/40">
-                {economy.bankInstitutions.map((bank) => (
-                  <div key={bank.id} className="p-3">
-                    <div className="mb-1 flex items-center justify-between">
-                      <span className="font-serif text-sm font-bold text-stone-200">{bank.name}</span>
-                      <span className="text-xs font-mono tabular-nums text-amber-400">
-                        {(bank.baseInterestRate * 100).toFixed(0)}% APR
-                      </span>
-                    </div>
-                    <div className="mb-2.5 text-[11px] text-stone-400">Managed by {bank.patricianName}</div>
+                {economy.bankInstitutions.map((bank) => {
+                  const isFrozen = Boolean(bank.creditFreezeUntilYear && bank.creditFreezeUntilYear >= (world.currentYear || 1042));
+                  const isHostile = Boolean(activeChar.realmId && bank.hostileRealmIds?.includes(activeChar.realmId));
+                  const canBorrow = bank.isSolvent && bank.treasury >= 250 && !isFrozen && !isHostile;
+                  const specLabel =
+                    bank.specialty === 'military_order' || bank.isMilitaryOrder
+                      ? 'Sacred Order'
+                      : bank.specialty === 'mining_consortium'
+                      ? 'Mining Syndicate'
+                      : bank.specialty === 'maritime_exchange'
+                      ? 'Maritime Exchange'
+                      : bank.specialty === 'merchant_bourse'
+                      ? 'Merchant Bourse'
+                      : bank.specialty === 'lombard_broker'
+                      ? 'Lombard Broker'
+                      : bank.specialty === 'regional_clearinghouse'
+                      ? 'Regional House'
+                      : 'Creditor';
+                  const liqPct = bank.liquidityRatio !== undefined ? Math.round(bank.liquidityRatio * 100) : null;
 
-                    <button
-                      onClick={() => executeAction((w) => takeBankLoan(w, bank.id, activeChar.id, 250))}
-                      disabled={!bank.isSolvent || bank.treasury < 250}
-                      className="w-full rounded-md bg-stone-800 py-1.5 text-xs font-semibold text-amber-300 transition-colors hover:bg-stone-700 disabled:opacity-50 cursor-pointer"
-                    >
-                      {bank.isSolvent && bank.treasury >= 250 ? 'Borrow 250g (36 Months)' : 'Bank Insolvent'}
-                    </button>
-                  </div>
-                ))}
+                  return (
+                    <div key={bank.id} className="p-3">
+                      <div className="mb-1 flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="font-serif text-sm font-bold text-stone-200 truncate">{bank.name}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-600/30 text-[9px] font-mono text-amber-300 shrink-0">
+                            {specLabel}
+                          </span>
+                        </div>
+                        <span className="text-xs font-mono tabular-nums text-amber-400 shrink-0">
+                          {(bank.baseInterestRate * 100).toFixed(0)}% APR{liqPct !== null ? ` · ${liqPct}% Liq` : ''}
+                        </span>
+                      </div>
+                      <div className="mb-2.5 text-[11px] text-stone-400">
+                        Managed by {bank.patricianName} · Vault {Math.round(bank.treasury).toLocaleString()}g
+                      </div>
+
+                      <button
+                        onClick={() => executeAction((w) => takeBankLoan(w, bank.id, activeChar.id, 250))}
+                        disabled={!canBorrow}
+                        className="w-full rounded-md bg-stone-800 py-1.5 text-xs font-semibold text-amber-300 transition-colors hover:bg-stone-700 disabled:opacity-50 cursor-pointer"
+                      >
+                        {isHostile
+                          ? 'Realm Sanctioned by Bank'
+                          : isFrozen
+                          ? `Credit Frozen Until ${bank.creditFreezeUntilYear} AC`
+                          : bank.isSolvent && bank.treasury >= 250
+                          ? 'Borrow 250g (36 Months)'
+                          : 'Bank Insolvent'}
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           </>

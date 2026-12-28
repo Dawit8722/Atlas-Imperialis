@@ -136,6 +136,7 @@ export const CityMapModal: React.FC<CityMapModalProps> = ({
   const [selectedFeature, setSelectedFeature] = useState<CityFeatureSelection | null>(null);
 
   const [showLabels, setShowLabels] = useState<boolean>(true);
+  const [showWaterNames, setShowWaterNames] = useState<boolean>(false);
   const [showGrid, setShowGrid] = useState<boolean>(false);
   const [showEmptyPlots, setShowEmptyPlots] = useState<boolean>(false);
   const [outlineOnly, setOutlineOnly] = useState<boolean>(false);
@@ -639,6 +640,7 @@ export const CityMapModal: React.FC<CityMapModalProps> = ({
       lens,
       stylePreset,
       showLabels,
+      showWaterNames,
       showGrid,
       showEmptyPlots,
       showDistrictNames,
@@ -662,6 +664,7 @@ export const CityMapModal: React.FC<CityMapModalProps> = ({
     lens,
     stylePreset,
     showLabels,
+    showWaterNames,
     showGrid,
     showEmptyPlots,
     showDistrictNames,
@@ -709,6 +712,7 @@ export const CityMapModal: React.FC<CityMapModalProps> = ({
         lens,
         stylePreset,
         showLabels: true,
+        showWaterNames,
         showGrid,
         showEmptyPlots: false,
         showDistrictNames,
@@ -775,7 +779,7 @@ export const CityMapModal: React.FC<CityMapModalProps> = ({
       cursorY += 22;
       ctx.font = '14px Lora, Georgia, serif';
       ctx.fillText(
-        `${city.biomeName} (${city.elevationMeters}m) · ${city.waterFeatureLabel}`,
+        `${city.geographicArchetype} · ${city.biomeName} (${city.elevationMeters}m) · ${city.waterBodyName || city.waterFeatureLabel}`,
         legX + 26,
         cursorY
       );
@@ -859,6 +863,7 @@ export const CityMapModal: React.FC<CityMapModalProps> = ({
           lens,
           stylePreset,
           showLabels: true,
+          showWaterNames,
           showGrid,
           showEmptyPlots: false,
           showDistrictNames,
@@ -1084,6 +1089,18 @@ export const CityMapModal: React.FC<CityMapModalProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => setShowWaterNames((v) => !v)}
+              className={`rounded border px-2.5 py-1.5 sm:py-1 text-xs cursor-pointer whitespace-nowrap shrink-0 ${
+                showWaterNames
+                  ? 'border-sky-500/60 bg-sky-600/20 text-sky-200'
+                  : 'border-stone-800 bg-stone-900 text-stone-400'
+              }`}
+              title="Toggle water body names on the city plan (off by default)"
+            >
+              Water Names
+            </button>
+            <button
+              type="button"
               onClick={() => setShowEmptyPlots((v) => !v)}
               className={`rounded border px-2.5 py-1.5 sm:py-1 text-xs cursor-pointer whitespace-nowrap shrink-0 ${
                 showEmptyPlots
@@ -1163,14 +1180,18 @@ export const CityMapModal: React.FC<CityMapModalProps> = ({
         <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-1.5 border-b border-stone-800 bg-stone-900/55 px-3 sm:px-4 py-1.5 text-[11px] shrink-0">
           <div className="flex items-center gap-x-2 text-stone-300 font-mono tabular-nums overflow-x-auto no-scrollbar whitespace-nowrap">
             <span className="text-amber-200 font-sans font-medium shrink-0">
-              {city.biomeName} · {city.climateLabel}
+              {city.geographicArchetype} · {city.biomeName}
             </span>
             <span className="text-stone-600 shrink-0">·</span>
             <span className="shrink-0">
               {city.elevationMeters}m ({city.reliefLabel}) · {city.slopeGradePct}% {city.slopeAspectLabel}
             </span>
             <span className="text-stone-600 shrink-0">·</span>
-            <span className="text-sky-300 shrink-0">{city.waterFeatureLabel}</span>
+            <span className="text-sky-300 font-medium shrink-0">
+              {city.waterBodyName && !city.waterFeatureLabel.includes(city.waterBodyName)
+                ? `${city.waterFeatureLabel} · ${city.waterBodyName}`
+                : city.waterFeatureLabel}
+            </span>
             <span className="text-stone-600 shrink-0">·</span>
             <span className="shrink-0">
               {worldRouteCount} Trade {worldRouteCount === 1 ? 'Corridor' : 'Corridors'}

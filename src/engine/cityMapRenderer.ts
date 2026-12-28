@@ -57,10 +57,10 @@ export const CITY_STYLE_THEMES: Record<CityMapStylePreset, CityStyleTheme> = {
     wallStone: '#d6cab2',
     wallTimber: '#87603b',
     wallOutline: '#2a2017',
-    waterFill: '#8ab4c1',
-    waterDeep: '#6c98a6',
-    waterStroke: '#486c79',
-    waterRipple: 'rgba(255, 250, 238, 0.46)',
+    waterFill: '#6fa9be',
+    waterDeep: '#4a7f96',
+    waterStroke: '#2f596b',
+    waterRipple: 'rgba(255, 252, 242, 0.56)',
     shoreSand: '#e4d4af',
     roadFill: '#f5ecd7',
     roadEdge: '#7d694f',
@@ -154,10 +154,10 @@ export const CITY_STYLE_THEMES: Record<CityMapStylePreset, CityStyleTheme> = {
     wallStone: '#d6be96',
     wallTimber: '#784e2b',
     wallOutline: '#2e1c0e',
-    waterFill: '#9c967c',
-    waterDeep: '#7e785f',
-    waterStroke: '#4b4330',
-    waterRipple: 'rgba(245, 232, 200, 0.36)',
+    waterFill: '#7d938f',
+    waterDeep: '#5b726f',
+    waterStroke: '#384844',
+    waterRipple: 'rgba(245, 236, 212, 0.42)',
     shoreSand: '#dfc79a',
     roadFill: '#f1e0be',
     roadEdge: '#6e5033',
@@ -235,6 +235,7 @@ export interface CityRenderOptions {
   lens: CityPlanLens;
   stylePreset: CityMapStylePreset;
   showLabels: boolean;
+  showWaterNames?: boolean;
   showGrid: boolean;
   showEmptyPlots: boolean;
   showDistrictNames: boolean;
@@ -939,20 +940,70 @@ export function renderCityBlueprint(
     ctx.stroke();
   }
 
-  // 4. Coastal Water with Concentric Shoreline Ripples & Rivers
+  // 3B. Geographic Wetland Marsh Pools & Desert Oasis Spring
+  if (city.marshPools && city.marshPools.length > 0) {
+    for (const mp of city.marshPools) {
+      ctx.save();
+      ctx.translate(mp.x, mp.y);
+      ctx.rotate(mp.angle);
+      ctx.beginPath();
+      ctx.ellipse(0, 0, mp.rx, mp.ry, 0, 0, Math.PI * 2);
+      ctx.fillStyle = theme.isDark ? 'rgba(42, 108, 128, 0.48)' : 'rgba(96, 138, 132, 0.48)';
+      ctx.fill();
+      ctx.strokeStyle = theme.waterStroke;
+      ctx.lineWidth = 0.9;
+      ctx.stroke();
+      // Subtle marsh reed strokes
+      ctx.strokeStyle = theme.isDark ? 'rgba(130, 198, 162, 0.55)' : 'rgba(72, 92, 54, 0.55)';
+      ctx.lineWidth = 0.85;
+      for (let r = -2; r <= 2; r++) {
+        const rx = r * (mp.rx * 0.28);
+        ctx.beginPath();
+        ctx.moveTo(rx, -mp.ry * 0.2);
+        ctx.lineTo(rx - 1.5, -mp.ry * 0.75);
+        ctx.moveTo(rx + 2, -mp.ry * 0.15);
+        ctx.lineTo(rx + 3.2, -mp.ry * 0.65);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+
+  if (city.oasisPool) {
+    const op = city.oasisPool;
+    ctx.save();
+    ctx.beginPath();
+    ctx.ellipse(op.x, op.y, op.rx + 5, op.ry + 4, 0, 0, Math.PI * 2);
+    ctx.fillStyle = theme.isDark ? 'rgba(46, 102, 74, 0.45)' : 'rgba(122, 152, 82, 0.45)';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(op.x, op.y, op.rx, op.ry, 0, 0, Math.PI * 2);
+    ctx.fillStyle = theme.waterFill;
+    ctx.fill();
+    ctx.strokeStyle = theme.waterStroke;
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(op.x - 3, op.y - 2, op.rx * 0.62, op.ry * 0.56, 0, 0, Math.PI * 2);
+    ctx.strokeStyle = theme.waterRipple;
+    ctx.lineWidth = 1.1;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 4. Coastal Water with Rich Bathymetry, Shoreline Ripples, Piers & Rivers
   if (city.hasCoastalWater && city.waterPolygon.length >= 3) {
     // Foreshore beach/gravel halo along coast
     drawPolygonPath(ctx, city.waterPolygon);
     ctx.strokeStyle = theme.shoreSand;
-    ctx.lineWidth = 7.5;
+    ctx.lineWidth = 9.5;
     ctx.stroke();
 
-    // Base sea fill + deep gradient
+    // Base sea fill + 3-zone bathymetric depth gradient (shoal -> coastal -> deep)
     drawPolygonPath(ctx, city.waterPolygon);
     ctx.fillStyle = theme.waterFill;
     ctx.fill();
 
-    // Concentric engraved shoreline ripple contours inside clipped water body
     ctx.save();
     drawPolygonPath(ctx, city.waterPolygon);
     ctx.clip();
@@ -960,12 +1011,13 @@ export function renderCityBlueprint(
     const waterGrad = ctx.createRadialGradient(
       city.center.x,
       city.center.y,
-      city.parishRadius * 0.45,
+      city.parishRadius * 0.32,
       city.center.x,
       city.center.y,
-      Math.max(width, height) * 0.65
+      Math.max(width, height) * 0.66
     );
-    waterGrad.addColorStop(0, theme.waterFill);
+    waterGrad.addColorStop(0, mixHex(theme.waterFill, '#dff4fa', theme.isDark ? 0.08 : 0.28));
+    waterGrad.addColorStop(0.45, theme.waterFill);
     waterGrad.addColorStop(1, theme.waterDeep);
     ctx.fillStyle = waterGrad;
     ctx.fillRect(0, 0, width, height);
@@ -974,29 +1026,29 @@ export function renderCityBlueprint(
     const isCalmLake = city.waterKind === 'lake';
     const rippleBands = isCalmLake
       ? ([
-          [1, 5],
-          [2, 11],
+          [1, 6],
+          [2, 14],
         ] as const)
       : ([
           [1, 6],
-          [2, 14],
-          [3, 24],
+          [2, 16],
+          [3, 28],
         ] as const);
     for (const [ri, rw] of rippleBands) {
       drawPolygonPath(ctx, city.waterPolygon);
       ctx.strokeStyle = theme.waterRipple;
-      ctx.globalAlpha = (isCalmLake ? 0.55 : 0.72) - ri * 0.16;
+      ctx.globalAlpha = (isCalmLake ? 0.62 : 0.78) - ri * 0.17;
       ctx.lineWidth = rw;
       ctx.stroke();
     }
     ctx.globalAlpha = 1;
 
-    // Subtle copperplate wave ticks across open sea & inland seas (omitted on calm lakes)
+    // Subtle engraved wave hatches across open sea & inland seas
     if (!isCalmLake) {
-      ctx.strokeStyle = theme.isDark ? 'rgba(140, 200, 240, 0.16)' : 'rgba(255, 252, 242, 0.2)';
-      ctx.lineWidth = 0.9;
-      const stepY = city.waterKind === 'inland_sea' ? 20 : 16;
-      for (let y = 12; y < height; y += stepY) {
+      ctx.strokeStyle = theme.isDark ? 'rgba(145, 210, 248, 0.18)' : 'rgba(255, 252, 245, 0.24)';
+      ctx.lineWidth = 0.95;
+      const stepY = city.waterKind === 'inland_sea' ? 20 : 15;
+      for (let y = 10; y < height; y += stepY) {
         ctx.beginPath();
         ctx.moveTo(0, y);
         ctx.lineTo(width, y);
@@ -1005,10 +1057,10 @@ export function renderCityBlueprint(
     }
     ctx.restore();
 
-    // Crisp coastline ink edge
+    // Crisp coastline ink border
     drawPolygonPath(ctx, city.waterPolygon);
     ctx.strokeStyle = theme.waterStroke;
-    ctx.lineWidth = isCalmLake ? 1.7 : 2.1;
+    ctx.lineWidth = isCalmLake ? 2.0 : 2.5;
     ctx.stroke();
   }
 
@@ -1017,7 +1069,7 @@ export function renderCityBlueprint(
     // Soft riverbank embankment
     drawPolygonPath(ctx, rPoly);
     ctx.strokeStyle = theme.shoreSand;
-    ctx.lineWidth = 4.2;
+    ctx.lineWidth = 5.4;
     ctx.stroke();
 
     drawPolygonPath(ctx, rPoly);
@@ -1028,15 +1080,65 @@ export function renderCityBlueprint(
     drawPolygonPath(ctx, rPoly);
     ctx.clip();
     drawPolygonPath(ctx, rPoly);
+    ctx.strokeStyle = theme.waterDeep;
+    ctx.globalAlpha = 0.35;
+    ctx.lineWidth = 10;
+    ctx.stroke();
+    ctx.globalAlpha = 0.7;
     ctx.strokeStyle = theme.waterRipple;
-    ctx.lineWidth = 4;
+    ctx.lineWidth = 3.5;
     ctx.stroke();
     ctx.restore();
 
     drawPolygonPath(ctx, rPoly);
     ctx.strokeStyle = theme.waterStroke;
-    ctx.lineWidth = 1.4;
+    ctx.lineWidth = 1.85;
     ctx.stroke();
+  }
+
+  // Automatic Harbor Breakwater Mole & Waterfront Piers/Jetties
+  if (city.harborBreakwater && city.harborBreakwater.length >= 2) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(city.harborBreakwater[0].x, city.harborBreakwater[0].y);
+    for (let i = 1; i < city.harborBreakwater.length; i++) {
+      ctx.lineTo(city.harborBreakwater[i].x, city.harborBreakwater[i].y);
+    }
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = theme.wallOutline;
+    ctx.lineWidth = 8.4;
+    ctx.stroke();
+    ctx.strokeStyle = theme.wallStone;
+    ctx.lineWidth = 5.4;
+    ctx.stroke();
+
+    // Sea-beacon turret at tip of breakwater mole
+    const tip = city.harborBreakwater[city.harborBreakwater.length - 1];
+    ctx.beginPath();
+    ctx.arc(tip.x, tip.y, 5.2, 0, Math.PI * 2);
+    ctx.fillStyle = theme.wallStone;
+    ctx.fill();
+    ctx.strokeStyle = theme.wallOutline;
+    ctx.lineWidth = 1.3;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(tip.x, tip.y, 2.2, 0, Math.PI * 2);
+    ctx.fillStyle = '#d97706';
+    ctx.fill();
+    ctx.restore();
+  }
+
+  if (city.waterfrontPiers && city.waterfrontPiers.length > 0) {
+    for (const pier of city.waterfrontPiers) {
+      if (pier.length < 3) continue;
+      drawPolygonPath(ctx, pier);
+      ctx.fillStyle = isTrade ? '#d97706' : city.harborLevel >= 2 ? theme.wallStone : theme.wallTimber;
+      ctx.fill();
+      ctx.strokeStyle = theme.ink;
+      ctx.lineWidth = 0.95;
+      ctx.stroke();
+    }
   }
 
   // Downstream River Flow Chevrons
@@ -2104,6 +2206,30 @@ export function renderCityBlueprint(
     }
   }
 
+  // 15B. Cartographic Water-Body Label (optional layer, off by default)
+  if (city.waterBodyName && city.waterLabelPoint && opts.showWaterNames === true) {
+    ctx.save();
+    ctx.translate(city.waterLabelPoint.x, city.waterLabelPoint.y);
+    if (!city.hasCoastalWater && city.hasRiver) {
+      let deg = city.riverFlowAngle;
+      if (deg > Math.PI * 0.5) deg -= Math.PI;
+      if (deg < -Math.PI * 0.5) deg += Math.PI;
+      ctx.rotate(deg);
+    }
+    const labelStr = city.waterBodyName.toUpperCase();
+    ctx.font = city.hasCoastalWater
+      ? 'italic 600 13.5px Cinzel, Georgia, serif'
+      : 'italic 600 11.5px Lora, Georgia, serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineWidth = 3.5;
+    ctx.strokeStyle = theme.isDark ? 'rgba(10, 32, 52, 0.85)' : 'rgba(244, 249, 252, 0.82)';
+    ctx.strokeText(labelStr, 0, 0);
+    ctx.fillStyle = theme.isDark ? '#bfe8ff' : '#183d52';
+    ctx.fillText(labelStr, 0, 0);
+    ctx.restore();
+  }
+
   // 16. Ornamental In-Viewport Cartouche & Compass Rose
   if (opts.showCartouche || opts.isExport) {
     // Double border inside viewport when cartouche enabled (non-export)
@@ -2118,9 +2244,9 @@ export function renderCityBlueprint(
 
       // Compact Bottom-Right Title Cartouche Ribbon
       const titleText = city.burgName.toUpperCase();
-      const subText = `${city.settlementType} · Pop. ${city.population.toLocaleString()}`;
+      const subText = `${city.geographicArchetype || city.settlementType} · Pop. ${city.population.toLocaleString()}`;
       ctx.font = 'bold 15px Cinzel, Georgia, serif';
-      const tw = Math.max(ctx.measureText(titleText).width, 155) + 34;
+      const tw = Math.max(ctx.measureText(titleText).width, ctx.measureText(subText).width * 0.78, 175) + 34;
       const bx = width - tw - 24;
       const by = height - 62;
       ctx.fillStyle = theme.isDark ? 'rgba(12, 31, 49, 0.92)' : 'rgba(244, 234, 212, 0.92)';
@@ -2226,16 +2352,30 @@ export function generateCityBlueprintSvg(
     );
   }
 
-  // Coastal Water & Rivers
+  // Coastal Water, Rivers, Breakwater & Waterfront Piers
   if (city.hasCoastalWater && city.waterPolygon.length >= 3) {
     parts.push(
-      `<polygon points="${ptsToSvg(city.waterPolygon)}" fill="${theme.waterFill}" stroke="${theme.waterStroke}" stroke-width="2"/>`
+      `<polygon points="${ptsToSvg(city.waterPolygon)}" fill="${theme.waterFill}" stroke="${theme.waterStroke}" stroke-width="2.2"/>`
     );
   }
   for (const rp of city.riverPolygons) {
     if (rp.length < 3) continue;
     parts.push(
-      `<polygon points="${ptsToSvg(rp)}" fill="${theme.waterFill}" stroke="${theme.waterStroke}" stroke-width="1.4"/>`
+      `<polygon points="${ptsToSvg(rp)}" fill="${theme.waterFill}" stroke="${theme.waterStroke}" stroke-width="1.6"/>`
+    );
+  }
+  if (city.harborBreakwater && city.harborBreakwater.length >= 2) {
+    const bd = 'M ' + city.harborBreakwater.map((p) => `${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' L ');
+    parts.push(`<path d="${bd}" fill="none" stroke="${theme.wallOutline}" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>`);
+    parts.push(`<path d="${bd}" fill="none" stroke="${theme.wallStone}" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>`);
+  }
+  for (const pier of city.waterfrontPiers || []) {
+    if (pier.length < 3) continue;
+    parts.push(`<polygon points="${ptsToSvg(pier)}" fill="${city.harborLevel >= 2 ? theme.wallStone : theme.wallTimber}" stroke="${theme.ink}" stroke-width="0.9"/>`);
+  }
+  if (city.waterBodyName && city.waterLabelPoint && opts.showWaterNames === true) {
+    parts.push(
+      `<text x="${city.waterLabelPoint.x.toFixed(1)}" y="${city.waterLabelPoint.y.toFixed(1)}" text-anchor="middle" font-family="Cinzel, Georgia, serif" font-style="italic" font-weight="600" font-size="13" fill="${theme.isDark ? '#bfe8ff' : '#183d52'}">${escapeXml(city.waterBodyName.toUpperCase())}</text>`
     );
   }
 

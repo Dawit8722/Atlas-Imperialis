@@ -1,8 +1,11 @@
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
-import type { LoreEntity, LoreCategory, WorldState } from '../types/world';
+import type { Burg, Character, LoreEntity, LoreCategory, Realm, WorldState } from '../types/world';
 import type {
   CompendiumBookConfig,
   CompendiumChapter,
+  CompendiumExportOptions,
+  CompendiumExportPlateMode,
+  CompendiumExportPresetId,
   CompendiumPlate,
   CompendiumVoice,
   CompendiumVolumeId,
@@ -10,20 +13,31 @@ import type {
   FictionLength,
   FictionProseEngine,
   ScriptoriumFictionOptions,
+  SummaryChronicleOptions,
+  SummaryChronicleScope,
 } from '../types/compendium';
 import {
   COMPENDIUM_VOICE_META,
   compileNarrativeCompendium,
+  compileSummaryChronicleBook,
   draftProseForChapter,
   getDefaultCompendiumConfig,
   resolveCrossLinkTargetId,
 } from '../engine/narrativeCompendiumEngine';
 import { resolveCompendiumPlate, type RenderedCompendiumPlate } from '../engine/compendiumPlates';
+import { getDecadeVolumeRanges } from '../engine/summaryChronicleEngine';
 import {
   buildCompiledCompendiumMarkdown,
   buildInteractiveCodexHTML,
+  convertMarkdownToHtml,
   downloadTextFile,
+  estimateCompendiumExportStats,
+  exportCompendiumAsPdf,
+  filterBookForExport,
+  formatExportByteSize,
   generatePythonExporterScript,
+  getCompendiumExportPreset,
+  getDefaultCompendiumExportOptions,
 } from '../engine/compendiumExporter';
 import { exportObsidianVaultZip } from '../engine/obsidianExporter';
 import { formatHouseDisplayName } from '../engine/namingEngine';
@@ -46,9 +60,11 @@ import {
   Plus,
   Printer,
   Quote,
+  ScrollText,
   Search,
   Settings2,
   Shield,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Unlock,
@@ -57,6 +73,7 @@ import {
   Building2,
   Save,
   RotateCcw,
+  Maximize2,
 } from 'lucide-react';
 
 interface CompendiumModalProps {
@@ -70,7 +87,12 @@ interface CompendiumModalProps {
   onUpsertLore?: (entity: LoreEntity) => void;
   onDeleteLore?: (entityId: string) => void;
   onUpdateCompendiumConfig?: (config: CompendiumBookConfig) => void;
+  onSelectCharacter?: (char: Character) => void;
+  onSelectRealm?: (realm: Realm) => void;
+  onSelectBurg?: (burg: Burg) => void;
+  onOpenHouse?: (houseName: string) => void;
   onNotify?: (msg: string) => void;
+  embedded?: boolean;
 }
 
 const ALL_CATEGORIES: LoreCategory[] = [
@@ -102,7 +124,12 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
   onUpsertLore,
   onDeleteLore,
   onUpdateCompendiumConfig,
+  onSelectCharacter,
+  onSelectRealm,
+  onSelectBurg,
+  onOpenHouse,
   onNotify,
+  embedded = false,
 }) => {
   // Synthesize or fallback world view cleanly
   const effectiveWorld: WorldState = useMemo(() => {
@@ -153,6 +180,29 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
   const [fictionRespectSafeMode, setFictionRespectSafeMode] = useState<boolean>(
     defaultCfg.fictionOptions?.respectPlayerSafeMode ?? defaultCfg.playerSafeMode
   );
+  const [includeSummaryChronicle, setIncludeSummaryChronicle] = useState<boolean>(
+    Boolean(defaultCfg.includeSummaryChronicle)
+  );
+  const [summaryChronicleScope, setSummaryChronicleScope] = useState<SummaryChronicleScope>(
+    defaultCfg.summaryChronicleOptions?.scope || 'full_history'
+  );
+  const [summaryChronicleFocusRealmId, setSummaryChronicleFocusRealmId] = useState<string>(
+    defaultCfg.summaryChronicleOptions?.focusRealmId || ''
+  );
+  const [summaryChronicleStartYear, setSummaryChronicleStartYear] = useState<number>(
+    defaultCfg.summaryChronicleOptions?.startYear ?? Math.max(1, currentYear - 20)
+  );
+  const [summaryChronicleEndYear, setSummaryChronicleEndYear] = useState<number>(
+    defaultCfg.summaryChronicleOptions?.endYear ?? currentYear
+  );
+  const [summaryChronicleDecadeIndex, setSummaryChronicleDecadeIndex] = useState<number>(
+    defaultCfg.summaryChronicleOptions?.decadeVolumeIndex ?? 0
+  );
+  const decadeVolumeRanges = useMemo(
+    () => getDecadeVolumeRanges(effectiveWorld),
+    [effectiveWorld.settings?.year, effectiveWorld.currentYear]
+  );
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
 
   // Sync local book config when world seed or current compendium year/defaults change
   useEffect(() => {
@@ -170,6 +220,13 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
     setFictionRespectSafeMode(
       defaultCfg.fictionOptions?.respectPlayerSafeMode ?? defaultCfg.playerSafeMode
     );
+    setIncludeSummaryChronicle(Boolean(defaultCfg.includeSummaryChronicle));
+    setSummaryChronicleScope(defaultCfg.summaryChronicleOptions?.scope || 'full_history');
+    setSummaryChronicleFocusRealmId(defaultCfg.summaryChronicleOptions?.focusRealmId || '');
+    setSummaryChronicleStartYear(
+      defaultCfg.summaryChronicleOptions?.startYear ?? Math.max(1, currentYear - 20)
+    );
+    setSummaryChronicleEndYear(defaultCfg.summaryChronicleOptions?.endYear ?? currentYear);
   }, [
     effectiveWorld.settings?.seed,
     defaultCfg.activeVoice,
@@ -184,6 +241,12 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
     defaultCfg.fictionOptions?.focusRealmId,
     defaultCfg.fictionOptions?.proseEngine,
     defaultCfg.fictionOptions?.respectPlayerSafeMode,
+    defaultCfg.includeSummaryChronicle,
+    defaultCfg.summaryChronicleOptions?.scope,
+    defaultCfg.summaryChronicleOptions?.focusRealmId,
+    defaultCfg.summaryChronicleOptions?.startYear,
+    defaultCfg.summaryChronicleOptions?.endYear,
+    currentYear,
   ]);
 
   const currentFictionOptions: ScriptoriumFictionOptions = useMemo(
@@ -198,6 +261,25 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
     [fictionLength, fictionFocusMode, fictionFocusRealmId, fictionProseEngine, fictionRespectSafeMode, currentYear]
   );
 
+  const currentSummaryChronicleOptions: SummaryChronicleOptions = useMemo(
+    () => ({
+      scope: summaryChronicleScope,
+      focusRealmId: summaryChronicleFocusRealmId || undefined,
+      startYear: summaryChronicleScope === 'custom_window' ? summaryChronicleStartYear : undefined,
+      endYear: summaryChronicleScope === 'custom_window' ? summaryChronicleEndYear : currentYear,
+      decadeVolumeIndex: summaryChronicleScope === 'decade_volumes' ? summaryChronicleDecadeIndex : undefined,
+      completeDecadeCoverage: summaryChronicleScope === 'decade_volumes' ? true : undefined,
+    }),
+    [
+      summaryChronicleScope,
+      summaryChronicleFocusRealmId,
+      summaryChronicleStartYear,
+      summaryChronicleEndYear,
+      summaryChronicleDecadeIndex,
+      currentYear,
+    ]
+  );
+
   const persistBookConfig = useCallback(
     (patch: Partial<CompendiumBookConfig>) => {
       const next: CompendiumBookConfig = {
@@ -209,6 +291,8 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
         includeVisualPlates: patch.includeVisualPlates ?? includeVisualPlates,
         includeFictionVolume: patch.includeFictionVolume ?? includeFictionVolume,
         fictionOptions: patch.fictionOptions ?? currentFictionOptions,
+        includeSummaryChronicle: patch.includeSummaryChronicle ?? includeSummaryChronicle,
+        summaryChronicleOptions: patch.summaryChronicleOptions ?? currentSummaryChronicleOptions,
       };
       onUpdateCompendiumConfig?.(next);
     },
@@ -221,6 +305,8 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
       includeVisualPlates,
       includeFictionVolume,
       currentFictionOptions,
+      includeSummaryChronicle,
+      currentSummaryChronicleOptions,
       onUpdateCompendiumConfig,
     ]
   );
@@ -231,18 +317,74 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
   const [activeChapterId, setActiveChapterId] = useState<string | null>(null);
   const [showBookConfig, setShowBookConfig] = useState(false);
   const [showExportMenu, setShowExportMenu] = useState(false);
+  const [showExportCustomizer, setShowExportCustomizer] = useState(false);
+  const [exportOptionsOverride, setExportOptionsOverride] = useState<Partial<CompendiumExportOptions> | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
-  // Author Studio Draft State
+  // Author Studio Draft State & Plate Lightbox
   const [draftEntity, setDraftEntity] = useState<LoreEntity | null>(null);
   const [quickPlateType, setQuickPlateType] = useState<CompendiumPlate['type']>('region_map');
   const [quickPlateTargetId, setQuickPlateTargetId] = useState<string>('');
+  const [expandedPlate, setExpandedPlate] = useState<RenderedCompendiumPlate | null>(null);
 
-  // Compile Narrative Book (memoized strictly on world + UI lens + fiction options)
+  const [isPrintDomMounted, setIsPrintDomMounted] = useState(false);
+  const effectiveWorldRef = React.useRef<WorldState>(effectiveWorld);
+  effectiveWorldRef.current = effectiveWorld;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onBeforePrint = () => setIsPrintDomMounted(true);
+    const onAfterPrint = () => setIsPrintDomMounted(false);
+    window.addEventListener('beforeprint', onBeforePrint);
+    window.addEventListener('afterprint', onAfterPrint);
+    return () => {
+      window.removeEventListener('beforeprint', onBeforePrint);
+      window.removeEventListener('afterprint', onAfterPrint);
+    };
+  }, []);
+
+  // Compact structural signature so monthly simulation ticks don't force full-book recompilation
+  const compendiumWorldKey = useMemo(() => {
+    const lore = effectiveWorld.loreEntities || [];
+    const sagas = effectiveWorld.sagas || [];
+    const firstLore = lore[0];
+    const lastLore = lore[lore.length - 1];
+    const firstSaga = sagas[0];
+    const lastSaga = sagas[sagas.length - 1];
+    let loreHash = 0;
+    for (let i = 0; i < lore.length; i++) {
+      const e = lore[i];
+      if (!e) continue;
+      loreHash = (loreHash * 31 + (e.name?.length || 0) + (e.body_markdown?.length || 0) + (e.isLocked ? 7 : 0)) | 0;
+    }
+    const loreSig = `${lore.length}:${firstLore?.id || ''}:${lastLore?.id || ''}:${loreHash}`;
+    const sagaSig = `${sagas.length}:${firstSaga?.id || ''}:${lastSaga?.id || ''}`;
+    const histLen = effectiveWorld.history?.length || 0;
+    const realmsLen = effectiveWorld.realms?.length || 0;
+    const burgsLen = effectiveWorld.burgs?.length || 0;
+    const warsLen = effectiveWorld.activeWars?.length || 0;
+    const burgRev = effectiveWorld.burgRevision || 0;
+    const terrRev = effectiveWorld.territoryRevision || 0;
+    const seed = String(effectiveWorld.settings?.seed || '');
+    return `${seed}|${currentYear}|${loreSig}|${sagaSig}|${histLen}|${realmsLen}|${burgsLen}|${warsLen}|${burgRev}|${terrRev}`;
+  }, [
+    effectiveWorld.settings?.seed,
+    currentYear,
+    effectiveWorld.loreEntities,
+    effectiveWorld.sagas,
+    effectiveWorld.history?.length,
+    effectiveWorld.realms?.length,
+    effectiveWorld.burgs?.length,
+    effectiveWorld.activeWars?.length,
+    effectiveWorld.burgRevision,
+    effectiveWorld.territoryRevision,
+  ]);
+
+  // Compile Narrative Book (memoized strictly on structural world changes + UI lens + fiction/summary options)
   const compiledBook = useMemo(() => {
     if (!isOpen) return null;
-    return compileNarrativeCompendium(effectiveWorld, {
+    return compileNarrativeCompendium(effectiveWorldRef.current, {
       bookTitle,
       subtitle: bookSubtitle,
       authorCredit,
@@ -251,10 +393,12 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
       includeVisualPlates,
       includeFictionVolume,
       fictionOptions: currentFictionOptions,
+      includeSummaryChronicle,
+      summaryChronicleOptions: currentSummaryChronicleOptions,
     });
   }, [
     isOpen,
-    effectiveWorld,
+    compendiumWorldKey,
     bookTitle,
     bookSubtitle,
     authorCredit,
@@ -263,6 +407,8 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
     includeVisualPlates,
     includeFictionVolume,
     currentFictionOptions,
+    includeSummaryChronicle,
+    currentSummaryChronicleOptions,
   ]);
 
   // Resolve initial selection when modal opens or selectedEntityId changes
@@ -294,6 +440,90 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
     if (!compiledBook || !activeChapter) return -1;
     return compiledBook.chapters.findIndex((c) => c.id === activeChapter.id);
   }, [compiledBook, activeChapter]);
+
+  // Resolved Export Options, Filtered Book & Live Byte Estimates
+  const resolvedExportOptions: CompendiumExportOptions | null = useMemo(() => {
+    if (!compiledBook) return null;
+    const base = getDefaultCompendiumExportOptions(compiledBook, activeChapter?.id);
+    if (!exportOptionsOverride) return base;
+    const merged: CompendiumExportOptions = {
+      ...base,
+      ...exportOptionsOverride,
+      activeChapterId: activeChapter?.id || base.activeChapterId,
+      includeSpoilers: playerSafeMode
+        ? false
+        : exportOptionsOverride.includeSpoilers ?? base.includeSpoilers,
+    };
+    return merged;
+  }, [compiledBook, activeChapter?.id, exportOptionsOverride, playerSafeMode]);
+
+  const needsExportData = showExportMenu || showExportCustomizer || isPrintDomMounted || isExportingPdf;
+
+  const exportStats = useMemo(() => {
+    if (!needsExportData || !compiledBook || !resolvedExportOptions) return null;
+    return estimateCompendiumExportStats(effectiveWorldRef.current, compiledBook, resolvedExportOptions);
+  }, [needsExportData, compendiumWorldKey, compiledBook, resolvedExportOptions]);
+
+  const filteredBookForExport = useMemo(() => {
+    if (!needsExportData || !compiledBook || !resolvedExportOptions) return compiledBook;
+    return filterBookForExport(effectiveWorldRef.current, compiledBook, resolvedExportOptions);
+  }, [needsExportData, compendiumWorldKey, compiledBook, resolvedExportOptions]);
+
+  const updateExportOptions = useCallback(
+    (patch: Partial<CompendiumExportOptions>) => {
+      setExportOptionsOverride((prev) => ({ ...(prev || {}), ...patch }));
+    },
+    []
+  );
+
+  const applyExportPreset = useCallback(
+    (preset: CompendiumExportPresetId) => {
+      if (!compiledBook) return;
+      if (preset === 'summary_chronicle_20p' && !includeSummaryChronicle) {
+        setIncludeSummaryChronicle(true);
+        persistBookConfig({ includeSummaryChronicle: true });
+      }
+      setExportOptionsOverride(getCompendiumExportPreset(preset, compiledBook, activeChapter?.id));
+    },
+    [compiledBook, activeChapter?.id, includeSummaryChronicle, persistBookConfig]
+  );
+
+  // Keyboard navigation (Left/Right arrows between chapters, Escape to close overlays)
+  useEffect(() => {
+    if (!isOpen || !compiledBook) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && expandedPlate) {
+        e.stopPropagation();
+        setExpandedPlate(null);
+        return;
+      }
+      if (e.key === 'Escape' && showExportCustomizer) {
+        e.stopPropagation();
+        setShowExportCustomizer(false);
+        return;
+      }
+      if (studioTab !== 'reader' || expandedPlate || showExportCustomizer) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === 'ArrowLeft' && activeIndex > 0) {
+        e.preventDefault();
+        setActiveChapterId(compiledBook.chapters[activeIndex - 1].id);
+      } else if (e.key === 'ArrowRight' && activeIndex >= 0 && activeIndex < compiledBook.chapters.length - 1) {
+        e.preventDefault();
+        setActiveChapterId(compiledBook.chapters[activeIndex + 1].id);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, compiledBook, studioTab, activeIndex, expandedPlate, showExportCustomizer]);
 
   // Lazy-render plates ONLY for the active chapter
   const renderedActivePlates = useMemo(() => {
@@ -431,50 +661,180 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
   };
 
   // Exports
-  const handlePrint = async () => {
-    setShowExportMenu(false);
-    if (window.desktopAPI?.exportPdf) {
-      await window.desktopAPI.exportPdf(`ImperialScriptorium-Year-${currentYear}.pdf`);
+  const handleDownloadPdf = async () => {
+    if (isExportingPdf || !compiledBook) return;
+    if (exportStats && exportStats.selectedChapters === 0) {
+      onNotify?.('Select at least one volume or chapter in Export Options.');
       return;
     }
-    window.print();
+    setShowExportMenu(false);
+    setShowExportCustomizer(false);
+    setIsExportingPdf(true);
+    try {
+      if (window.desktopAPI?.exportPdf) {
+        await window.desktopAPI.exportPdf(`ImperialScriptorium-Year-${currentYear}.pdf`);
+        onNotify?.('Exported Compendium PDF.');
+        return;
+      }
+      const res = await exportCompendiumAsPdf(
+        effectiveWorld,
+        compiledBook,
+        includeVisualPlates,
+        resolvedExportOptions || undefined
+      );
+      onNotify?.(`Downloaded ${res.filename} (${res.pageCount} pages).`);
+    } catch (err) {
+      console.error('Compendium PDF export failed:', err);
+      onNotify?.('PDF generation encountered an error; opening browser Print dialog instead.');
+      window.print();
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
+  const handleExportSummaryChroniclePdf = async () => {
+    if (isExportingPdf) return;
+    setShowExportMenu(false);
+    setShowExportCustomizer(false);
+    setIsExportingPdf(true);
+    try {
+      // Yield a frame so the exporting spinner paints before CPU-intensive PDF generation begins
+      await new Promise<void>((resolve) =>
+        typeof requestAnimationFrame === 'function'
+          ? requestAnimationFrame(() => setTimeout(resolve, 0))
+          : setTimeout(resolve, 0)
+      );
+      const summaryBook = compileSummaryChronicleBook(effectiveWorld, {
+        bookTitle,
+        subtitle: bookSubtitle,
+        authorCredit,
+        activeVoice,
+        playerSafeMode,
+        includeVisualPlates,
+        includeSummaryChronicle: true,
+        summaryChronicleOptions: currentSummaryChronicleOptions,
+      });
+      const preset = getCompendiumExportPreset(
+        'summary_chronicle_20p',
+        summaryBook,
+        'lore_summary_folio_01_executive_audit'
+      );
+      if (window.desktopAPI?.exportPdf) {
+        await window.desktopAPI.exportPdf(`ImperialScriptorium-SummaryChronicle-Year-${currentYear}.pdf`);
+        onNotify?.('Exported 20-Page Master Summary Chronicle PDF.');
+        return;
+      }
+      const res = await exportCompendiumAsPdf(
+        effectiveWorld,
+        summaryBook,
+        includeVisualPlates,
+        preset
+      );
+      onNotify?.(`Downloaded ${res.filename} (${res.pageCount} pages).`);
+    } catch (err) {
+      console.error('Summary Chronicle PDF export failed:', err);
+      onNotify?.('PDF generation encountered an error; opening browser Print dialog instead.');
+      window.print();
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
+  const handlePrint = async () => {
+    setShowExportMenu(false);
+    setShowExportCustomizer(false);
+    setIsPrintDomMounted(true);
+    await new Promise<void>((resolve) =>
+      typeof requestAnimationFrame === 'function'
+        ? requestAnimationFrame(() => setTimeout(resolve, 16))
+        : setTimeout(resolve, 16)
+    );
+    try {
+      if (window.desktopAPI?.exportPdf) {
+        await window.desktopAPI.exportPdf(`ImperialScriptorium-Year-${currentYear}.pdf`);
+        return;
+      }
+      window.print();
+    } finally {
+      setIsPrintDomMounted(false);
+    }
   };
 
   const handleDownloadHTML = () => {
+    if (!compiledBook) return;
+    if (exportStats && exportStats.selectedChapters === 0) {
+      onNotify?.('Select at least one volume or chapter in Export Options.');
+      return;
+    }
     setShowExportMenu(false);
-    const html = buildInteractiveCodexHTML(effectiveWorld, compiledBook);
+    setShowExportCustomizer(false);
+    const html = buildInteractiveCodexHTML(
+      effectiveWorld,
+      compiledBook,
+      resolvedExportOptions || undefined
+    );
     downloadTextFile(`ImperialScriptorium-Codex-Year-${currentYear}.html`, html, 'text/html');
-    onNotify?.('Exported interactive offline HTML5 Codex.');
+    onNotify?.(`Exported interactive HTML5 Codex (${exportStats?.selectedChapters ?? compiledBook.chapters.length} chapters).`);
   };
 
   const handleDownloadObsidian = () => {
+    if (!compiledBook) return;
+    if (exportStats && exportStats.selectedChapters === 0) {
+      onNotify?.('Select at least one volume or chapter in Export Options.');
+      return;
+    }
     setShowExportMenu(false);
-    const res = exportObsidianVaultZip(effectiveWorld, compiledBook);
-    onNotify?.(`Exported Obsidian Vault (${res.fileCount} files, with /attachments).`);
+    setShowExportCustomizer(false);
+    const res = exportObsidianVaultZip(
+      effectiveWorld,
+      compiledBook,
+      undefined,
+      resolvedExportOptions || undefined
+    );
+    onNotify?.(`Exported Obsidian Vault (${res.fileCount} files).`);
   };
 
   const handleDownloadMarkdown = () => {
+    if (!compiledBook) return;
+    if (exportStats && exportStats.selectedChapters === 0) {
+      onNotify?.('Select at least one volume or chapter in Export Options.');
+      return;
+    }
     setShowExportMenu(false);
-    const md = buildCompiledCompendiumMarkdown(compiledBook, currentYear);
+    setShowExportCustomizer(false);
+    const md = buildCompiledCompendiumMarkdown(
+      compiledBook,
+      currentYear,
+      effectiveWorld,
+      resolvedExportOptions || undefined
+    );
     downloadTextFile(`ImperialScriptorium-Year-${currentYear}.md`, md, 'text/markdown');
-    onNotify?.('Exported formatted Markdown manuscript.');
+    onNotify?.(`Exported formatted Markdown (${exportStats?.selectedChapters ?? compiledBook.chapters.length} chapters).`);
   };
 
   const handleDownloadJSON = () => {
+    if (!filteredBookForExport) return;
+    if (filteredBookForExport.chapters.length === 0) {
+      onNotify?.('Select at least one volume or chapter in Export Options.');
+      return;
+    }
     setShowExportMenu(false);
+    setShowExportCustomizer(false);
     const payload = {
-      config: compiledBook.config,
+      config: filteredBookForExport.config,
       year: currentYear,
-      eras: compiledBook.eras,
-      chapters: compiledBook.chapters,
+      eras: filteredBookForExport.eras,
+      chapters: filteredBookForExport.chapters,
     };
     downloadTextFile(`ImperialScriptorium-Year-${currentYear}.json`, JSON.stringify(payload, null, 2), 'application/json');
-    onNotify?.('Exported structured Compendium JSON.');
+    onNotify?.(`Exported structured Compendium JSON (${filteredBookForExport.chapters.length} chapters).`);
   };
 
   const handleCopyPython = () => {
+    const sourceBook = filteredBookForExport || compiledBook;
+    if (!sourceBook) return;
     const py = generatePythonExporterScript(
-      compiledBook.chapters.map((c) => buildPersistedFromChapter(c, {}))
+      sourceBook.chapters.map((c) => buildPersistedFromChapter(c, {}))
     );
     navigator.clipboard.writeText(py);
     setCopiedCode(true);
@@ -546,11 +906,44 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
     });
   };
 
+  const splitTableRowCells = (line: string): string[] => {
+    const trimmed = line.trim();
+    const inner = trimmed.startsWith('|') ? trimmed.slice(1) : trimmed;
+    const clean = inner.endsWith('|') ? inner.slice(0, -1) : inner;
+    const cells: string[] = [];
+    let cur = '';
+    let bracketDepth = 0;
+    for (let i = 0; i < clean.length; i++) {
+      if (clean[i] === '[' && clean[i + 1] === '[') {
+        bracketDepth += 1;
+        cur += '[[';
+        i++;
+        continue;
+      }
+      if (clean[i] === ']' && clean[i + 1] === ']' && bracketDepth > 0) {
+        bracketDepth -= 1;
+        cur += ']]';
+        i++;
+        continue;
+      }
+      if (clean[i] === '|' && bracketDepth === 0) {
+        cells.push(cur.trim());
+        cur = '';
+        continue;
+      }
+      cur += clean[i];
+    }
+    cells.push(cur.trim());
+    return cells;
+  };
+
   const renderMarkdownBlocks = (md: string, dropCapFirstPara = false) => {
     const lines = md.split('\n');
     const blocks: React.ReactNode[] = [];
     let listItems: string[] = [];
     let paraLines: string[] = [];
+    let tableRows: string[][] = [];
+    let tableAligns: Array<'left' | 'center' | 'right'> = [];
     let firstParaUsed = false;
 
     const flushPara = (keyBase: number) => {
@@ -587,14 +980,95 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
       listItems = [];
     };
 
+    const flushTable = (keyBase: number) => {
+      if (tableRows.length === 0) return;
+      const [header, ...bodyRows] = tableRows;
+      blocks.push(
+        <div key={`tbl_${keyBase}`} className="my-3 overflow-x-auto border border-[#D6CEBE] rounded-sm bg-[#FBF9F5]">
+          <table className="w-full border-collapse text-xs">
+            <thead>
+              <tr className="bg-[#F4EFE4] border-b border-[#D6CEBE]">
+                {header.map((cell, ci) => {
+                  const align = tableAligns[ci] || 'left';
+                  return (
+                    <th
+                      key={ci}
+                      className={`px-2.5 py-2 font-sans text-[10.5px] font-bold uppercase tracking-wider text-[#78350F] ${
+                        align === 'right' ? 'text-right' : align === 'center' ? 'text-center' : 'text-left'
+                      }`}
+                    >
+                      {renderRichProseLine(cell)}
+                    </th>
+                  );
+                })}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#E7E0D2]">
+              {bodyRows.map((row, ri) => (
+                <tr key={ri} className="hover:bg-[#F7F4EE]/80 transition-colors">
+                  {row.map((cell, ci) => {
+                    const align = tableAligns[ci] || 'left';
+                    return (
+                      <td
+                        key={ci}
+                        className={`px-2.5 py-1.5 font-editorial text-[12.5px] text-[#292524] ${
+                          align === 'right'
+                            ? 'text-right font-mono tabular-nums text-[11.5px]'
+                            : align === 'center'
+                            ? 'text-center'
+                            : 'text-left'
+                        }`}
+                      >
+                        {renderRichProseLine(cell)}
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+      tableRows = [];
+      tableAligns = [];
+    };
+
     lines.forEach((raw, idx) => {
       const line = raw.trim();
       if (!line) {
         flushPara(idx);
         flushList(idx);
+        flushTable(idx);
         return;
       }
-      if (line.startsWith('### ')) {
+      if (line.startsWith('|') && line.endsWith('|')) {
+        flushPara(idx);
+        flushList(idx);
+        if (/^\|(?:\s*:?-{2,}:?\s*\|)+\s*$/.test(line)) {
+          tableAligns = splitTableRowCells(line).map((sep) => {
+            if (sep.startsWith(':') && sep.endsWith(':')) return 'center';
+            if (sep.endsWith(':')) return 'right';
+            return 'left';
+          });
+          return;
+        }
+        tableRows.push(splitTableRowCells(line));
+        return;
+      }
+      flushTable(idx);
+
+      if (line.startsWith('#### ')) {
+        flushPara(idx);
+        flushList(idx);
+        blocks.push(
+          <h4
+            key={`h4_${idx}`}
+            className="font-cinzel text-xs font-bold tracking-wide text-stone-700 pt-2 pb-0.5"
+          >
+            {renderRichProseLine(line.slice(5))}
+          </h4>
+        );
+      } else if (line.startsWith('### ')) {
         flushPara(idx);
         flushList(idx);
         blocks.push(
@@ -638,6 +1112,7 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
 
     flushPara(lines.length + 1);
     flushList(lines.length + 2);
+    flushTable(lines.length + 3);
     return blocks;
   };
 
@@ -653,9 +1128,21 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
       : null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-md p-2 sm:p-4 select-text overflow-hidden">
+    <div
+      className={
+        embedded
+          ? 'compendium-modal-shell flex-1 min-h-0 flex flex-col w-full h-full select-text overflow-hidden bg-stone-950'
+          : 'compendium-modal-shell fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-md p-2 sm:p-4 select-text overflow-hidden'
+      }
+    >
       {/* Main Studio Shell */}
-      <div className="w-full max-w-[1400px] h-[94vh] flex flex-col bg-stone-950 border border-stone-800 rounded-2xl shadow-2xl overflow-hidden no-print">
+      <div
+        className={
+          embedded
+            ? 'w-full flex-1 min-h-0 flex flex-col bg-stone-950 overflow-hidden no-print'
+            : 'w-full max-w-[1400px] h-[94vh] flex flex-col bg-stone-950 border border-stone-800 rounded-2xl shadow-2xl overflow-hidden no-print'
+        }
+      >
         {/* Top Studio Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-stone-800 bg-stone-950 shrink-0">
           {/* Left: Scriptorium Brand + Config Popover */}
@@ -762,6 +1249,30 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
               <span>Dramatized Novel</span>
             </button>
 
+            {/* 20-Page Summary Chronicle Toggle */}
+            <button
+              type="button"
+              onClick={() => {
+                const next = !includeSummaryChronicle;
+                setIncludeSummaryChronicle(next);
+                persistBookConfig({ includeSummaryChronicle: next });
+                if (next) {
+                  setStudioTab('reader');
+                  setActiveChapterId('lore_summary_folio_01_executive_audit');
+                  onNotify?.('Compiled 20-Folio Master Summary Chronicle in Volume VIII.');
+                }
+              }}
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                includeSummaryChronicle
+                  ? 'bg-amber-950/70 border-amber-700/70 text-amber-200'
+                  : 'bg-stone-900 border-stone-800 text-stone-300 hover:text-white'
+              }`}
+              title="Compile expanded 20-folio summary chronicle of wars, battles, finances, coups, sagas & statecraft (Volume VIII)"
+            >
+              <ScrollText className="w-3.5 h-3.5" />
+              <span>20-Page Chronicle</span>
+            </button>
+
             {/* Book Reader vs Author Studio Switch */}
             <div className="flex items-center p-1 bg-stone-900 border border-stone-800 rounded-lg">
               <button
@@ -796,17 +1307,18 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
               </button>
             </div>
 
-            {/* Print A4 PDF */}
+            {/* Download A4 PDF */}
             <button
               type="button"
-              onClick={handlePrint}
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-700 hover:bg-amber-600 text-white rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={handleDownloadPdf}
+              disabled={isExportingPdf}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-700 hover:bg-amber-600 disabled:opacity-60 text-white rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Printer className="w-3.5 h-3.5" />
-              <span>Print A4 PDF</span>
+              <FileText className="w-3.5 h-3.5" />
+              <span>{isExportingPdf ? 'Generating PDF...' : 'Export PDF'}</span>
             </button>
 
-            {/* Export Suite Menu */}
+            {/* Export Suite & Selective Export Customizer */}
             <div className="relative">
               <button
                 type="button"
@@ -815,41 +1327,108 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Export</span>
+                {exportStats && exportStats.selectedChapters < exportStats.totalChapters && (
+                  <span className="text-[10px] font-mono text-amber-300 tabular-nums">
+                    ({exportStats.selectedChapters})
+                  </span>
+                )}
                 <ChevronDown className="w-3 h-3" />
               </button>
               {showExportMenu && (
                 <div
-                  className="absolute right-0 mt-1.5 w-60 bg-stone-900 border border-stone-700 rounded-xl shadow-2xl py-1.5 z-40"
+                  className="absolute right-0 mt-1.5 w-72 bg-stone-900 border border-stone-700 rounded-xl shadow-2xl py-1.5 z-40"
                   onMouseLeave={() => setShowExportMenu(false)}
                 >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowExportMenu(false);
+                      setShowExportCustomizer(true);
+                    }}
+                    className="w-full text-left px-3.5 py-2 text-xs text-amber-200 font-medium hover:bg-stone-800 flex items-center justify-between gap-2 cursor-pointer"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Customize What to Export...</span>
+                    </span>
+                    {exportStats && (
+                      <span className="text-[10px] font-mono text-stone-400 tabular-nums">
+                        {exportStats.selectedChapters}/{exportStats.totalChapters} ch
+                      </span>
+                    )}
+                  </button>
+                  <div className="my-1 border-t border-stone-800" />
+                  <button
+                    type="button"
+                    onClick={handleDownloadPdf}
+                    className="w-full text-left px-3.5 py-2 text-xs text-amber-200 font-medium hover:bg-stone-800 flex items-center justify-between cursor-pointer"
+                  >
+                    <span>A4 Compendium Book (.pdf)</span>
+                    <span className="text-[10px] font-mono text-amber-400 tabular-nums">
+                      ~{exportStats ? formatExportByteSize(exportStats.estimatedBytesByFormat.pdf) : 'PDF'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportSummaryChroniclePdf}
+                    className="w-full text-left px-3.5 py-2 text-xs text-amber-300 font-medium hover:bg-stone-800 flex items-center justify-between cursor-pointer"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <ScrollText className="w-3.5 h-3.5 text-amber-400" />
+                      <span>20-Page Summary Chronicle (.pdf)</span>
+                    </span>
+                    <span className="text-[10px] font-mono text-amber-400 tabular-nums">
+                      20 folios
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handlePrint}
+                    className="w-full text-left px-3.5 py-2 text-xs text-stone-200 hover:bg-stone-800 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Printer className="w-3.5 h-3.5 text-stone-400" />
+                    <span>Print Dialog (A4 Layout)</span>
+                  </button>
+                  <div className="my-1 border-t border-stone-800" />
                   <button
                     type="button"
                     onClick={handleDownloadObsidian}
                     className="w-full text-left px-3.5 py-2 text-xs text-stone-200 hover:bg-stone-800 flex items-center justify-between cursor-pointer"
                   >
                     <span>Obsidian Wiki Vault (.zip)</span>
-                    <span className="text-[10px] text-amber-400">fflate</span>
+                    <span className="text-[10px] font-mono text-stone-400 tabular-nums">
+                      ~{exportStats ? formatExportByteSize(exportStats.estimatedBytesByFormat.obsidian) : 'zip'}
+                    </span>
                   </button>
                   <button
                     type="button"
                     onClick={handleDownloadHTML}
-                    className="w-full text-left px-3.5 py-2 text-xs text-stone-200 hover:bg-stone-800 cursor-pointer"
+                    className="w-full text-left px-3.5 py-2 text-xs text-stone-200 hover:bg-stone-800 flex items-center justify-between cursor-pointer"
                   >
-                    Interactive HTML5 Codex (.html)
+                    <span>Interactive HTML5 Codex (.html)</span>
+                    <span className="text-[10px] font-mono text-stone-400 tabular-nums">
+                      ~{exportStats ? formatExportByteSize(exportStats.estimatedBytesByFormat.html) : 'html'}
+                    </span>
                   </button>
                   <button
                     type="button"
                     onClick={handleDownloadMarkdown}
-                    className="w-full text-left px-3.5 py-2 text-xs text-stone-200 hover:bg-stone-800 cursor-pointer"
+                    className="w-full text-left px-3.5 py-2 text-xs text-stone-200 hover:bg-stone-800 flex items-center justify-between cursor-pointer"
                   >
-                    Formatted Markdown (.md)
+                    <span>Formatted Markdown (.md)</span>
+                    <span className="text-[10px] font-mono text-stone-400 tabular-nums">
+                      ~{exportStats ? formatExportByteSize(exportStats.estimatedBytesByFormat.markdown) : 'md'}
+                    </span>
                   </button>
                   <button
                     type="button"
                     onClick={handleDownloadJSON}
-                    className="w-full text-left px-3.5 py-2 text-xs text-stone-200 hover:bg-stone-800 cursor-pointer"
+                    className="w-full text-left px-3.5 py-2 text-xs text-stone-200 hover:bg-stone-800 flex items-center justify-between cursor-pointer"
                   >
-                    Structured JSON (.json)
+                    <span>Structured JSON (.json)</span>
+                    <span className="text-[10px] font-mono text-stone-400 tabular-nums">
+                      ~{exportStats ? formatExportByteSize(exportStats.estimatedBytesByFormat.json) : 'json'}
+                    </span>
                   </button>
                   <div className="my-1 border-t border-stone-800" />
                   <button
@@ -867,14 +1446,16 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={onClose}
-              className="p-1.5 text-stone-400 hover:text-white hover:bg-stone-800 rounded-lg transition-colors cursor-pointer"
-              aria-label="Close Imperial Scriptorium"
-            >
-              <X className="w-5 h-5" />
-            </button>
+            {!embedded && (
+              <button
+                type="button"
+                onClick={onClose}
+                className="p-1.5 text-stone-400 hover:text-white hover:bg-stone-800 rounded-lg transition-colors cursor-pointer"
+                aria-label="Close Imperial Scriptorium"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            )}
           </div>
         </div>
 
@@ -942,6 +1523,18 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
                     className="accent-amber-600"
                   />
                   <span>Generate Dramatized Novel</span>
+                </label>
+                <label className="flex items-center gap-2 text-xs text-stone-300 cursor-pointer whitespace-nowrap">
+                  <input
+                    type="checkbox"
+                    checked={includeSummaryChronicle}
+                    onChange={(e) => {
+                      setIncludeSummaryChronicle(e.target.checked);
+                      persistBookConfig({ includeSummaryChronicle: e.target.checked });
+                    }}
+                    className="accent-amber-600"
+                  />
+                  <span>Generate 20-Page Chronicle</span>
                 </label>
               </div>
               <button
@@ -1090,6 +1683,170 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
           </div>
         )}
 
+        {/* 20-Page Master Summary Chronicle Controls Strip (shown when Volume VIII is active) */}
+        {includeSummaryChronicle && (
+          <div className="px-4 py-2 bg-stone-900/90 border-b border-stone-800 flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="font-cinzel font-semibold tracking-wider text-amber-300 uppercase text-[11px] whitespace-nowrap">
+                Vol. VIII · 20-Page Summary Chronicle
+              </span>
+
+              <div className="flex items-center gap-1.5">
+                <label className="text-stone-400 whitespace-nowrap" htmlFor="summary-scope-select">
+                  Horizon:
+                </label>
+                <select
+                  id="summary-scope-select"
+                  value={summaryChronicleScope}
+                  onChange={(e) => {
+                    const val = e.target.value as SummaryChronicleScope;
+                    setSummaryChronicleScope(val);
+                    persistBookConfig({
+                      summaryChronicleOptions: {
+                        ...currentSummaryChronicleOptions,
+                        scope: val,
+                        startYear: val === 'custom_window' ? summaryChronicleStartYear : undefined,
+                        endYear: val === 'custom_window' ? summaryChronicleEndYear : currentYear,
+                      },
+                    });
+                  }}
+                  className="px-2 py-1 rounded bg-stone-950 border border-stone-700 text-stone-200 text-xs cursor-pointer"
+                >
+                  <option value="full_history">Full History</option>
+                  <option value="decade_volumes">Decade Volumes</option>
+                  <option value="recent_20_years">Recent 20 Years</option>
+                  <option value="custom_window">Custom Years</option>
+                </select>
+              </div>
+
+              {summaryChronicleScope === 'decade_volumes' && (
+                <div className="flex items-center gap-1.5">
+                  <label className="text-stone-400 whitespace-nowrap" htmlFor="summary-decade-select">
+                    Volume:
+                  </label>
+                  <select
+                    id="summary-decade-select"
+                    value={Math.min(summaryChronicleDecadeIndex, Math.max(0, decadeVolumeRanges.length - 1))}
+                    onChange={(e) => {
+                      const vIdx = Number(e.target.value) || 0;
+                      setSummaryChronicleDecadeIndex(vIdx);
+                      persistBookConfig({
+                        summaryChronicleOptions: {
+                          ...currentSummaryChronicleOptions,
+                          scope: 'decade_volumes',
+                          decadeVolumeIndex: vIdx,
+                          completeDecadeCoverage: true,
+                        },
+                      });
+                    }}
+                    className="px-2 py-1 rounded bg-stone-950 border border-stone-700 text-stone-200 text-xs cursor-pointer"
+                  >
+                    {decadeVolumeRanges.map((vr) => (
+                      <option key={vr.index} value={vr.index}>
+                        {vr.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {summaryChronicleScope === 'custom_window' && (
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="number"
+                    aria-label="Chronicle Start Year"
+                    value={summaryChronicleStartYear}
+                    min={1}
+                    max={currentYear}
+                    onChange={(e) => {
+                      const yr = Math.max(1, Number(e.target.value) || 1);
+                      setSummaryChronicleStartYear(yr);
+                      persistBookConfig({
+                        summaryChronicleOptions: {
+                          ...currentSummaryChronicleOptions,
+                          startYear: yr,
+                        },
+                      });
+                    }}
+                    className="w-16 px-1.5 py-1 rounded bg-stone-950 border border-stone-700 text-stone-200 text-xs font-mono tabular-nums"
+                  />
+                  <span className="text-stone-500">–</span>
+                  <input
+                    type="number"
+                    aria-label="Chronicle End Year"
+                    value={summaryChronicleEndYear}
+                    min={summaryChronicleStartYear}
+                    max={currentYear}
+                    onChange={(e) => {
+                      const yr = Math.max(summaryChronicleStartYear, Number(e.target.value) || currentYear);
+                      setSummaryChronicleEndYear(yr);
+                      persistBookConfig({
+                        summaryChronicleOptions: {
+                          ...currentSummaryChronicleOptions,
+                          endYear: yr,
+                        },
+                      });
+                    }}
+                    className="w-16 px-1.5 py-1 rounded bg-stone-950 border border-stone-700 text-stone-200 text-xs font-mono tabular-nums"
+                  />
+                </div>
+              )}
+
+              <div className="flex items-center gap-1.5">
+                <label className="text-stone-400 whitespace-nowrap" htmlFor="summary-realm-select">
+                  Focus:
+                </label>
+                <select
+                  id="summary-realm-select"
+                  value={summaryChronicleFocusRealmId}
+                  onChange={(e) => {
+                    const rid = e.target.value;
+                    setSummaryChronicleFocusRealmId(rid);
+                    persistBookConfig({
+                      summaryChronicleOptions: {
+                        ...currentSummaryChronicleOptions,
+                        focusRealmId: rid || undefined,
+                      },
+                    });
+                  }}
+                  className="px-2 py-1 rounded bg-stone-950 border border-stone-700 text-stone-200 text-xs max-w-[200px] cursor-pointer"
+                >
+                  <option value="">All Realms (Continental)</option>
+                  {effectiveWorld.realms.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {compiledBook.chaptersByVolume.summary_chronicle.length > 0 &&
+                activeChapter?.volumeId !== 'summary_chronicle' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStudioTab('reader');
+                      setActiveChapterId(compiledBook.chaptersByVolume.summary_chronicle[0].id);
+                    }}
+                    className="px-2.5 py-1 rounded bg-stone-800 hover:bg-stone-700 text-amber-200 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Read Folio I
+                  </button>
+                )}
+              <button
+                type="button"
+                onClick={handleExportSummaryChroniclePdf}
+                disabled={isExportingPdf}
+                className="px-2.5 py-1 rounded bg-amber-800/80 hover:bg-amber-700 disabled:opacity-60 text-amber-100 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {isExportingPdf ? 'Generating...' : 'Export 20-Page PDF'}
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Body */}
         {studioTab === 'python_code' ? (
           <div className="flex-1 flex flex-col p-6 bg-stone-950 overflow-y-auto">
@@ -1108,7 +1865,7 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
             </div>
             <pre className="flex-1 p-4 bg-stone-900 border border-stone-800 rounded-xl font-mono text-xs text-stone-200 overflow-x-auto leading-relaxed">
               {generatePythonExporterScript(
-                compiledBook.chapters.map((c) => buildPersistedFromChapter(c, {}))
+                (filteredBookForExport || compiledBook).chapters.map((c) => buildPersistedFromChapter(c, {}))
               )}
             </pre>
           </div>
@@ -1473,15 +2230,21 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
                       <select
                         value={quickPlateType}
                         onChange={(e) => {
-                          setQuickPlateType(e.target.value as CompendiumPlate['type']);
-                          setQuickPlateTargetId('');
+                          const nextType = e.target.value as CompendiumPlate['type'];
+                          setQuickPlateType(nextType);
+                          setQuickPlateTargetId(nextType === 'timeline' ? 'world' : nextType === 'economy_chart' ? 'world' : '');
                         }}
                         className="px-2 py-1 rounded border border-stone-300 bg-white text-stone-800"
                       >
                         <option value="region_map">Realm Atlas Map</option>
                         <option value="city_plan">City Plan Map</option>
-                        <option value="heraldry">Heraldry Crest</option>
+                        <option value="heraldry">Heraldic Achievement</option>
                         <option value="pedigree">Lineage Pedigree</option>
+                        <option value="culture_crest">Culture / Faith Emblem</option>
+                        <option value="timeline">Chronological Timeline</option>
+                        <option value="economy_chart">Exchequer / Market Chart</option>
+                        <option value="realm_diplomacy">Diplomatic Constellation</option>
+                        <option value="battle_diagram">Campaign Battle Plate</option>
                       </select>
                       <select
                         value={quickPlateTargetId}
@@ -1489,14 +2252,54 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
                         className="px-2 py-1 rounded border border-stone-300 bg-white text-stone-800 max-w-xs"
                       >
                         <option value="">Select subject...</option>
-                        {quickPlateType === 'region_map' &&
+                        {(quickPlateType === 'region_map' || quickPlateType === 'realm_diplomacy') &&
                           effectiveWorld.realms.map((r) => (
-                            <option key={r.id} value={r.id}>{r.name}</option>
+                            <option key={r.id} value={quickPlateType === 'realm_diplomacy' ? `realm:${r.id}` : r.id}>{r.name}</option>
                           ))}
                         {quickPlateType === 'city_plan' &&
                           effectiveWorld.burgs.slice(0, 60).map((b) => (
                             <option key={b.id} value={b.id}>{b.name}</option>
                           ))}
+                        {quickPlateType === 'culture_crest' && (
+                          <>
+                            {effectiveWorld.cultures.map((c) => (
+                              <option key={c.id} value={`culture:${c.id}`}>Culture: {c.name}</option>
+                            ))}
+                            {effectiveWorld.religions.map((r) => (
+                              <option key={r.id} value={`religion:${r.id}`}>Faith: {r.name}</option>
+                            ))}
+                          </>
+                        )}
+                        {quickPlateType === 'timeline' && (
+                          <>
+                            <option value="world">Continental Timeline</option>
+                            {compiledBook.eras.map((er, idx) => (
+                              <option key={er.id} value={`era_${idx}`}>{er.title}</option>
+                            ))}
+                            {effectiveWorld.realms.map((r) => (
+                              <option key={r.id} value={`realm:${r.id}`}>Annals of {r.name}</option>
+                            ))}
+                          </>
+                        )}
+                        {quickPlateType === 'economy_chart' && (
+                          <>
+                            <option value="world">Continental Sovereign Treasuries</option>
+                            {effectiveWorld.realms.map((r) => (
+                              <option key={r.id} value={`realm:${r.id}`}>Exchequer: {r.name}</option>
+                            ))}
+                            {effectiveWorld.burgs.slice(0, 35).map((b) => (
+                              <option key={b.id} value={`burg:${b.id}`}>Market: {b.name}</option>
+                            ))}
+                          </>
+                        )}
+                        {quickPlateType === 'battle_diagram' &&
+                          effectiveWorld.history
+                            .filter((h) => Boolean(h.warRecord))
+                            .map((h) => (
+                              <option key={h.warRecord!.warId} value={`war:${h.warRecord!.warId}`}>
+                                {h.warRecord!.warTitle}
+                              </option>
+                            ))}
                         {(quickPlateType === 'heraldry' || quickPlateType === 'pedigree') && (
                           <>
                             {effectiveWorld.realms.map((r) => (
@@ -1609,7 +2412,68 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
                       </span>
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {activeChapter.houseName && onOpenHouse && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onOpenHouse(activeChapter.houseName!);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-stone-300 bg-[#FBF9F5] hover:bg-white text-[#78350F] text-xs font-medium cursor-pointer"
+                        >
+                          <Users className="w-3 h-3" />
+                          <span>Dynasty Tree</span>
+                        </button>
+                      )}
+                      {activeChapter.characterId &&
+                        onSelectCharacter &&
+                        (() => {
+                          const targetChar = effectiveWorld.characters.find((c) => c.id === activeChapter.characterId);
+                          if (!targetChar) return null;
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => onSelectCharacter(targetChar)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-stone-300 bg-[#FBF9F5] hover:bg-white text-stone-800 text-xs font-medium cursor-pointer"
+                            >
+                              <Users className="w-3 h-3 text-[#78350F]" />
+                              <span>Inspect Dossier</span>
+                            </button>
+                          );
+                        })()}
+                      {activeChapter.stateId &&
+                        activeChapter.volumeId === 'realms' &&
+                        onSelectRealm &&
+                        (() => {
+                          const targetRealm = effectiveWorld.realms.find((r) => r.id === activeChapter.stateId);
+                          if (!targetRealm) return null;
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => onSelectRealm(targetRealm)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-stone-300 bg-[#FBF9F5] hover:bg-white text-stone-800 text-xs font-medium cursor-pointer"
+                            >
+                              <Shield className="w-3 h-3 text-[#78350F]" />
+                              <span>Inspect Realm</span>
+                            </button>
+                          );
+                        })()}
+                      {activeChapter.burgId &&
+                        onSelectBurg &&
+                        (() => {
+                          const targetBurg = effectiveWorld.burgs.find((b) => b.id === activeChapter.burgId);
+                          if (!targetBurg) return null;
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => onSelectBurg(targetBurg)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-stone-300 bg-[#FBF9F5] hover:bg-white text-stone-800 text-xs font-medium cursor-pointer"
+                            >
+                              <Building2 className="w-3 h-3 text-[#78350F]" />
+                              <span>Focus Settlement</span>
+                            </button>
+                          );
+                        })()}
                       {canModifyLore && (
                         <>
                           <button
@@ -1679,8 +2543,13 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
                               {renderedActivePlates.map((plate, idx) => (
                                 <figure
                                   key={`${plate.type}_${plate.targetId}_${idx}`}
-                                  className="p-3 bg-[#F7F4EE] border border-[#D6CEBE] space-y-2.5"
+                                  onClick={() => setExpandedPlate(plate)}
+                                  className="group relative p-3 bg-[#F7F4EE] border border-[#D6CEBE] hover:border-[#78350F]/60 space-y-2.5 transition-colors cursor-zoom-in"
+                                  title="Click to inspect full-size plate"
                                 >
+                                  <span className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity p-1 rounded bg-[#FBF9F5]/90 border border-[#D6CEBE] text-[#78350F] pointer-events-none">
+                                    <Maximize2 className="w-3.5 h-3.5" />
+                                  </span>
                                   {plate.dataUrl ? (
                                     <img
                                       src={plate.dataUrl}
@@ -1689,7 +2558,7 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
                                     />
                                   ) : plate.svg ? (
                                     <div
-                                      className="flex justify-center overflow-x-auto py-1"
+                                      className="flex justify-center overflow-x-auto py-1 [&_svg]:max-w-full [&_svg]:h-auto"
                                       dangerouslySetInnerHTML={{ __html: plate.svg }}
                                     />
                                   ) : null}
@@ -1840,7 +2709,462 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
         )}
       </div>
 
-      {/* Hidden A4 Print Root: Rendered cleanly during Print / Desktop ExportPDF */}
+      {/* Selective Export Customizer Modal */}
+      {showExportCustomizer && compiledBook && resolvedExportOptions && exportStats && (
+        <div
+          className="fixed inset-0 z-[65] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 no-print"
+          onClick={() => setShowExportCustomizer(false)}
+        >
+          <div
+            className="w-full max-w-2xl max-h-[90vh] bg-stone-950 border border-stone-700 rounded-xl shadow-2xl flex flex-col overflow-hidden text-stone-100"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header */}
+            <div className="px-5 py-4 bg-stone-900 border-b border-stone-800 flex items-center justify-between gap-4 shrink-0">
+              <div>
+                <h3 className="font-cinzel text-base font-bold text-amber-100">
+                  Selective Compendium Export
+                </h3>
+                <p className="text-xs text-stone-400 mt-0.5">
+                  Choose which volumes, entities, and archival plates to include before downloading.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowExportCustomizer(false)}
+                className="p-1.5 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 transition-colors cursor-pointer"
+                aria-label="Close export options"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Scrollable Body */}
+            <div className="flex-1 overflow-y-auto p-5 space-y-5">
+              {/* Quick Presets */}
+              <div className="space-y-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-stone-400">
+                  Quick Presets
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => applyExportPreset('summary_chronicle_20p')}
+                    className={`px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                      resolvedExportOptions.scope === 'custom_volumes' &&
+                      resolvedExportOptions.includedVolumes.length === 1 &&
+                      resolvedExportOptions.includedVolumes[0] === 'summary_chronicle'
+                        ? 'bg-amber-900/35 border-amber-600 text-amber-100'
+                        : 'bg-stone-900 border-stone-800 hover:border-stone-600 text-stone-200'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">20-Page Chronicle</div>
+                    <div className="text-[11px] text-stone-400 mt-0.5">Vol. VIII Master Audit</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyExportPreset('lightweight')}
+                    className={`px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                      resolvedExportOptions.scope === 'custom_volumes' &&
+                      resolvedExportOptions.notableEntitiesOnly &&
+                      resolvedExportOptions.plateMode === 'vectors_only' &&
+                      !(
+                        resolvedExportOptions.includedVolumes.length === 1 &&
+                        resolvedExportOptions.includedVolumes[0] === 'summary_chronicle'
+                      )
+                        ? 'bg-amber-900/35 border-amber-600 text-amber-100'
+                        : 'bg-stone-900 border-stone-800 hover:border-stone-600 text-stone-200'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">Lightweight</div>
+                    <div className="text-[11px] text-stone-400 mt-0.5">Key seats &amp; SVG only</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyExportPreset('active_chapter')}
+                    className={`px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                      resolvedExportOptions.scope === 'active_chapter'
+                        ? 'bg-amber-900/35 border-amber-600 text-amber-100'
+                        : 'bg-stone-900 border-stone-800 hover:border-stone-600 text-stone-200'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">Active Chapter</div>
+                    <div className="text-[11px] text-stone-400 mt-0.5 truncate">
+                      {activeChapter?.name || 'Current entry'}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyExportPreset('text_only')}
+                    className={`px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                      resolvedExportOptions.scope === 'custom_volumes' &&
+                      !resolvedExportOptions.notableEntitiesOnly &&
+                      resolvedExportOptions.plateMode === 'none'
+                        ? 'bg-amber-900/35 border-amber-600 text-amber-100'
+                        : 'bg-stone-900 border-stone-800 hover:border-stone-600 text-stone-200'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">Text Manuscript</div>
+                    <div className="text-[11px] text-stone-400 mt-0.5">Prose only, no plates</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyExportPreset('full')}
+                    className={`px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                      resolvedExportOptions.scope === 'custom_volumes' &&
+                      !resolvedExportOptions.notableEntitiesOnly &&
+                      resolvedExportOptions.plateMode === 'all' &&
+                      resolvedExportOptions.includedVolumes.length ===
+                        compiledBook.volumes.filter((v) => (compiledBook.chaptersByVolume[v.id]?.length || 0) > 0).length
+                        ? 'bg-amber-900/35 border-amber-600 text-amber-100'
+                        : 'bg-stone-900 border-stone-800 hover:border-stone-600 text-stone-200'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">Full Codex</div>
+                    <div className="text-[11px] text-stone-400 mt-0.5">All volumes &amp; maps</div>
+                  </button>
+                </div>
+              </div>
+
+              {/* Scope Selector */}
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-stone-800/80">
+                <div className="flex items-center gap-1 p-1 bg-stone-900 border border-stone-800 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => updateExportOptions({ scope: 'custom_volumes' })}
+                    className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      resolvedExportOptions.scope === 'custom_volumes'
+                        ? 'bg-stone-800 text-amber-200'
+                        : 'text-stone-400 hover:text-stone-200'
+                    }`}
+                  >
+                    Selected Volumes
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => updateExportOptions({ scope: 'active_chapter' })}
+                    className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      resolvedExportOptions.scope === 'active_chapter'
+                        ? 'bg-stone-800 text-amber-200'
+                        : 'text-stone-400 hover:text-stone-200'
+                    }`}
+                  >
+                    Active Chapter Only
+                  </button>
+                </div>
+
+                {resolvedExportOptions.scope === 'custom_volumes' && (
+                  <div className="flex items-center gap-2 text-xs">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateExportOptions({
+                          includedVolumes: compiledBook.volumes
+                            .filter((v) => (compiledBook.chaptersByVolume[v.id]?.length || 0) > 0)
+                            .map((v) => v.id),
+                        })
+                      }
+                      className="text-amber-300 hover:text-amber-200 underline underline-offset-2 cursor-pointer"
+                    >
+                      Select All
+                    </button>
+                    <span className="text-stone-600" aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      onClick={() => updateExportOptions({ includedVolumes: [] })}
+                      className="text-stone-400 hover:text-stone-200 underline underline-offset-2 cursor-pointer"
+                    >
+                      Clear All
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Volume Selection Grid */}
+              {resolvedExportOptions.scope === 'custom_volumes' ? (
+                <div className="space-y-2">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-stone-400">
+                    Volumes to Include
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {compiledBook.volumes.map((vol) => {
+                      const count = compiledBook.chaptersByVolume[vol.id]?.length || 0;
+                      if (count === 0) return null;
+                      const checked = resolvedExportOptions.includedVolumes.includes(vol.id);
+                      return (
+                        <label
+                          key={vol.id}
+                          className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-xs cursor-pointer transition-colors ${
+                            checked
+                              ? 'bg-stone-900 border-stone-700 text-stone-100'
+                              : 'bg-stone-950 border-stone-800/80 text-stone-500 hover:border-stone-700'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                const cur = new Set(resolvedExportOptions.includedVolumes);
+                                if (e.target.checked) cur.add(vol.id);
+                                else cur.delete(vol.id);
+                                updateExportOptions({ includedVolumes: Array.from(cur) });
+                              }}
+                              className="accent-amber-600 shrink-0"
+                            />
+                            <span className="truncate font-medium">
+                              {vol.roman}. {vol.title}
+                            </span>
+                          </span>
+                          <span className="font-mono text-[11px] text-stone-400 tabular-nums shrink-0">
+                            {count}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <div className="px-3.5 py-2.5 rounded-lg bg-stone-900 border border-stone-800 text-xs text-stone-300">
+                  Exporting single entry:{' '}
+                  <span className="font-semibold text-amber-200">
+                    {activeChapter?.name || 'None selected'}
+                  </span>
+                </div>
+              )}
+
+              {/* Visual Plates Mode */}
+              <div className="space-y-2 pt-1 border-t border-stone-800/80">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-stone-400">
+                  Visual Plates &amp; Maps
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {(
+                    [
+                      {
+                        mode: 'all' as CompendiumExportPlateMode,
+                        title: 'All Plates & Maps',
+                        desc: 'Includes raster PNG atlases & city plans (largest)',
+                      },
+                      {
+                        mode: 'vectors_only' as CompendiumExportPlateMode,
+                        title: 'Diagrams & Heraldry Only',
+                        desc: 'Keeps SVG crests & charts, skips PNG maps (~90% smaller)',
+                      },
+                      {
+                        mode: 'none' as CompendiumExportPlateMode,
+                        title: 'Text Only',
+                        desc: 'Omits all images and SVG figures (smallest)',
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const active = resolvedExportOptions.plateMode === opt.mode;
+                    return (
+                      <button
+                        key={opt.mode}
+                        type="button"
+                        onClick={() => updateExportOptions({ plateMode: opt.mode })}
+                        className={`p-3 rounded-lg border text-left transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-amber-900/35 border-amber-600 text-amber-100'
+                            : 'bg-stone-900 border-stone-800 hover:border-stone-600 text-stone-300'
+                        }`}
+                      >
+                        <div className="text-xs font-semibold">{opt.title}</div>
+                        <div className="text-[11px] text-stone-400 mt-1 leading-snug">{opt.desc}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Detail & Metadata Filters */}
+              <div className="space-y-2 pt-1 border-t border-stone-800/80">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-stone-400">
+                  Entries &amp; Apparatus
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                  {resolvedExportOptions.scope === 'custom_volumes' && (
+                    <label className="flex items-start gap-2.5 p-2.5 rounded-lg bg-stone-900 border border-stone-800 cursor-pointer sm:col-span-2">
+                      <input
+                        type="checkbox"
+                        checked={resolvedExportOptions.notableEntitiesOnly}
+                        onChange={(e) =>
+                          updateExportOptions({ notableEntitiesOnly: e.target.checked })
+                        }
+                        className="accent-amber-600 mt-0.5 shrink-0"
+                      />
+                      <span>
+                        <span className="font-medium text-stone-200 block">
+                          Key Houses, Rulers &amp; Major Settlements Only
+                        </span>
+                        <span className="text-[11px] text-stone-400">
+                          Excludes minor courtiers, cadet houses, and small barony villages while keeping sovereigns, dukes, councilors, capitals, and major towns.
+                        </span>
+                      </span>
+                    </label>
+                  )}
+
+                  <label className="flex items-center gap-2 p-2.5 rounded-lg bg-stone-900 border border-stone-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={resolvedExportOptions.includeBacklinks}
+                      onChange={(e) => updateExportOptions({ includeBacklinks: e.target.checked })}
+                      className="accent-amber-600 shrink-0"
+                    />
+                    <span className="text-stone-200">Include &ldquo;Referenced By&rdquo; Backlinks</span>
+                  </label>
+
+                  <label
+                    className={`flex items-center gap-2 p-2.5 rounded-lg bg-stone-900 border border-stone-800 ${
+                      playerSafeMode ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={playerSafeMode}
+                      checked={!playerSafeMode && resolvedExportOptions.includeSpoilers}
+                      onChange={(e) => updateExportOptions({ includeSpoilers: e.target.checked })}
+                      className="accent-amber-600 shrink-0"
+                    />
+                    <span className="text-stone-200">
+                      {playerSafeMode ? 'Secret Notes (Player-Safe Active)' : 'Include Chronicler Secret Notes'}
+                    </span>
+                  </label>
+                </div>
+              </div>
+
+              {/* Live Selection Summary */}
+              <div className="px-3.5 py-2.5 rounded-lg bg-stone-900 border border-stone-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 text-stone-300 font-mono tabular-nums">
+                  <span>{exportStats.selectedChapters} chapters</span>
+                  <span className="text-stone-600" aria-hidden="true">·</span>
+                  <span>{exportStats.rasterPlateCount} PNG maps</span>
+                  <span className="text-stone-600" aria-hidden="true">·</span>
+                  <span>{exportStats.vectorPlateCount} SVG diagrams</span>
+                </div>
+                {exportStats.estimatedBytesByFormat.html > 25_000_000 && (
+                  <button
+                    type="button"
+                    onClick={() => applyExportPreset('lightweight')}
+                    className="text-xs font-medium text-amber-300 hover:text-amber-200 underline underline-offset-2 cursor-pointer"
+                  >
+                    Reduce to Lightweight (~{formatExportByteSize(estimateCompendiumExportStats(effectiveWorld, compiledBook, getCompendiumExportPreset('lightweight', compiledBook, activeChapter?.id)).estimatedBytesByFormat.html)})
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Download Format Actions Footer */}
+            <div className="px-5 py-3.5 bg-stone-900 border-t border-stone-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isExportingPdf || exportStats.selectedChapters === 0}
+                  onClick={handleDownloadPdf}
+                  className="px-3 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-600 disabled:opacity-45 text-white text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  PDF (~{formatExportByteSize(exportStats.estimatedBytesByFormat.pdf)})
+                </button>
+                <button
+                  type="button"
+                  disabled={exportStats.selectedChapters === 0}
+                  onClick={handleDownloadObsidian}
+                  className="px-3 py-1.5 rounded-lg bg-stone-800 hover:bg-stone-700 disabled:opacity-45 text-stone-100 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  Obsidian .zip (~{formatExportByteSize(exportStats.estimatedBytesByFormat.obsidian)})
+                </button>
+                <button
+                  type="button"
+                  disabled={exportStats.selectedChapters === 0}
+                  onClick={handleDownloadHTML}
+                  className="px-3 py-1.5 rounded-lg bg-stone-800 hover:bg-stone-700 disabled:opacity-45 text-stone-100 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  HTML5 (~{formatExportByteSize(exportStats.estimatedBytesByFormat.html)})
+                </button>
+                <button
+                  type="button"
+                  disabled={exportStats.selectedChapters === 0}
+                  onClick={handleDownloadMarkdown}
+                  className="px-3 py-1.5 rounded-lg bg-stone-800 hover:bg-stone-700 disabled:opacity-45 text-stone-200 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  Markdown (~{formatExportByteSize(exportStats.estimatedBytesByFormat.markdown)})
+                </button>
+                <button
+                  type="button"
+                  disabled={exportStats.selectedChapters === 0}
+                  onClick={handleDownloadJSON}
+                  className="px-3 py-1.5 rounded-lg bg-stone-800 hover:bg-stone-700 disabled:opacity-45 text-stone-200 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  JSON (~{formatExportByteSize(exportStats.estimatedBytesByFormat.json)})
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={handlePrint}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-stone-700 hover:bg-stone-800 text-stone-300 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Print</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Illuminated Plate Lightbox Overlay */}
+      {expandedPlate && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 no-print"
+          onClick={() => setExpandedPlate(null)}
+        >
+          <div
+            className="w-full max-w-4xl max-h-[90vh] bg-[#FBF9F5] border-2 border-[#78350F] rounded-sm shadow-2xl p-6 flex flex-col gap-4 overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-4 border-b border-[#D6CEBE] pb-3">
+              <div>
+                <div className="text-[10px] font-sans font-bold uppercase tracking-[0.14em] text-[#78350F]">
+                  Illuminated Plate Study · {expandedPlate.type.replace(/_/g, ' ')}
+                </div>
+                <h4 className="font-cinzel text-lg font-bold text-[#1C1917] mt-0.5">
+                  {expandedPlate.caption}
+                </h4>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExpandedPlate(null)}
+                className="p-1.5 rounded border border-[#D6CEBE] bg-[#F7F4EE] hover:bg-stone-200 text-stone-700 cursor-pointer shrink-0"
+                aria-label="Close plate lightbox"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex items-center justify-center bg-[#F7F4EE] border border-[#D6CEBE] p-4 min-h-[260px]">
+              {expandedPlate.dataUrl ? (
+                <img
+                  src={expandedPlate.dataUrl}
+                  alt={expandedPlate.caption}
+                  className="max-w-full max-h-[62vh] object-contain"
+                />
+              ) : expandedPlate.svg ? (
+                <div
+                  className="w-full flex justify-center [&_svg]:w-full [&_svg]:max-w-[740px] [&_svg]:h-auto"
+                  dangerouslySetInnerHTML={{ __html: expandedPlate.svg }}
+                />
+              ) : null}
+            </div>
+            {expandedPlate.blazon && (
+              <div className="text-center font-editorial italic text-sm text-[#44403C] border-t border-[#D6CEBE] pt-2.5">
+                Blazon: {expandedPlate.blazon}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Hidden A4 Print Root: Mounted lazily only during Print / Desktop ExportPDF */}
+      {(isPrintDomMounted || isExportingPdf) && (
       <div className="print-only hidden compendium-print-root">
         <div className="book-cover">
           <div className="meta">
@@ -1853,8 +3177,8 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
 
         <div className="toc-page">
           <h2>Table of Contents</h2>
-          {compiledBook.volumes.map((vol) => {
-            const list = compiledBook.chaptersByVolume[vol.id];
+          {(filteredBookForExport || compiledBook).volumes.map((vol) => {
+            const list = (filteredBookForExport || compiledBook).chaptersByVolume[vol.id];
             if (list.length === 0) return null;
             return (
               <div key={vol.id}>
@@ -1873,8 +3197,11 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
           })}
         </div>
 
-        {compiledBook.chapters.map((ch) => {
-          const printPlates = includeVisualPlates
+        {(filteredBookForExport || compiledBook).chapters.map((ch) => {
+          const allowPrintPlates =
+            (filteredBookForExport || compiledBook).config.includeVisualPlates &&
+            ch.plates.length > 0;
+          const printPlates = allowPrintPlates
             ? ch.plates
                 .map((p) => resolveCompendiumPlate(effectiveWorld, p))
                 .filter((x): x is RenderedCompendiumPlate => Boolean(x))
@@ -1899,11 +3226,20 @@ export const CompendiumModal: React.FC<CompendiumModalProps> = ({
                   ))}
                 </div>
               )}
-              <div className="entity-body whitespace-pre-line">{ch.body_markdown}</div>
+              <div
+                className="entity-body"
+                dangerouslySetInnerHTML={{
+                  __html: convertMarkdownToHtml(
+                    ch.body_markdown,
+                    (filteredBookForExport || compiledBook).chapters
+                  ),
+                }}
+              />
             </div>
           );
         })}
       </div>
+      )}
     </div>
   );
 };

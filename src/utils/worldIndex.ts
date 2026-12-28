@@ -1,4 +1,4 @@
-import { Burg, Character, County, Realm, WorldCell, WorldState } from '../types/world';
+import { Burg, Character, County, Holding, Province, Realm, WorldCell, WorldState } from '../types/world';
 
 export interface WorldTickIndex {
   livingChars: Character[];
@@ -9,7 +9,12 @@ export interface WorldTickIndex {
   charsByHouse: Map<string, Character[]>;
   realmById: Map<string, Realm>;
   realmByRulerId: Map<string, Realm>;
+  realmByColor: Map<string, Realm>;
   countyById: Map<string, County>;
+  countiesByRulerId: Map<string, County[]>;
+  provinceById: Map<string, Province>;
+  holdingById: Map<string, Holding>;
+  holdingsByOwner: Map<string, Holding[]>;
   burgById: Map<string, Burg>;
   burgsByOwner: Map<string, Burg[]>;
   burgsByRealm: Map<string, Burg[]>;
@@ -72,14 +77,44 @@ export function buildWorldIndex(world: WorldState): WorldTickIndex {
 
   const realmById = new Map<string, Realm>();
   const realmByRulerId = new Map<string, Realm>();
+  const realmByColor = new Map<string, Realm>();
   for (const r of world.realms || []) {
     realmById.set(r.id, r);
     if (r.rulerId) realmByRulerId.set(r.rulerId, r);
+    if (r.color) realmByColor.set(r.color, r);
   }
 
   const countyById = new Map<string, County>();
+  const countiesByRulerId = new Map<string, County[]>();
   for (const c of world.counties || []) {
     countyById.set(c.id, c);
+    if (c.rulerId) {
+      let cr = countiesByRulerId.get(c.rulerId);
+      if (!cr) {
+        cr = [];
+        countiesByRulerId.set(c.rulerId, cr);
+      }
+      cr.push(c);
+    }
+  }
+
+  const provinceById = new Map<string, Province>();
+  for (const p of world.provinces || []) {
+    provinceById.set(p.id, p);
+  }
+
+  const holdingById = new Map<string, Holding>();
+  const holdingsByOwner = new Map<string, Holding[]>();
+  for (const h of world.holdings || []) {
+    holdingById.set(h.id, h);
+    if (h.ownerId) {
+      let ho = holdingsByOwner.get(h.ownerId);
+      if (!ho) {
+        ho = [];
+        holdingsByOwner.set(h.ownerId, ho);
+      }
+      ho.push(h);
+    }
   }
 
   const burgById = new Map<string, Burg>();
@@ -125,7 +160,12 @@ export function buildWorldIndex(world: WorldState): WorldTickIndex {
     charsByHouse,
     realmById,
     realmByRulerId,
+    realmByColor,
     countyById,
+    countiesByRulerId,
+    provinceById,
+    holdingById,
+    holdingsByOwner,
     burgById,
     burgsByOwner,
     burgsByRealm,

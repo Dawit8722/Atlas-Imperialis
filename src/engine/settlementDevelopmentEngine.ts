@@ -1,11 +1,17 @@
 import type {
   Burg,
   BurgBuildingSlotState,
+  ConstructionProject,
   SettlementTier,
   SettlementType,
   WorldState,
 } from '../types/world';
 import type { CommodityType } from '../types/economy';
+import { recordRealmBudgetExtra } from './economyEngine';
+import { advanceMiningEconomyYear, getBurgMiningSummary } from './miningEngine';
+import { addShipsToRealmPort } from './navalEngine';
+import { nextDeterministicId, worldRand } from './proceduralDepthCore';
+import { shouldReportScopedEvent } from './eventScope';
 
 // ============================================================================
 // 1. TYPES & DATA SCHEMAS
@@ -2666,6 +2672,112 @@ export interface BurgBuildingMaintenanceSummary {
   unrestDelta: number;
 }
 
+export interface DevGrowthBreakdown {
+  baseCivic: number;
+  infrastructure: number;
+  mining: number;
+  tradeProsperity: number;
+  prosperityAndFood: number;
+  regionalDiffusion: number;
+  postWarBoom: number;
+  taxPolicyDelta: number;
+  unrestAndPlagueDrag: number;
+  devastationDrag: number;
+  dilapidationDrag: number;
+  overcapacityDrag: number;
+  softCapFactor: number;
+  annualRate: number;
+}
+
+export interface SettlementEconomicProfile {
+  developmentLevel: number;
+  devSoftCap: number;
+  tierNum: 1 | 2 | 3 | 4;
+  devastation: number;
+  devastationMult: number;
+  dilapidationPenalty: number;
+  /** Multiplier for agrarian, fishery, forestry, and extractive primary goods */
+  primaryOutputMult: number;
+  /** Multiplier for workshops, guilds, smelters, shipyards, and manufactured goods */
+  artisanOutputMult: number;
+  /** Multiplier for commercial throughput, trade tolls, caravan capacity, and route customs */
+  tradeVolumeMult: number;
+  /** Multiplier for direct municipal & crown tax efficiency */
+  taxEfficiencyMult: number;
+  /** Multiplier for carrying capacity from civic sanitation, aqueducts & devastation */
+  carryingCapMult: number;
+  /** Multiplier for staple food reserve capacity & spoilage reduction */
+  foodReserveBufferMult: number;
+  /** Multiplier for urban consumption of refined tools, textiles, masonry & paper */
+  refinedDemandMult: number;
+  /** Multiplier for elite/urban demand for wines, spices, silk, glassware & regalia */
+  luxuryDemandMult: number;
+  /** Aggregate bespoke building maintenance & flat yields */
+  maintenance: BurgBuildingMaintenanceSummary;
+  /** Itemized annual development growth rate driven by infrastructure & economy */
+  devGrowth: DevGrowthBreakdown;
+}
+
+type SlotEconomicRole = 'primary' | 'artisan' | 'trade' | 'tax' | 'foodBuffer';
+
+const SLOT_ECONOMIC_ROLES: Record<string, SlotEconomicRole[]> = {
+  // Farming Village
+  fv_tillage: ['primary', 'foodBuffer'],
+  fv_mill: ['primary', 'artisan', 'foodBuffer'],
+  fv_pasture: ['primary'],
+  fv_parish: ['tax'],
+  // Mountain Hamlet
+  mh_mine: ['primary'],
+  mh_smelter: ['artisan'],
+  mh_pasture: ['primary'],
+  mh_waystation: ['trade'],
+  // Fishing Port
+  fp_jetty: ['primary', 'trade'],
+  fp_saltworks: ['primary', 'foodBuffer'],
+  fp_boatyard: ['artisan', 'trade'],
+  fp_exchange: ['trade', 'tax'],
+  // Market Town
+  mt_bourse: ['trade', 'tax'],
+  mt_guilds: ['artisan'],
+  mt_cisterns: ['foodBuffer'],
+  mt_charter: ['tax', 'trade'],
+  mt_fairground: ['trade'],
+  // Border Fortress
+  bf_arsenal: ['artisan'],
+  bf_cistern: ['foodBuffer'],
+  // Ancient Sanctuary
+  as_cathedral: ['tax'],
+  as_scriptorium: ['artisan'],
+  as_infirmary: ['artisan'],
+  as_hostel: ['trade'],
+  as_vineyards: ['primary', 'foodBuffer'],
+  // Trade Port
+  tp_harbor: ['trade'],
+  tp_customs: ['trade', 'tax'],
+  tp_shipyard: ['artisan', 'trade'],
+  tp_fondaco: ['trade'],
+  tp_bank: ['trade', 'tax'],
+  tp_pharos: ['trade'],
+  // Royal Metropolis
+  rm_bourse: ['trade', 'tax'],
+  rm_aqueducts: ['foodBuffer'],
+  rm_manufactories: ['artisan'],
+  rm_mint: ['tax', 'trade'],
+  rm_university: ['artisan'],
+  rm_watch: ['tax'],
+  rm_wonder: ['tax', 'trade'],
+  // Capital Citadel
+  cc_palace: ['tax'],
+  cc_chancery: ['tax'],
+  cc_mint: ['tax', 'trade'],
+  cc_courts: ['tax'],
+  cc_markets: ['trade'],
+  cc_monument: ['artisan', 'tax'],
+};
+
+const r2 = (n: number) => Math.round(n * 100) / 100;
+const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+
 export function computeBurgBuildingMaintenance(burg: Burg): BurgBuildingMaintenanceSummary {
   const bp = getSettlementBlueprint(burg.type);
   const slots = ensureBurgBuildingSlots(burg);
@@ -2721,12 +2833,342 @@ export function computeBurgBuildingMaintenance(burg: Burg): BurgBuildingMaintena
   };
 }
 
+/**
+ * Computes the canonical economic impact profile of a settlement's development level,
+ * bespoke infrastructure slots, devastation, and local economic conditions.
+ * Shared across production, workshop throughput, trade, tax, carrying capacity, AI, and UI.
+ */
+export function computeSettlementEconomicProfile(
+  burg: Burg,
+  world?: WorldState
+): SettlementEconomicProfile {
+  const bp = getSettlementBlueprint(burg.type);
+  const slots = ensureBurgBuildingSlots(burg);
+  const maint = computeBurgBuildingMaintenance(burg);
+
+  const dev = clamp(burg.developmentLevel ?? 20, 1, 100);
+  const devastation = clamp(burg.devastation || 0, 0, 100);
+  const devastationMult = clamp(1 - (devastation / 100) * 0.72, 0.28, 1.0);
+  const dilapidationPenalty = clamp(1 - maint.dilapidatedCount * 0.06, 0.70, 1.0);
+
+  // Tally active bespoke slot levels by economic specialization (dilapidated slots yield 45%)
+  let primaryLevels = 0;
+  let artisanLevels = 0;
+  let tradeLevels = 0;
+  let taxLevels = 0;
+  let foodBufferLevels = 0;
+
+  for (const slotDef of bp.slots) {
+    const st = slots[slotDef.id];
+    if (!st || st.level <= 0) continue;
+    const effLvl = st.level * (st.dilapidated ? 0.45 : 1.0);
+    const roles = SLOT_ECONOMIC_ROLES[slotDef.id];
+    if (roles && roles.length > 0) {
+      for (const role of roles) {
+        if (role === 'primary') primaryLevels += effLvl;
+        else if (role === 'artisan') artisanLevels += effLvl;
+        else if (role === 'trade') tradeLevels += effLvl;
+        else if (role === 'tax') taxLevels += effLvl;
+        else if (role === 'foodBuffer') foodBufferLevels += effLvl;
+      }
+    } else {
+      // Fallback by slot category
+      if (slotDef.category === 'economic') {
+        primaryLevels += effLvl * 0.4;
+        tradeLevels += effLvl * 0.4;
+      } else if (slotDef.category === 'maritime') {
+        tradeLevels += effLvl * 0.7;
+      } else if (slotDef.category === 'civic' || slotDef.category === 'wonder') {
+        taxLevels += effLvl * 0.5;
+      }
+    }
+  }
+
+  // Smooth diminishing-return dev curve (Dev 25 = ~1.0 baseline, Dev 10 = ~0.82, Dev 75 = ~1.58, Dev 100 = ~1.84)
+  const devCurve = dev <= 50
+    ? 0.72 + (dev / 50) * 0.56
+    : 1.28 + ((dev - 50) / 50) * 0.56 * 0.88;
+
+  // Bespoke building multipliers (capped to prevent runaway late-game inflation)
+  const primarySlotBonus = Math.min(0.60, primaryLevels * 0.055);
+  const artisanSlotBonus = Math.min(0.75, artisanLevels * 0.075);
+  const tradeSlotBonus = Math.min(0.72, tradeLevels * 0.065);
+  const taxSlotBonus = Math.min(0.48, taxLevels * 0.045);
+
+  const primaryOutputMult = r2(
+    clamp((0.76 + dev * 0.0072) * (1 + primarySlotBonus) * devastationMult, 0.25, 2.25)
+  );
+  const artisanOutputMult = r2(
+    clamp((0.64 + dev * 0.0112) * (1 + artisanSlotBonus) * devastationMult * dilapidationPenalty, 0.25, 2.45)
+  );
+  const tradeVolumeMult = r2(
+    clamp((0.74 + dev * 0.0092) * (1 + tradeSlotBonus) * devastationMult * dilapidationPenalty, 0.25, 2.35)
+  );
+  const unrestTaxDrag = (burg.unrest || 0) >= 60 ? 0.82 : (burg.unrest || 0) >= 35 ? 0.92 : 1.0;
+  const taxEfficiencyMult = r2(
+    clamp((0.80 + devCurve * 0.22) * (1 + taxSlotBonus) * devastationMult * dilapidationPenalty * unrestTaxDrag, 0.25, 2.05)
+  );
+  const carryingCapMult = r2(
+    clamp((0.80 + (dev / 100) * 0.68) * (1 - devastation * 0.0045), 0.45, 1.65)
+  );
+  const foodReserveBufferMult = r2(1 + Math.min(0.65, foodBufferLevels * 0.11));
+
+  // Urban consumption deepens with development: mature cities pull crafted & luxury imports from hinterlands
+  const refinedDemandMult = r2(clamp(0.74 + dev * 0.0092, 0.75, 1.75));
+  const luxuryDemandMult = r2(clamp(0.58 + Math.max(0, dev - 12) * 0.0145, 0.58, 1.95));
+
+  // Annual Development Growth Breakdown (economy-coupled!)
+  const mineSummary = getBurgMiningSummary(burg);
+  const baseCivic = 0.10;
+  const infrastructure = r2(maint.devGrowthYr * 1.12);
+  const mining = r2(mineSummary.devGrowthBonusYr);
+
+  const bMarket = world?.economy?.burgMarkets?.[burg.id];
+  const marketVol = bMarket?.totalMarketVolume ?? 0;
+  const routeCount = burg.connectedRouteCount || 0;
+  const conn = burg.tradeConnectivity || 1.0;
+  const tradeProsperity = r2(
+    clamp(
+      (routeCount * 0.045 + Math.max(0, conn - 1.0) * 0.22 + Math.min(0.24, Math.log10(Math.max(10, marketVol + 10)) * 0.055)) *
+        Math.min(1.35, tradeVolumeMult),
+      0,
+      0.52
+    )
+  );
+
+  // Prosperity & Food Security tailwind (high SoL + food security + liquid municipal coffer)
+  const avgSoL = burg.standardOfLiving ?? 1.0;
+  const defaultFloat = Math.max(120, Math.round(dev * 8 + (burg.population || 3000) * 0.018));
+  const coffer = bMarket?.treasury ?? burg.treasury ?? defaultFloat;
+  let prosperityAndFood = 0;
+  if (!burg.isStarving && burg.foodSecurity !== 'FAMINE') {
+    if (burg.foodSecurity === 'SECURE' || !burg.foodSecurity) prosperityAndFood += 0.08;
+    if (avgSoL >= 1.05) prosperityAndFood += Math.min(0.18, ((avgSoL - 1.0) / 0.8) * 0.22);
+    if (coffer >= defaultFloat * 0.85) prosperityAndFood += 0.08;
+  }
+  prosperityAndFood = r2(prosperityAndFood);
+
+  // Regional / Trade-Route Development Diffusion (prosperous neighbors uplift nearby towns)
+  let regionalDiffusion = 0;
+  if (world?.burgs && world.burgs.length > 1) {
+    let bestNeighborDev = dev;
+    // Check direct trade route partners first, then same-county burgs
+    const routePartnerIds = new Set<string>();
+    if (world.tradeNetwork?.routes) {
+      for (const rt of world.tradeNetwork.routes) {
+        if (rt.fromBurgId === burg.id) routePartnerIds.add(rt.toBurgId);
+        else if (rt.toBurgId === burg.id) routePartnerIds.add(rt.fromBurgId);
+      }
+    }
+    for (const other of world.burgs) {
+      if (other.id === burg.id) continue;
+      if (other.countyId === burg.countyId || routePartnerIds.has(other.id)) {
+        const otherDev = other.developmentLevel ?? 20;
+        if (otherDev > bestNeighborDev) bestNeighborDev = otherDev;
+      }
+    }
+    const devGap = bestNeighborDev - dev;
+    if (devGap >= 4) {
+      regionalDiffusion = r2(clamp(devGap * 0.011, 0, 0.30));
+    }
+  }
+
+  const postWarBoom = (burg.postWarRecoveryYears || 0) > 0 ? 0.38 : 0;
+
+  // Fiscal / Tax Policy & Realm Bankruptcy feedback
+  let taxPolicyDelta = 0;
+  const realm = world?.realms?.find((r) => r.id === burg.stateId);
+  if (realm?.budget) {
+    const tp = realm.budget.taxPolicy;
+    if (tp === 'Low') taxPolicyDelta += 0.12;
+    else if (tp === 'High') taxPolicyDelta -= 0.18;
+    else if (tp === 'Extortionate') taxPolicyDelta -= 0.42;
+    if ((realm.budget.bankruptcyUntilYear || 0) > (world?.currentYear || 0)) {
+      taxPolicyDelta -= 0.28;
+    }
+  }
+  taxPolicyDelta = r2(taxPolicyDelta);
+
+  // Unrest, Plague & Famine Drag
+  let unrestAndPlagueDrag = 0;
+  const unrest = burg.unrest || 0;
+  if (unrest >= 35) {
+    unrestAndPlagueDrag -= Math.min(0.45, ((unrest - 30) / 70) * 0.48);
+  }
+  const hasPlague = Boolean(
+    world?.epidemics?.some((e) => e.infectedProvinceIds?.includes(burg.countyId))
+  );
+  if (hasPlague) unrestAndPlagueDrag -= 0.55;
+  if (burg.isStarving || burg.foodSecurity === 'FAMINE') unrestAndPlagueDrag -= 0.42;
+  unrestAndPlagueDrag = r2(unrestAndPlagueDrag);
+
+  const isUnderSiege = Boolean(
+    world?.activeSieges?.some((s) => s.holdingId === burg.id || s.holdingId === `holding_${burg.id}`)
+  );
+
+  // Devastation & Dilapidation Drags
+  const devastationDrag = r2(
+    isUnderSiege
+      ? -0.65
+      : devastation >= 55
+      ? -0.28
+      : devastation > 0
+      ? -Math.min(0.22, (devastation / 100) * 0.4)
+      : 0
+  );
+  const dilapidationDrag = r2(-Math.min(0.40, maint.dilapidatedCount * 0.08));
+
+  // Over-capacity congestion drag
+  const pop = burg.population < 50 ? Math.round(burg.population * 1000) : (burg.population || 2500);
+  const cap = burg.carryingCapacity || Math.max(2000, pop * 1.25);
+  const overcapacityDrag = pop > cap * 1.08 ? r2(-Math.min(0.24, ((pop / Math.max(1, cap)) - 1.05) * 0.6)) : 0;
+
+  // Soft-cap throttling (encourages organic tier promotion rather than infinite village dev)
+  const softCapExcess = dev - bp.devSoftCap;
+  const softCapFactor = softCapExcess <= 0 ? 1.0 : softCapExcess <= 14 ? 0.38 : 0.18;
+
+  const grossPositive =
+    baseCivic +
+    infrastructure +
+    mining +
+    tradeProsperity +
+    prosperityAndFood +
+    regionalDiffusion +
+    postWarBoom +
+    Math.max(0, taxPolicyDelta);
+
+  const devSuppression = isUnderSiege ? 0 : Math.max(0.15, 1 - Math.min(0.85, devastation / 48));
+  const scaledPositive =
+    (burg.isStarving || burg.foodSecurity === 'FAMINE' || isUnderSiege ? 0 : grossPositive * devSuppression) *
+    softCapFactor;
+  const totalDrags =
+    Math.min(0, taxPolicyDelta) +
+    unrestAndPlagueDrag +
+    devastationDrag +
+    dilapidationDrag +
+    overcapacityDrag;
+
+  const annualRate = r2(clamp(scaledPositive + totalDrags, -1.5, 3.2));
+
+  return {
+    developmentLevel: dev,
+    devSoftCap: bp.devSoftCap,
+    tierNum: bp.tierNum,
+    devastation,
+    devastationMult: r2(devastationMult),
+    dilapidationPenalty: r2(dilapidationPenalty),
+    primaryOutputMult,
+    artisanOutputMult,
+    tradeVolumeMult,
+    taxEfficiencyMult,
+    carryingCapMult,
+    foodReserveBufferMult,
+    refinedDemandMult,
+    luxuryDemandMult,
+    maintenance: maint,
+    devGrowth: {
+      baseCivic,
+      infrastructure,
+      mining,
+      tradeProsperity,
+      prosperityAndFood,
+      regionalDiffusion,
+      postWarBoom,
+      taxPolicyDelta,
+      unrestAndPlagueDrag,
+      devastationDrag,
+      dilapidationDrag,
+      overcapacityDrag,
+      softCapFactor,
+      annualRate,
+    },
+  };
+}
+
+/**
+ * Keeps county.development synchronized with its constituent settlements
+ * (weighted toward the county seat so urban capitals anchor county prosperity).
+ */
+export function syncCountyDevelopmentFromBurgs(world: WorldState, targetCountyId?: string): void {
+  if (!world.counties || world.counties.length === 0 || !world.burgs) return;
+  const burgsByCounty = new Map<string, Burg[]>();
+  for (const b of world.burgs) {
+    if (!b.countyId) continue;
+    if (targetCountyId && b.countyId !== targetCountyId) continue;
+    let list = burgsByCounty.get(b.countyId);
+    if (!list) {
+      list = [];
+      burgsByCounty.set(b.countyId, list);
+    }
+    list.push(b);
+  }
+
+  for (const ct of world.counties) {
+    if (targetCountyId && ct.id !== targetCountyId) continue;
+    const cBurgs = burgsByCounty.get(ct.id);
+    if (!cBurgs || cBurgs.length === 0) continue;
+    let weightedSum = 0;
+    let totalWeight = 0;
+    for (const b of cBurgs) {
+      const w = b.id === ct.capitalBurgId || b.isCapital ? 1.5 : 1.0;
+      weightedSum += (b.developmentLevel ?? 20) * w;
+      totalWeight += w;
+    }
+    if (totalWeight > 0) {
+      ct.development = Math.max(1, Math.min(100, Math.round((weightedSum / totalWeight) * 10) / 10));
+    }
+  }
+}
+
+export function estimateBuildingConstructionMonths(
+  slotDef: BespokeBuildingSlot,
+  nextLevelNum: number,
+  burg: Burg,
+  world?: WorldState
+): number {
+  const isWonder =
+    slotDef.category === 'wonder' ||
+    /wonder|monument|cathedral|grand_palace|citadel/i.test(slotDef.id);
+  let baseMonths = 8;
+  if (isWonder) {
+    // Grand Projects & Monuments take realistic medieval timelines: 4 to 12 years
+    const wonderByLvl: Record<number, number> = { 1: 48, 2: 72, 3: 108, 4: 144 };
+    baseMonths = wonderByLvl[nextLevelNum] || Math.min(180, 48 + (nextLevelNum - 1) * 32);
+  } else {
+    const levelBase: Record<number, number> = { 1: 7, 2: 14, 3: 24, 4: 40 };
+    baseMonths = levelBase[nextLevelNum] || 12 + nextLevelNum * 12;
+    if (slotDef.category === 'military' || slotDef.category === 'maritime') {
+      baseMonths = Math.round(baseMonths * 1.25);
+    } else if (slotDef.category === 'ecclesiastical') {
+      baseMonths = Math.round(baseMonths * 1.35);
+    }
+  }
+  const dev = burg.developmentLevel ?? 15;
+  const devSpeedMult = dev >= 60 ? 0.85 : dev >= 35 ? 0.92 : 1.05;
+  const devastationSlowMult =
+    (burg.devastation || 0) >= 40 ? 1.35 : (burg.devastation || 0) >= 20 ? 1.15 : 1.0;
+  const market = world?.economy?.burgMarkets?.[burg.id];
+  const hasMasonMaterials =
+    (market?.markets?.Stone?.stockpile || 0) >= 15 &&
+    (market?.markets?.['Bricks & Mortar']?.stockpile || 0) >= 8;
+  const matBonus = hasMasonMaterials ? 0.9 : 1.0;
+  const minMonths = isWonder ? 48 : 4;
+  return Math.max(minMonths, Math.round(baseMonths * devSpeedMult * devastationSlowMult * matBonus));
+}
+
 export function constructOrUpgradeBespokeSlot(
   burgId: string,
   slotId: string,
   world: WorldState,
   payerMode: 'sovereign' | 'personal' = 'sovereign'
-): { success: boolean; message: string; goldSpent?: number } {
+): {
+  success: boolean;
+  message: string;
+  goldSpent?: number;
+  queued?: boolean;
+  monthsRequired?: number;
+  project?: ConstructionProject;
+} {
   const burg = world.burgs?.find((b) => b.id === burgId);
   if (!burg) return { success: false, message: 'Settlement not found.' };
 
@@ -2753,6 +3195,16 @@ export function constructOrUpgradeBespokeSlot(
     return {
       success: false,
       message: `${nextDef.name} requires Development Level ${nextDef.minDev} (current: Dev ${dev}).`,
+    };
+  }
+  const existingQueue = burg.constructionQueue || [];
+  const activeSameSlot = existingQueue.find(
+    (p) => (p.kind === 'building' || p.kind === 'grand_project') && p.slotId === slotId
+  );
+  if (activeSameSlot) {
+    return {
+      success: false,
+      message: `${activeSameSlot.name} is already under construction in ${burg.name} (${activeSameSlot.monthsRemaining} mo remaining).`,
     };
   }
 
@@ -2808,11 +3260,10 @@ export function constructOrUpgradeBespokeSlot(
 
     if (fromCrown > 0) {
       if (realm) {
-        realm.treasury = Math.round((crownGold - fromCrown) * 10) / 10;
-        if (realm.budget?.lastReport) {
-          realm.budget.lastReport.buildingSubsidies =
-            Math.round(((realm.budget.lastReport.buildingSubsidies || 0) + fromCrown) * 10) / 10;
-        }
+        const nextT = Math.round((crownGold - fromCrown) * 10) / 10;
+        const actualPaid = Math.round((crownGold - nextT) * 10) / 10;
+        realm.treasury = nextT;
+        if (actualPaid > 0) recordRealmBudgetExtra(realm, world, 'buildingSubsidies', actualPaid);
       } else if (owner) {
         owner.treasury = Math.round((Math.max(0, owner.treasury || 0) - fromCrown) * 10) / 10;
       }
@@ -2827,48 +3278,286 @@ export function constructOrUpgradeBespokeSlot(
     }
   }
 
-  // Apply upgrade & recirculate into local artisan/smallfolk wages
-  slots[slotId] = { level: nextLevelNum, dilapidated: false, monthsUnmaintained: 0 };
-  burg.buildingSlots = slots;
-  const legacyId = `${slotId}_l${nextLevelNum}`;
-  burg.buildings = Array.from(new Set([...(burg.buildings || []), legacyId]));
+  // Compute realistic construction timeline (never instantaneous; grand projects take 4–12 years)
+  const isWonder =
+    slotDef.category === 'wonder' ||
+    /wonder|monument|cathedral|grand_palace|citadel/i.test(slotDef.id);
+  const totalMonths = estimateBuildingConstructionMonths(slotDef, nextLevelNum, burg, world);
+  const curDevExact = burg.developmentLevel ?? 15;
+  const softCapScale = curDevExact >= bp.devSoftCap ? 0.45 : 1.0;
+  const devGain = Math.round((0.75 + nextLevelNum * 0.35) * softCapScale * 10) / 10;
+  const slotRoles = SLOT_ECONOMIC_ROLES[slotId] || [];
+  const curYear = world.currentYear || 1000;
+  const curMonth = ((Math.max(1, world.month || 1) - 1) % 12) + 1;
+  const estimatedEndYear = curYear + Math.floor((curMonth - 1 + Math.ceil(totalMonths)) / 12);
 
-  // Sync immediate capacity & unrest gains
-  if (nextDef.carryingCapBonus) {
-    burg.carryingCapacity = Math.round((burg.carryingCapacity || 8000) + nextDef.carryingCapBonus * 0.45);
-  }
-  if (nextDef.unrestDelta) {
-    burg.unrest = Math.max(0, Math.min(100, (burg.unrest || 10) + Math.round(nextDef.unrestDelta * 0.4)));
-  }
+  const project: ConstructionProject = {
+    id: nextDeterministicId(world, `proj_${burg.id}_${slotId}`),
+    burgId: burg.id,
+    kind: isWonder ? 'grand_project' : 'building',
+    name: nextDef.name,
+    slotId,
+    targetLevel: nextLevelNum,
+    category: slotDef.category,
+    totalMonths,
+    monthsRemaining: totalMonths,
+    progressPct: 0,
+    startedYear: curYear,
+    startedMonth: curMonth,
+    estimatedEndYear,
+    totalGoldCost,
+    devGain,
+    carryingCapBonus: nextDef.carryingCapBonus,
+    garrisonBonus: nextDef.garrisonBonus,
+    unrestDelta: nextDef.unrestDelta,
+    isTradeRole: slotRoles.includes('trade'),
+    isWonder,
+    payerMode,
+    fundedByActorId: owner?.id,
+    fundedByRealmId: burg.stateId,
+  };
+  if (!burg.constructionQueue) burg.constructionQueue = [];
+  burg.constructionQueue.push(project);
 
-  // Recirculate 15% of build spend back to municipal market coffer (artisans/masons wage circulation)
-  const localRecirc = Math.round(totalGoldCost * 0.15 * 10) / 10;
+  // Recirculate 58% of funded spend back into local quarry, mason, and smith wages
+  const localRecirc = Math.round(totalGoldCost * 0.58 * 10) / 10;
   const nextTreasuryAfterRecirc = Math.round(((burg.treasury || 0) + localRecirc) * 10) / 10;
   burg.treasury = nextTreasuryAfterRecirc;
   if (market) market.treasury = nextTreasuryAfterRecirc;
   if (burg.economicLedger) {
     burg.economicLedger.cofferBalance = Math.round(burg.treasury);
-    burg.economicLedger.localWageInjection = Math.round(((burg.economicLedger.localWageInjection || 0) + totalGoldCost * 0.8) * 10) / 10;
+    burg.economicLedger.localWageInjection =
+      Math.round(((burg.economicLedger.localWageInjection || 0) + totalGoldCost * 0.8) * 10) / 10;
   }
 
-  // Log notable completions (Level 3+ or Wonder)
-  if (nextLevelNum >= 3 || slotDef.category === 'wonder') {
-    world.history?.unshift({
-      id: `hist_build_${burg.id}_${slotId}_${Date.now()}`,
-      year: world.currentYear || 1000,
-      title: `${nextDef.name} Completed in ${burg.name}`,
+  // Log groundbreaking for grand projects / wonders and Level 3+ developments (scoped to player's realm & royal/selected house)
+  if (
+    (nextLevelNum >= 3 || isWonder) &&
+    shouldReportScopedEvent(world, {
+      realmId: burg.stateId,
+      primaryActorId: owner?.id,
+      allowNoActorIfSelectedRealm: isWonder,
+    })
+  ) {
+    if (!world.history) world.history = [];
+    world.history.push({
+      id: nextDeterministicId(world, `hist_build_start_${burg.id}_${slotId}`),
+      year: curYear,
+      title: isWonder
+        ? `Grand Project Begun: ${nextDef.name} in ${burg.name}`
+        : `Construction Begun: ${nextDef.name} in ${burg.name}`,
       category: 'Diplomacy',
-      description: `${owner?.name || 'The municipal council'} completed ${nextDef.name} (${slotDef.name} Lvl ${nextLevelNum}) in ${burg.name} at a cost of ${totalGoldCost}g.`,
+      description: `${owner?.name || 'The municipal council'} broke ground on ${nextDef.name} (${slotDef.name} Lvl ${nextLevelNum}) in ${burg.name} for ${totalGoldCost}g. Expected completion: ca. ${estimatedEndYear} AC (${(totalMonths / 12).toFixed(1)} years).`,
       primaryActorId: owner?.id,
       realmId: burg.stateId,
     });
   }
 
+  const durationLabel =
+    totalMonths >= 24 ? `${(totalMonths / 12).toFixed(1)} yrs` : `${totalMonths} mo`;
   return {
     success: true,
+    queued: true,
+    monthsRequired: totalMonths,
+    project,
     goldSpent: totalGoldCost,
-    message: `Constructed ${nextDef.name} (Lvl ${nextLevelNum}) in ${burg.name} for ${totalGoldCost}g${importSurcharge > 0 ? ` (incl. ${importSurcharge}g import surcharge)` : ''}.`,
+    message: `Broke ground on ${nextDef.name} (Lvl ${nextLevelNum}) in ${burg.name} for ${totalGoldCost}g — est. ${durationLabel} (ready ca. ${estimatedEndYear} AC${importSurcharge > 0 ? `, incl. ${importSurcharge}g import surcharge` : ''}).`,
   };
+}
+
+function finalizeBuildingProject(burg: Burg, proj: ConstructionProject, world: WorldState): void {
+  if (!proj.slotId || !proj.targetLevel) return;
+  const slots = ensureBurgBuildingSlots(burg);
+  const bp = getSettlementBlueprint(burg.type);
+  const slotDef = bp.slots.find((s) => s.id === proj.slotId);
+  const nextLevelNum = Math.max(slots[proj.slotId]?.level || 0, proj.targetLevel);
+  slots[proj.slotId] = { level: nextLevelNum, dilapidated: false, monthsUnmaintained: 0 };
+  burg.buildingSlots = slots;
+  const legacyId = `${proj.slotId}_l${nextLevelNum}`;
+  burg.buildings = Array.from(new Set([...(burg.buildings || []), legacyId]));
+
+  const curDevExact = burg.developmentLevel ?? 15;
+  const devGain = proj.devGain ?? Math.round((0.75 + nextLevelNum * 0.35) * 10) / 10;
+  burg.developmentLevel = Math.min(100, Math.round((curDevExact + devGain) * 10) / 10);
+
+  if (proj.carryingCapBonus) {
+    burg.carryingCapacity = Math.round((burg.carryingCapacity || 8000) + proj.carryingCapBonus * 0.55);
+  }
+  if (proj.garrisonBonus) {
+    burg.garrisonMax = Math.round((burg.garrisonMax || 600) + proj.garrisonBonus * 0.35);
+  }
+  if (proj.unrestDelta) {
+    burg.unrest = Math.max(0, Math.min(100, (burg.unrest || 10) + Math.round(proj.unrestDelta * 0.4)));
+  }
+  if (proj.isTradeRole) {
+    burg.tradeConnectivity = Math.min(
+      3.5,
+      Math.round(((burg.tradeConnectivity || 1.0) + 0.06) * 100) / 100
+    );
+  }
+  if (burg.countyId) {
+    syncCountyDevelopmentFromBurgs(world, burg.countyId);
+  }
+  const owner = proj.fundedByActorId
+    ? world.characters?.find((c) => c.id === proj.fundedByActorId)
+    : world.characters?.find((c) => c.id === burg.ownerId && c.isAlive);
+  if (
+    (nextLevelNum >= 3 || proj.isWonder || proj.kind === 'grand_project') &&
+    shouldReportScopedEvent(world, {
+      realmId: burg.stateId,
+      primaryActorId: owner?.id,
+      allowNoActorIfSelectedRealm: Boolean(proj.isWonder || proj.kind === 'grand_project'),
+    })
+  ) {
+    const elapsedYears = Math.max(0.5, (world.currentYear || proj.startedYear) - proj.startedYear);
+    if (!world.history) world.history = [];
+    world.history.push({
+      id: nextDeterministicId(world, `hist_build_done_${burg.id}_${proj.slotId}`),
+      year: world.currentYear || 1000,
+      title: proj.isWonder
+        ? `Grand Project Completed: ${proj.name} in ${burg.name}`
+        : `${proj.name} Completed in ${burg.name}`,
+      category: 'Diplomacy',
+      description: `After ${elapsedYears.toFixed(1)} years of labor (begun ${proj.startedYear} AC), ${proj.name} (${slotDef?.name || 'Structure'} Lvl ${nextLevelNum}) stood complete in ${burg.name}, funded at ${proj.totalGoldCost}g (+${devGain} Dev).`,
+      primaryActorId: owner?.id,
+      realmId: burg.stateId,
+    });
+  }
+}
+
+export function stepConstructionQueues(world: WorldState, monthsDelta: number = 1): number {
+  const stepM = Math.max(1, Math.min(12, monthsDelta));
+  const siegedBurgIds = new Set<string>();
+  for (const s of world.activeSieges || []) {
+    if (s.holdingId) siegedBurgIds.add(s.holdingId.replace(/^holding_/, ''));
+  }
+  const blockadedBurgIds = new Set<string>();
+  for (const wr of world.activeWars || []) {
+    for (const bid of wr.blockadedBurgIds || []) blockadedBurgIds.add(bid);
+  }
+
+  let completedCount = 0;
+  for (const burg of world.burgs || []) {
+    if (!burg.constructionQueue || burg.constructionQueue.length === 0) continue;
+    const underSiege = siegedBurgIds.has(burg.id);
+    const blockaded = blockadedBurgIds.has(burg.id);
+    const remaining: ConstructionProject[] = [];
+
+    for (const proj of burg.constructionQueue) {
+      // Handle conquest / change of sovereign control cleanly across all war, rebel, and secession paths
+      if (proj.fundedByRealmId && burg.stateId && proj.fundedByRealmId !== burg.stateId) {
+        const newRealm = (world.realms || []).find((r) => r.id === burg.stateId);
+        if (proj.kind === 'ship') {
+          if (!world.history) world.history = [];
+          world.history.push({
+            id: nextDeterministicId(world, `hist_ship_scuttled_${burg.id}`),
+            year: world.currentYear || 1042,
+            title: `Hull Scuttled at ${burg.name}`,
+            category: 'Battle',
+            description: `Upon the fall of ${burg.name} to ${newRealm?.name || 'new rulers'}, retreating shipwrights burned the unlaunched ${proj.name} on the slipway to deny it to the enemy.`,
+            realmId: burg.stateId,
+          });
+          continue;
+        }
+        // Buildings and Grand Projects transfer to the new sovereign with disruption setback
+        const setback = Math.min(18, Math.max(2, Math.round(proj.totalMonths * 0.2)));
+        proj.monthsRemaining = Math.min(proj.totalMonths, Math.round((proj.monthsRemaining + setback) * 10) / 10);
+        proj.progressPct = Math.max(
+          0,
+          Math.round(((proj.totalMonths - proj.monthsRemaining) / Math.max(1, proj.totalMonths)) * 100)
+        );
+        proj.fundedByRealmId = burg.stateId;
+        proj.pausedReason = 'Stalled (Change of Rule)';
+        if (proj.isWonder || proj.kind === 'grand_project') {
+          if (!world.history) world.history = [];
+          world.history.push({
+            id: nextDeterministicId(world, `hist_wonder_transfer_${burg.id}`),
+            year: world.currentYear || 1042,
+            title: `Grand Project Seized: ${proj.name}`,
+            category: 'Diplomacy',
+            description: `Control of the unfinished ${proj.name} in ${burg.name} passed to ${newRealm?.name || 'the conqueror'}, setting construction back by ${setback} months.`,
+            realmId: burg.stateId,
+          });
+        }
+        remaining.push(proj);
+        continue;
+      }
+
+      if (underSiege) {
+        proj.pausedReason = 'Paused (Under Siege)';
+        remaining.push(proj);
+        continue;
+      }
+      if ((burg.devastation || 0) >= 65 && proj.kind === 'ship') {
+        proj.pausedReason = 'Paused (Harbor Ruined)';
+        remaining.push(proj);
+        continue;
+      }
+      if (blockaded && proj.kind === 'ship') {
+        proj.pausedReason = 'Paused (Port Blockaded)';
+        remaining.push(proj);
+        continue;
+      }
+      proj.pausedReason = undefined;
+      const effectiveProgress =
+        (burg.devastation || 0) >= 45 ? stepM * 0.7 : blockaded ? stepM * 0.8 : stepM;
+      proj.monthsRemaining = Math.max(0, Math.round((proj.monthsRemaining - effectiveProgress) * 10) / 10);
+      proj.progressPct = Math.min(
+        100,
+        Math.round(((proj.totalMonths - proj.monthsRemaining) / Math.max(1, proj.totalMonths)) * 100)
+      );
+
+      if (proj.monthsRemaining > 0) {
+        remaining.push(proj);
+        continue;
+      }
+
+      completedCount += 1;
+      if (proj.kind === 'building' || proj.kind === 'grand_project') {
+        finalizeBuildingProject(burg, proj, world);
+      } else if (proj.kind === 'ship' && proj.shipClass && proj.shipCount) {
+        const fleet = addShipsToRealmPort(
+          world,
+          proj.fundedByRealmId || burg.stateId,
+          burg,
+          proj.shipClass,
+          proj.shipCount
+        );
+        if (
+          shouldReportScopedEvent(world, {
+            realmId: proj.fundedByRealmId || burg.stateId,
+            primaryActorId: proj.fundedByActorId || burg.ownerId,
+            allowNoActorIfSelectedRealm: true,
+          })
+        ) {
+          if (!world.history) world.history = [];
+          world.history.push({
+            id: nextDeterministicId(world, `hist_ship_launch_${burg.id}`),
+            year: world.currentYear || 1042,
+            title: `Warship Launched: ${proj.name} at ${burg.name}`,
+            category: 'Diplomacy',
+            description: `${burg.name}'s shipwrights launched ${proj.name} into service with ${fleet.name} (begun ${proj.startedYear} AC, ${proj.totalGoldCost}g).`,
+            realmId: proj.fundedByRealmId || burg.stateId,
+          });
+        }
+      } else if (proj.kind === 'rebuild') {
+        const slots = ensureBurgBuildingSlots(burg);
+        burg.devastation = 0;
+        burg.postWarRecoveryYears = 3;
+        burg.unrest = Math.max(0, (burg.unrest || 10) - 12);
+        for (const s of Object.values(slots)) {
+          if (s.dilapidated) {
+            s.dilapidated = false;
+            s.monthsUnmaintained = 0;
+          }
+        }
+        if (burg.countyId) syncCountyDevelopmentFromBurgs(world, burg.countyId);
+      }
+    }
+
+    burg.constructionQueue = remaining;
+  }
+  return completedCount;
 }
 
 // ============================================================================
@@ -2890,23 +3579,23 @@ export function applyWarDevastationToBurg(
 
   switch (eventType) {
     case 'raid':
-      devAdd = 10 + Math.round(Math.random() * 12);
-      devLoss = Number((1.5 + Math.random() * 2.0).toFixed(1));
-      dilapidateCount = Math.random() < 0.25 ? 1 : 0;
+      devAdd = 10 + Math.round(worldRand(world, 'war_devastation', burg.id, 'raid_add') * 12);
+      devLoss = Number((1.5 + worldRand(world, 'war_devastation', burg.id, 'raid_loss') * 2.0).toFixed(1));
+      dilapidateCount = worldRand(world, 'war_devastation', burg.id, 'raid_dilap') < 0.25 ? 1 : 0;
       break;
     case 'siege_month':
-      devAdd = 4 + Math.round(Math.random() * 4);
-      devLoss = Number((0.4 + Math.random() * 0.5).toFixed(1));
+      devAdd = 4 + Math.round(worldRand(world, 'war_devastation', burg.id, 'siege_mo_add') * 4);
+      devLoss = Number((0.4 + worldRand(world, 'war_devastation', burg.id, 'siege_mo_loss') * 0.5).toFixed(1));
       break;
     case 'siege_fall':
-      devAdd = 25 + Math.round(Math.random() * 20);
-      devLoss = Number((5.0 + Math.random() * 5.0).toFixed(1));
-      dilapidateCount = 1 + Math.floor(Math.random() * 3); // 1 to 3 slots damaged
+      devAdd = 25 + Math.round(worldRand(world, 'war_devastation', burg.id, 'siege_fall_add') * 20);
+      devLoss = Number((5.0 + worldRand(world, 'war_devastation', burg.id, 'siege_fall_loss') * 5.0).toFixed(1));
+      dilapidateCount = 1 + Math.floor(worldRand(world, 'war_devastation', burg.id, 'siege_fall_dilap') * 3); // 1 to 3 slots damaged
       chanceDropLevel = 0.15;
       break;
     case 'field_battle':
-      devAdd = 8 + Math.round(Math.random() * 8);
-      devLoss = Number((1.0 + Math.random() * 1.5).toFixed(1));
+      devAdd = 8 + Math.round(worldRand(world, 'war_devastation', burg.id, 'battle_add') * 8);
+      devLoss = Number((1.0 + worldRand(world, 'war_devastation', burg.id, 'battle_loss') * 1.5).toFixed(1));
       break;
     case 'occupation_year':
       devAdd = 6;
@@ -2917,24 +3606,50 @@ export function applyWarDevastationToBurg(
   burg.devastation = Math.min(100, Math.round(((burg.devastation || 0) + devAdd) * 10) / 10);
   burg.developmentLevel = Math.max(1, Math.round(((burg.developmentLevel || 15) - devLoss) * 10) / 10);
   burg.promotionStreakYears = 0; // War immediately breaks the multi-decade peace streak
-
-  // Sync county development downwards slightly if county capital
-  if (world?.counties && burg.countyId) {
-    const ct = world.counties.find((c) => c.id === burg.countyId);
-    if (ct && ct.capitalBurgId === burg.id) {
-      ct.development = Math.max(1, Math.round((ct.development - devLoss * 0.65) * 10) / 10);
+  if (world && devAdd >= 10) {
+    let refugeeNote = '';
+    const displaced = Math.min(Math.max(0, (burg.population || 600) - 300), Math.round((burg.population || 600) * Math.min(0.14, devAdd * 0.004)));
+    const destBurg = (world.burgs || [])
+      .filter((ob) => ob.id !== burg.id && (ob.devastation || 0) < 20)
+      .sort((a, b) => (a.devastation || 0) - (b.devastation || 0))[0];
+    if (displaced >= 50 && destBurg) {
+      burg.population = Math.max(300, (burg.population || 600) - displaced);
+      destBurg.population = (destBurg.population || 1000) + displaced;
+      refugeeNote = ` Approximately ${displaced.toLocaleString()} displaced refugees fled toward ${destBurg.name}.`;
     }
+    if (!world.history) world.history = [];
+    world.history.push({
+      id: nextDeterministicId(world, 'hist_dev_evt'),
+      year: world.currentYear || 1042,
+      title: `Severe Ruin at ${burg.name}`,
+      category: 'War & Conquest',
+      description: `Hostilities and structural damage raised devastation in ${burg.name} to ${Math.round(burg.devastation)}%.${refugeeNote}`,
+      realmId: burg.stateId,
+      rootCauseTag: 'coercion',
+      tags: ['devastation', 'siege', ...(refugeeNote ? ['refugees', 'demography'] : [])],
+    });
+  }
+
+  // Sync county development downwards accurately
+  if (world && burg.countyId) {
+    syncCountyDevelopmentFromBurgs(world, burg.countyId);
   }
 
   const dilapidatedSlotNames: string[] = [];
   if (dilapidateCount > 0) {
     const builtIds = Object.keys(slots).filter((id) => (slots[id]?.level || 0) > 0 && !slots[id]?.dilapidated);
     for (let i = 0; i < Math.min(dilapidateCount, builtIds.length); i++) {
-      const pickIdx = Math.floor(Math.random() * builtIds.length);
+      const pickIdx = Math.floor(
+        worldRand(world, 'war_devastation', burg.id, `pick:${eventType}:${i}`) * builtIds.length
+      );
       const pickedId = builtIds.splice(pickIdx, 1)[0];
       if (!pickedId) continue;
       slots[pickedId].dilapidated = true;
-      if (chanceDropLevel > 0 && slots[pickedId].level > 1 && Math.random() < chanceDropLevel) {
+      if (
+        chanceDropLevel > 0 &&
+        slots[pickedId].level > 1 &&
+        worldRand(world, 'war_devastation', burg.id, `drop:${eventType}:${pickedId}`) < chanceDropLevel
+      ) {
         slots[pickedId].level -= 1;
       }
       const def = bp.slots.find((s) => s.id === pickedId);
@@ -3014,6 +3729,56 @@ export function calculateRebuildCost(
   };
 }
 
+export function repairDilapidatedSlot(
+  burgId: string,
+  slotId: string,
+  world: WorldState,
+  payerMode: 'sovereign' | 'personal' = 'sovereign'
+): { success: boolean; message: string; goldSpent?: number } {
+  const burg = world.burgs?.find((b) => b.id === burgId);
+  if (!burg) return { success: false, message: 'Settlement not found.' };
+  const bp = getSettlementBlueprint(burg.type);
+  const slotDef = bp.slots.find((s) => s.id === slotId);
+  const st = ensureBurgBuildingSlots(burg)[slotId];
+  if (!slotDef || !st || st.level <= 0 || !st.dilapidated) {
+    return { success: false, message: 'No dilapidated structure to repair.' };
+  }
+  const lvlDef = slotDef.levels.find((l) => l.level === st.level) || slotDef.levels[0];
+  const repairCost = Math.max(15, Math.round((lvlDef?.goldCost || 120) * 0.35));
+  const owner = world.characters?.find((c) => c.id === burg.ownerId && c.isAlive);
+  const realm = world.realms?.find((r) => r.id === burg.stateId);
+  const market = world.economy?.burgMarkets?.[burg.id];
+
+  if (payerMode === 'personal') {
+    if (!owner || (owner.treasury || 0) < repairCost) {
+      return { success: false, message: `Requires ${repairCost}g in personal treasury.` };
+    }
+    owner.treasury = Math.round(((owner.treasury || 0) - repairCost) * 10) / 10;
+  } else {
+    const rawCoffer = Math.max(0, market?.treasury ?? burg.treasury ?? 0);
+    const spendable = Math.max(0, rawCoffer - (market?.workingCapitalFloat ?? 0) * 0.4);
+    const crown = Math.max(0, realm?.treasury ?? owner?.treasury ?? 0);
+    if (spendable + crown < repairCost) {
+      return { success: false, message: `Requires ${repairCost}g to repair ${lvlDef?.name || slotDef.name}.` };
+    }
+    const fromCoffer = Math.min(spendable, repairCost);
+    const fromCrown = repairCost - fromCoffer;
+    burg.treasury = Math.round((rawCoffer - fromCoffer) * 10) / 10;
+    if (market) market.treasury = burg.treasury;
+    if (fromCrown > 0 && realm) {
+      realm.treasury = Math.round((crown - fromCrown) * 10) / 10;
+      recordRealmBudgetExtra(realm, world, 'buildingSubsidies', fromCrown);
+    }
+  }
+  st.dilapidated = false;
+  st.monthsUnmaintained = 0;
+  return {
+    success: true,
+    goldSpent: repairCost,
+    message: `Repaired ${lvlDef?.name || slotDef.name} in ${burg.name} (${repairCost}g).`,
+  };
+}
+
 export function executeBurgRebuild(
   burgId: string,
   fraction: number,
@@ -3049,11 +3814,10 @@ export function executeBurgRebuild(
   if (market) market.treasury = nextTreasury;
   if (fromCrown > 0) {
     if (realm) {
-      realm.treasury = Math.round((crownGold - fromCrown) * 10) / 10;
-      if (realm.budget?.lastReport) {
-        realm.budget.lastReport.buildingSubsidies =
-          Math.round(((realm.budget.lastReport.buildingSubsidies || 0) + fromCrown) * 10) / 10;
-      }
+      const nextT = Math.round((crownGold - fromCrown) * 10) / 10;
+      const actualPaid = Math.round((crownGold - nextT) * 10) / 10;
+      realm.treasury = nextT;
+      if (actualPaid > 0) recordRealmBudgetExtra(realm, world, 'buildingSubsidies', actualPaid);
     } else if (owner) {
       owner.treasury = Math.round((Math.max(0, owner.treasury || 0) - fromCrown) * 10) / 10;
     }
@@ -3070,9 +3834,49 @@ export function executeBurgRebuild(
     }
   }
 
-  // Reduce devastation & repair dilapidated slots
+  // Major full rebuilds of heavily devastated cities take realistic multi-month queues
   const slots = ensureBurgBuildingSlots(burg);
   const isFull = fraction >= 0.99;
+  const preDev = burg.devastation || 0;
+  const existingRebuild = (burg.constructionQueue || []).find((p) => p.kind === 'rebuild');
+
+  if (isFull && preDev >= 25 && !existingRebuild) {
+    const totalMonths = Math.max(6, Math.min(36, Math.round(preDev / 3.5)));
+    const curYear = world.currentYear || 1042;
+    const curMonth = ((Math.max(1, world.month || 1) - 1) % 12) + 1;
+    const proj: ConstructionProject = {
+      id: nextDeterministicId(world, `rebuild_${burg.id}`),
+      burgId: burg.id,
+      kind: 'rebuild',
+      name: `Full Reconstruction of ${burg.name}`,
+      category: 'civic',
+      rebuildFraction: fraction,
+      totalMonths,
+      monthsRemaining: totalMonths,
+      progressPct: 0,
+      startedYear: curYear,
+      startedMonth: curMonth,
+      estimatedEndYear: curYear + Math.floor((curMonth - 1 + Math.ceil(totalMonths)) / 12),
+      totalGoldCost: totalCost,
+      fundedByRealmId: burg.stateId,
+    };
+    if (!burg.constructionQueue) burg.constructionQueue = [];
+    burg.constructionQueue.push(proj);
+    // Immediate relief: clear unrest partially & shave 10% rubble
+    burg.devastation = Math.max(0, Math.round((preDev - 10) * 10) / 10);
+    burg.unrest = Math.max(0, (burg.unrest || 10) - 4);
+    const nextPostRecirc = Math.round(((burg.treasury || 0) + totalCost * 0.15) * 10) / 10;
+    burg.treasury = nextPostRecirc;
+    if (market) market.treasury = nextPostRecirc;
+    if (burg.economicLedger) burg.economicLedger.cofferBalance = Math.round(burg.treasury);
+    return {
+      success: true,
+      goldSpent: totalCost,
+      message: `Full reconstruction begun in ${burg.name} (${totalCost}g) — est. ${totalMonths} months (ready ca. ${proj.estimatedEndYear} AC).`,
+    };
+  }
+
+  // Minor patchwork or light damage finishes immediately
   burg.devastation = isFull ? 0 : Math.max(0, Math.round(((burg.devastation || 0) - est.devastationReduction) * 10) / 10);
 
   let repairedCount = 0;
@@ -3093,7 +3897,9 @@ export function executeBurgRebuild(
   }
 
   // Recirculate 15% back to local artisan wages
-  burg.treasury = Math.round(((burg.treasury || 0) + totalCost * 0.15) * 10) / 10;
+  const nextPostRecirc = Math.round(((burg.treasury || 0) + totalCost * 0.15) * 10) / 10;
+  burg.treasury = nextPostRecirc;
+  if (market) market.treasury = nextPostRecirc;
   if (burg.economicLedger) {
     burg.economicLedger.cofferBalance = Math.round(burg.treasury);
   }
@@ -3218,43 +4024,91 @@ export function evaluateBurgPromotionStatus(burg: Burg, world: WorldState): Prom
 }
 
 /**
- * Runs annually to advance settlement development, natural devastation healing,
- * glacial multi-decade organic promotion, and urban decay demotion.
+ * Runs periodically to advance settlement development (economy-coupled),
+ * natural devastation healing, civic stability, unmaintained dilapidation,
+ * county development sync, organic promotion, and urban decay demotion.
  */
 export function advanceSettlementDevelopmentYear(world: WorldState, yearsDelta: number = 1): void {
-  const dt = Math.max(0.25, yearsDelta);
+  const dt = Math.max(1 / 12, yearsDelta);
+  const monthsElapsed = dt * 12;
+
   for (const burg of world.burgs || []) {
     const bp = getSettlementBlueprint(burg.type);
-    ensureBurgBuildingSlots(burg);
-    const maint = computeBurgBuildingMaintenance(burg);
+    const slots = ensureBurgBuildingSlots(burg);
+    const profile = computeSettlementEconomicProfile(burg, world);
+    const maint = profile.maintenance;
 
     const isUnderSiege = (world.activeSieges || []).some(
       (s) => s.holdingId === burg.id || s.holdingId === `holding_${burg.id}`
     );
 
-    // 1. Natural peacetime devastation fade (slightly faster post-war recovery, still takes years after siege)
+    // 1. Natural peacetime devastation fade (slightly faster with healthy coffers & post-war recovery)
     if (!isUnderSiege && (burg.devastation || 0) > 0) {
-      const healRate = (burg.postWarRecoveryYears || 0) > 0 ? 3.6 : 2.6;
+      const bMkt = world.economy?.burgMarkets?.[burg.id];
+      const hasFunds = (bMkt?.treasury ?? burg.treasury ?? 0) >= 80;
+      const healRate =
+        ((burg.postWarRecoveryYears || 0) > 0 ? 3.8 : 2.6) * (hasFunds ? 1.15 : 0.85);
       burg.devastation = Math.max(0, Math.round(((burg.devastation || 0) - healRate * dt) * 10) / 10);
     }
 
-    // 2. Measured organic development growth (slightly faster than before, still throttled above soft cap)
-    if (!isUnderSiege && !burg.isStarving && (burg.devastation || 0) < 40) {
-      const baseGrowth = 0.14 + maint.devGrowthYr * 1.15 + ((burg.postWarRecoveryYears || 0) > 0 ? 0.35 : 0);
-      const devastationPenalty = 1 - Math.min(0.8, (burg.devastation || 0) / 48);
-      const softCapFactor = (burg.developmentLevel || 20) >= bp.devSoftCap ? 0.35 : 1.0;
-      const deltaDev = baseGrowth * devastationPenalty * softCapFactor * dt;
-      burg.developmentLevel = Math.min(100, Math.round(((burg.developmentLevel || 20) + deltaDev) * 100) / 100);
+    // 2. Economy-coupled organic development progression (and decay under severe ruin/famine)
+    const mineSummary = getBurgMiningSummary(burg);
+    burg.mineDevBonusYr = mineSummary.devGrowthBonusYr;
+    const deltaDev = profile.devGrowth.annualRate * dt;
+    burg.developmentLevel = clamp(
+      Math.round(((burg.developmentLevel ?? 20) + deltaDev) * 100) / 100,
+      1,
+      100
+    );
+
+    // 2B. Bespoke civic/ecclesiastical infrastructure gently stabilizes unrest
+    if (maint.unrestDelta !== 0 && !isUnderSiege) {
+      const unrestShift = maint.unrestDelta * 0.28 * dt;
+      burg.unrest = clamp(Math.round(((burg.unrest || 0) + unrestShift) * 10) / 10, 0, 100);
     }
+
+    // 2C. Unmaintained infrastructure dilapidation under prolonged insolvency/ruin
+    const bMkt = world.economy?.burgMarkets?.[burg.id];
+    const coffer = bMkt?.treasury ?? burg.treasury ?? 0;
+    const isNeglected =
+      (coffer <= 8 && ((burg.devastation || 0) >= 25 || Boolean(burg.isStarving) || (burg.unrest || 0) >= 65)) ||
+      (burg.devastation || 0) >= 60;
+    const isThriving =
+      !isUnderSiege && !burg.isStarving && (burg.devastation || 0) === 0 && coffer >= 80;
+
+    if (isNeglected) {
+      const neglectCandidates = bp.slots.slice(1).filter((sd) => {
+        const st = slots[sd.id];
+        return st && st.level > 0 && !st.dilapidated;
+      });
+      if (neglectCandidates.length > 0) {
+        const target = neglectCandidates[0];
+        const st = slots[target.id];
+        st.monthsUnmaintained = (st.monthsUnmaintained || 0) + monthsElapsed;
+        if (st.monthsUnmaintained >= 18) {
+          st.dilapidated = true;
+          st.monthsUnmaintained = 0;
+        }
+      }
+    } else if (isThriving) {
+      for (const st of Object.values(slots)) {
+        if ((st.monthsUnmaintained || 0) > 0) {
+          st.monthsUnmaintained = Math.max(0, (st.monthsUnmaintained || 0) - monthsElapsed * 2);
+        }
+      }
+    }
+
     if ((burg.postWarRecoveryYears || 0) > 0) {
       burg.postWarRecoveryYears = Math.max(0, (burg.postWarRecoveryYears || 0) - dt);
     }
 
-    // 3. Organic Promotion Evaluator (challenging multi-year civic & agrarian ascent, resilient to minor blips)
+    // 3. Organic Promotion Evaluator (challenging multi-year civic & agrarian ascent, accelerated by economic boom)
     const report = evaluateBurgPromotionStatus(burg, world);
     if (report.hasNextStage && report.targetType) {
       if (report.devMet && report.popMet && report.keystoneMet && report.hinterlandMet && report.peaceAndSurplusMet) {
-        burg.promotionStreakYears = Math.round(((burg.promotionStreakYears || 0) + dt) * 10) / 10;
+        const boomBoost =
+          (burg.standardOfLiving ?? 1.0) >= 1.18 && profile.tradeVolumeMult >= 1.25 ? 1.2 : 1.0;
+        burg.promotionStreakYears = Math.round(((burg.promotionStreakYears || 0) + dt * boomBoost) * 10) / 10;
         if (burg.promotionStreakYears >= report.requiredStreakYears) {
           const oldType = burg.type;
           const rule = ORGANIC_PROMOTION_PATHS.find((p) => p.fromType === oldType && p.toType === report.targetType);
@@ -3283,12 +4137,12 @@ export function advanceSettlementDevelopmentYear(world: WorldState, yearsDelta: 
             migratedSlots[nextBp.slots[0].id] = { level: 1 };
           }
           burg.buildingSlots = migratedSlots;
-          world.history?.unshift({
+          world.history?.push({
             id: `hist_promote_${burg.id}_${world.currentYear}`,
             year: world.currentYear || 1000,
             title: `${burg.name} Rises to ${burg.type}`,
             category: 'Diplomacy',
-            description: `After ${report.requiredStreakYears} years of sustained peace, agrarian surplus, and civic growth, ${burg.name} has organically evolved from a ${oldType} into a ${burg.type}!`,
+            description: `After ${report.requiredStreakYears} years of sustained peace, agrarian surplus, and civic prosperity, ${burg.name} has organically evolved from a ${oldType} into a ${burg.type}!`,
             realmId: burg.stateId,
           });
         }
@@ -3323,7 +4177,7 @@ export function advanceSettlementDevelopmentYear(world: WorldState, yearsDelta: 
           burg.tier = 'village';
         }
         burg.decayStreakYears = 0;
-        world.history?.unshift({
+        world.history?.push({
           id: `hist_demote_${burg.id}_${world.currentYear}`,
           year: world.currentYear || 1000,
           title: `Decline of ${burg.name}`,
@@ -3335,5 +4189,13 @@ export function advanceSettlementDevelopmentYear(world: WorldState, yearsDelta: 
     } else {
       burg.decayStreakYears = Math.max(0, (burg.decayStreakYears || 0) - dt);
     }
+  }
+
+  // Keep all county development scores continuously synced with constituent burgs
+  syncCountyDevelopmentFromBurgs(world);
+
+  const miningEvents = advanceMiningEconomyYear(world, dt);
+  if (miningEvents.length > 0 && world.history) {
+    world.history.push(...miningEvents);
   }
 }

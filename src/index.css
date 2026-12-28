@@ -71,11 +71,28 @@
     display: none !important;
   }
 
-  body {
+  html, body, #root {
     background: #ffffff !important;
     color: #1c1917 !important;
     font-family: 'Lora', 'Georgia', serif !important;
     line-height: 1.65 !important;
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    position: static !important;
+  }
+
+  /* Unclip fixed/flex modal shells wrapping .compendium-print-root */
+  .compendium-modal-shell {
+    position: static !important;
+    inset: auto !important;
+    display: block !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    padding: 0 !important;
+    margin: 0 !important;
   }
 
   .print-only {
@@ -84,9 +101,13 @@
 
   .compendium-print-root {
     display: block !important;
+    position: static !important;
     width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
     padding: 0 !important;
     margin: 0 !important;
+    color: #1c1917 !important;
   }
 
   .book-cover {
@@ -226,3 +247,115 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(180, 160, 120, 0.5);
 }
+
+/* Atlas Imperialis animated loading emblem (GPU-composited transform/opacity only) */
+@keyframes atlas-logo-breathe {
+  0%, 100% {
+    transform: scale(0.975);
+    opacity: 0.92;
+  }
+  50% {
+    transform: scale(1.035);
+    opacity: 1;
+  }
+}
+
+@keyframes atlas-ring-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes atlas-ring-spin-reverse {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes atlas-glow-pulse {
+  0%, 100% {
+    transform: scale(0.9);
+    opacity: 0.35;
+  }
+  50% {
+    transform: scale(1.12);
+    opacity: 0.7;
+  }
+}
+
+@keyframes atlas-progress-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+@keyframes atlas-dot-pulse {
+  0%, 80%, 100% {
+    opacity: 0.25;
+    transform: scale(0.85);
+  }
+  40% {
+    opacity: 1;
+    transform: scale(1.15);
+  }
+}
+
+.atlas-logo-breathe {
+  animation: atlas-logo-breathe 2.8s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.atlas-ring-spin {
+  animation: atlas-ring-spin 18s linear infinite;
+  will-change: transform;
+}
+
+.atlas-ring-spin-reverse {
+  animation: atlas-ring-spin-reverse 12s linear infinite;
+  will-change: transform;
+}
+
+.atlas-glow-pulse {
+  animation: atlas-glow-pulse 3.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.atlas-progress-shimmer {
+  animation: atlas-progress-shimmer 1.7s ease-in-out infinite;
+  will-change: transform;
+}
+
+.atlas-dot-1 {
+  animation: atlas-dot-pulse 1.4s ease-in-out infinite 0s;
+}
+
+.atlas-dot-2 {
+  animation: atlas-dot-pulse 1.4s ease-in-out infinite 0.2s;
+}
+
+.atlas-dot-3 {
+  animation: atlas-dot-pulse 1.4s ease-in-out infinite 0.4s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .atlas-logo-breathe,
+  .atlas-ring-spin,
+  .atlas-ring-spin-reverse,
+  .atlas-glow-pulse,
+  .atlas-progress-shimmer,
+  .atlas-dot-1,
+  .atlas-dot-2,
+  .atlas-dot-3 {
+    animation: none !important;
+  }
+}
+

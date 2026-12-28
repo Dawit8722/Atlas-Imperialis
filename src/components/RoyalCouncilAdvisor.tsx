@@ -4,6 +4,12 @@ import { MessageSquareText, Send } from 'lucide-react';
 import { isElectronDesktop } from '../utils/runtimeEnv';
 import { collectAllCharacterTraits } from '../engine/v17TraitDB';
 import { formatCharacterDisplayName, getPersonalityProfile } from '../engine/personalityEngine';
+import {
+  CouncilOffice,
+  getLocalizedCouncilTitle,
+  getRealmCouncilConfiguration,
+  isCouncilOffice,
+} from '../engine/childhoodAndCouncilEngine';
 
 interface RoyalCouncilAdvisorProps {
   world: WorldState;
@@ -18,8 +24,6 @@ interface CouncilAdvice {
   source: 'ai' | 'local';
 }
 
-const COUNCIL_OFFICE_ORDER = ['Chancellor', 'Marshal', 'Steward', 'Spymaster', 'Court Chaplain'] as const;
-
 export const RoyalCouncilAdvisor: React.FC<RoyalCouncilAdvisorProps> = ({ world, realm }) => {
   const [question, setQuestion] = useState('');
   const [isAsking, setIsAsking] = useState(false);
@@ -30,20 +34,33 @@ export const RoyalCouncilAdvisor: React.FC<RoyalCouncilAdvisorProps> = ({ world,
     world.characters.find((c) => c.id === world.monarchId) ||
     world.characters[0];
 
+  const councilConfig = useMemo(
+    () => getRealmCouncilConfiguration(realm, world),
+    [realm, world]
+  );
+
   const councilors = useMemo(() => {
     const realmCourt = (world.characters || []).filter(
       (c) => c.isAlive !== false && c.realmId === realm.id && c.id !== monarch?.id
     );
     const ordered: Character[] = [];
-    for (const office of COUNCIL_OFFICE_ORDER) {
-      const found = realmCourt.find((c) => c.role === office);
+    for (const seat of councilConfig.seats) {
+      const found = realmCourt.find((c) => c.role === seat.office);
       if (found) ordered.push(found);
     }
     if (ordered.length === 0 && realmCourt.length > 0) {
       ordered.push(realmCourt[0]);
     }
     return ordered;
-  }, [world.characters, realm.id, monarch?.id]);
+  }, [world.characters, realm.id, monarch?.id, councilConfig.seats]);
+
+  const formatAdvisorOffice = (c: Character | undefined): string => {
+    if (!c) return 'Lord Chancellor';
+    if (isCouncilOffice(c.role)) {
+      return getLocalizedCouncilTitle(c.role as CouncilOffice, realm, world);
+    }
+    return c.role;
+  };
 
   const [selectedAdvisorId, setSelectedAdvisorId] = useState<string>('');
   const activeAdvisor = useMemo(
@@ -118,10 +135,11 @@ export const RoyalCouncilAdvisor: React.FC<RoyalCouncilAdvisorProps> = ({ world,
   ): CouncilAdvice => {
     const advisor = activeAdvisor;
     const role = advisor?.role || 'Chancellor';
+    const localizedOffice = formatAdvisorOffice(advisor);
     const traits = advisor ? collectAllCharacterTraits(advisor) : [];
     const traitSet = new Set(traits.map((t) => t.toLowerCase()));
     const advisorTitle = advisor
-      ? `${role} ${formatCharacterDisplayName(advisor)}${advisorProfile ? ` — ${advisorProfile.headline}` : ''}`
+      ? `${localizedOffice} ${formatCharacterDisplayName(advisor)}${advisorProfile ? ` — ${advisorProfile.headline}` : ''}`
       : 'Lord Chancellor of the Realm';
 
     const grudgeTexts = (advisor?.grudges || []).slice(0, 3).map(
@@ -137,6 +155,22 @@ export const RoyalCouncilAdvisor: React.FC<RoyalCouncilAdvisorProps> = ({ world,
     let openingTone = '';
     if (advisor && (advisorOpinion <= -25 || (advisor.grudges || []).some((g) => g.targetId === monarch?.id))) {
       openingTone = `I give this counsel strictly out of oath, Your Grace—not fondness. `;
+    } else if (role === 'Grand Admiral') {
+      openingTone = `Command of the sea-lanes feeds both treasury and campaign, Sovereign. `;
+    } else if (role === 'Master of the Mint') {
+      openingTone = `Sound silver keeps merchants honest and foreign creditors quiet, Your Grace. `;
+    } else if (role === 'Caravan Warden') {
+      openingTone = `Safe roads and full wells turn barren leagues into royal revenue, Sovereign. `;
+    } else if (role === 'High Archivist') {
+      openingTone = `Precedent, charter, and ledger outlast every rash edict, Your Grace. `;
+    } else if (role === 'Lord Constable') {
+      openingTone = `Iron holds and clear mountain passes decide a war before the banners unfurl. `;
+    } else if (role === 'Grand Inquisitor') {
+      openingTone = `Heresy and sedition rot a crown from within if left unpurged, Sovereign. `;
+    } else if (role === 'High Almoner') {
+      openingTone = `Bread in the parish granary buys truer peace than any gallows, Your Grace. `;
+    } else if (role === 'Keeper of Rites') {
+      openingTone = `When the sacred seasons are honored, neither harvest nor oath falters. `;
     } else if (hasSadistic && role === 'Spymaster') {
       openingTone = `A sharp knife solves what parchment merely scribbles, Sire. `;
     } else if (hasGreedy && role === 'Steward') {
@@ -200,7 +234,7 @@ export const RoyalCouncilAdvisor: React.FC<RoyalCouncilAdvisorProps> = ({ world,
 
     return {
       advisorTitle,
-      verdictHeadline: `${role}'s Counsel for ${realm.name} (${world.currentYear} AC)`,
+      verdictHeadline: `${localizedOffice}'s Counsel for ${realm.name} (${world.currentYear} AC)`,
       counsel,
       actionItems,
       source: 'local',
@@ -294,7 +328,7 @@ export const RoyalCouncilAdvisor: React.FC<RoyalCouncilAdvisorProps> = ({ world,
           >
             {councilors.map((c) => (
               <option key={c.id} value={c.id}>
-                {c.role}: {formatCharacterDisplayName(c)} ({c.aiArchetype})
+                {formatAdvisorOffice(c)}: {formatCharacterDisplayName(c)} ({c.aiArchetype})
               </option>
             ))}
           </select>
@@ -323,7 +357,7 @@ export const RoyalCouncilAdvisor: React.FC<RoyalCouncilAdvisorProps> = ({ world,
           onKeyDown={(e) => e.key === 'Enter' && handleAsk()}
           placeholder={
             activeAdvisor
-              ? `Ask ${activeAdvisor.role} ${activeAdvisor.name} about treasury, plots, or war...`
+              ? `Ask ${formatAdvisorOffice(activeAdvisor)} ${activeAdvisor.name} about treasury, plots, or war...`
               : 'Ask about shortages, bills, unrest, or wars...'
           }
           className="flex-1 bg-stone-950 border border-stone-800 rounded-lg px-2.5 py-1.5 text-xs text-stone-100 placeholder-stone-500 focus:outline-none focus:border-amber-500"

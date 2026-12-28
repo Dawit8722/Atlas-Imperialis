@@ -1,6 +1,13 @@
 import { CharacterTrait, Character, CourtRole, AIArchetype, Culture, Religion, Realm, TitleTier, WorldState } from '../types/world';
 import { PRNG } from '../utils/proceduralNoise';
-import { CulturalLinguisticFamily, resolveLinguisticFamily } from './namingEngine';
+import { counterUnit } from './proceduralDepthCore';
+import {
+  CulturalLinguisticFamily,
+  DEFAULT_MAX_TWO_CONSONANT_RATIO,
+  getCulturalBurgPools,
+  resolveLinguisticFamily,
+  startsWithTwoConsonants,
+} from './namingEngine';
 
 /**
  * RealmSmith Character Trait System
@@ -504,46 +511,39 @@ export const CHARACTER_TRAITS: CharacterTrait[] = [
   // ==========================================
   // 2. EDUCATION TRAITS (Tiers 1-4, 24 Traits)
   // ==========================================
-  // Diplomacy Education
-  { id: 'amateurish_plotter', name: 'Amateurish Plotter', description: 'Struggles with court etiquette and etiquette nuances.', category: 'education', tier: 1, diplomacyMod: 2, martialMod: 0, stewardshipMod: 0, intrigueMod: 0, learningMod: 0 },
+  { id: 'amateurish_plotter', name: 'Amateurish Plotter', description: 'Struggles with court etiquette and protocol nuances.', category: 'education', tier: 1, diplomacyMod: 2, martialMod: 0, stewardshipMod: 0, intrigueMod: 0, learningMod: 0 },
   { id: 'flamboyant_trickster', name: 'Flamboyant Trickster', description: 'Entertains foreign ambassadors with witty toasts and pleasantries.', category: 'education', tier: 2, diplomacyMod: 4, martialMod: 0, stewardshipMod: 0, intrigueMod: 1, learningMod: 0 },
   { id: 'charismatic_negotiator', name: 'Charismatic Negotiator', description: 'Brokers durable peace treaties and dynastic betrothals.', category: 'education', tier: 3, diplomacyMod: 6, martialMod: 0, stewardshipMod: 1, intrigueMod: 1, learningMod: 1 },
   { id: 'grey_eminence', name: 'Grey Eminence', description: 'The grand architect of alliances whose words move entire continents.', category: 'education', tier: 4, diplomacyMod: 9, martialMod: 0, stewardshipMod: 2, intrigueMod: 2, learningMod: 2 },
 
-  // Martial Education
   { id: 'misguided_warrior', name: 'Misguided Warrior', description: 'Has swung a broadsword, but lacks tactical instinct or battle discipline.', category: 'education', tier: 1, diplomacyMod: 0, martialMod: 2, stewardshipMod: 0, intrigueMod: 0, learningMod: 0, prowessMod: 1 },
   { id: 'tough_soldier', name: 'Tough Soldier', description: 'Seasoned in castle skirmishes and brutal shieldwall clashes.', category: 'education', tier: 2, diplomacyMod: 0, martialMod: 4, stewardshipMod: 0, intrigueMod: 0, learningMod: 0, prowessMod: 2 },
   { id: 'skilled_tactician', name: 'Skilled Tactician', description: 'Coordinates flanking cavalry maneuvers and archer volleys with precision.', category: 'education', tier: 3, diplomacyMod: 0, martialMod: 6, stewardshipMod: 1, intrigueMod: 0, learningMod: 1, prowessMod: 3 },
   { id: 'brilliant_strategist', name: 'Brilliant Strategist', description: 'A legendary field marshal who wins unwinnable wars through tactical genius.', category: 'education', tier: 4, diplomacyMod: 1, martialMod: 9, stewardshipMod: 1, intrigueMod: 1, learningMod: 2, prowessMod: 4 },
 
-  // Stewardship Education
   { id: 'indulgent_wastrel', name: 'Indulgent Wastrel', description: 'Spends gold coin faster than bailiffs collect taxes.', category: 'education', tier: 1, diplomacyMod: 0, martialMod: 0, stewardshipMod: 2, intrigueMod: 0, learningMod: 0 },
   { id: 'thrifty_clerk', name: 'Thrifty Clerk', description: 'Keeps ledger entries, tax rolls, and warehouse tallies in immaculate order.', category: 'education', tier: 2, diplomacyMod: 0, martialMod: 0, stewardshipMod: 4, intrigueMod: 0, learningMod: 0 },
   { id: 'fortune_builder', name: 'Fortune Builder', description: 'Expands guild trade hubs, silver mints, and toll bridges.', category: 'education', tier: 3, diplomacyMod: 1, martialMod: 0, stewardshipMod: 6, intrigueMod: 1, learningMod: 1 },
   { id: 'midas_touched', name: 'Midas Touched', description: 'Turns barren provinces into overflowing treasuries through supreme financial acumen.', category: 'education', tier: 4, diplomacyMod: 2, martialMod: 1, stewardshipMod: 9, intrigueMod: 1, learningMod: 2 },
 
-  // Intrigue Education
   { id: 'intrepid_shadow', name: 'Intrepid Shadow', description: 'Understands eavesdropping and lockpicking, but leaves clumsy traces.', category: 'education', tier: 1, diplomacyMod: 0, martialMod: 0, stewardshipMod: 0, intrigueMod: 2, learningMod: 0 },
   { id: 'suspicious_flunkey', name: 'Suspicious Flunkey', description: 'Competent at inspecting ciphered letters and hiring cutthroats.', category: 'education', tier: 2, diplomacyMod: -1, martialMod: 0, stewardshipMod: 0, intrigueMod: 4, learningMod: 0 },
   { id: 'flamboyant_schemer', name: 'Flamboyant Schemer', description: 'Orchestrates complex assassinations, framed poisonings, and abductions.', category: 'education', tier: 3, diplomacyMod: 0, martialMod: 0, stewardshipMod: 1, intrigueMod: 6, learningMod: 1 },
   { id: 'elusive_shadow', name: 'Elusive Shadow', description: 'An unseen wraith who topples sovereign dynasties from pitch-black darkness.', category: 'education', tier: 4, diplomacyMod: 1, martialMod: 0, stewardshipMod: 1, intrigueMod: 9, learningMod: 2, dreadMod: 15 },
 
-  // Learning Education
   { id: 'conscientious_scribe', name: 'Conscientious Scribe', description: 'Transcribes sacred texts and ancient treaties with steady calligraphy.', category: 'education', tier: 1, diplomacyMod: 0, martialMod: 0, stewardshipMod: 0, intrigueMod: 0, learningMod: 2 },
   { id: 'insightful_thinker', name: 'Insightful Thinker', description: 'Studies theology, celestial geometry, and canonical law.', category: 'education', tier: 2, diplomacyMod: 0, martialMod: 0, stewardshipMod: 1, intrigueMod: 0, learningMod: 4 },
   { id: 'astute_intellectual', name: 'Astute Intellectual', description: 'Reforms university curriculums, legal codes, and anatomical studies.', category: 'education', tier: 3, diplomacyMod: 1, martialMod: 0, stewardshipMod: 1, intrigueMod: 1, learningMod: 6 },
   { id: 'mastermind_philosopher', name: 'Mastermind Philosopher', description: 'A towering sage whose philosophical treatises guide entire civilizations.', category: 'education', tier: 4, diplomacyMod: 2, martialMod: 1, stewardshipMod: 2, intrigueMod: 1, learningMod: 9 },
 
-  // Prowess Education (Martial Chivalry)
   { id: 'bumbling_squire', name: 'Bumbling Squire', description: 'Carries lances and polishes mail coats; still unsteady in the saddle.', category: 'education', tier: 1, diplomacyMod: 0, martialMod: 1, stewardshipMod: 0, intrigueMod: 0, learningMod: 0, prowessMod: 2 },
   { id: 'confident_knight', name: 'Confident Knight', description: 'Proven in tourney melees and judicial trials by combat.', category: 'education', tier: 2, diplomacyMod: 0, martialMod: 2, stewardshipMod: 0, intrigueMod: 0, learningMod: 0, prowessMod: 4 },
   { id: 'formidable_duelist', name: 'Formidable Duelist', description: 'A deadly swordmaster whose parries and ripostes are swift as lightning.', category: 'education', tier: 3, diplomacyMod: 0, martialMod: 3, stewardshipMod: 0, intrigueMod: 0, learningMod: 0, prowessMod: 7 },
   { id: 'legendary_blademaster', name: 'Legendary Blademaster', description: 'An invincible warrior whose steel cuts through iron plate with effortless grace.', category: 'education', tier: 4, diplomacyMod: 1, martialMod: 4, stewardshipMod: 0, intrigueMod: 0, learningMod: 1, prowessMod: 11, dreadMod: 15 },
 
   // ==========================================
-  // 3. CONGENITAL & GENETIC TRAITS (24 Traits)
+  // 3. CONGENITAL & GENETIC TRAITS (29 Traits)
   // ==========================================
-  // Intellect Tiered
   { id: 'genius', name: 'Genius', description: 'An extraordinary intellect that masters statecraft effortlessly.', category: 'congenital', diplomacyMod: 5, martialMod: 5, stewardshipMod: 5, intrigueMod: 5, learningMod: 5, prowessMod: 2 },
   { id: 'intelligent', name: 'Intelligent', description: 'Possesses a remarkably piercing mind and keen analytical memory.', category: 'congenital', diplomacyMod: 3, martialMod: 3, stewardshipMod: 3, intrigueMod: 3, learningMod: 3, prowessMod: 1 },
   { id: 'quick', name: 'Quick', description: 'Sharp-witted and rapid to perceive political opportunities.', category: 'congenital', diplomacyMod: 2, martialMod: 2, stewardshipMod: 2, intrigueMod: 2, learningMod: 2 },
@@ -551,7 +551,6 @@ export const CHARACTER_TRAITS: CharacterTrait[] = [
   { id: 'stupid', name: 'Stupid', description: 'Easily duped by sycophants and cunning spymasters.', category: 'congenital', diplomacyMod: -3, martialMod: -3, stewardshipMod: -3, intrigueMod: -3, learningMod: -3, prowessMod: -1 },
   { id: 'imbecile', name: 'Imbecile', description: 'Severely impaired judgment; unable to read royal decrees.', category: 'congenital', diplomacyMod: -5, martialMod: -5, stewardshipMod: -5, intrigueMod: -5, learningMod: -5, prowessMod: -3 },
 
-  // Beauty Tiered
   { id: 'beautiful', name: 'Beautiful', description: 'Breathtaking beauty that dazzles peers and foreign ambassadors.', category: 'congenital', diplomacyMod: 4, martialMod: 0, stewardshipMod: 0, intrigueMod: 2, learningMod: 0 },
   { id: 'handsome', name: 'Handsome', description: 'Stately and noble countenance admired across the kingdom.', category: 'congenital', diplomacyMod: 3, martialMod: 0, stewardshipMod: 0, intrigueMod: 1, learningMod: 0 },
   { id: 'comely', name: 'Comely', description: 'Pleasing features, bright eyes, and charming presence.', category: 'congenital', diplomacyMod: 2, martialMod: 0, stewardshipMod: 0, intrigueMod: 1, learningMod: 0 },
@@ -559,7 +558,6 @@ export const CHARACTER_TRAITS: CharacterTrait[] = [
   { id: 'ugly', name: 'Ugly', description: 'Unflattering visage that invites cruel snickers from young courtiers.', category: 'congenital', diplomacyMod: -2, martialMod: 0, stewardshipMod: 0, intrigueMod: 0, learningMod: 0 },
   { id: 'hideous', name: 'Hideous', description: 'Repulsive countenance that causes superstitious peasants to cross themselves.', category: 'congenital', diplomacyMod: -4, martialMod: 0, stewardshipMod: 0, intrigueMod: 1, learningMod: 0, dreadMod: 10 },
 
-  // Physique Tiered
   { id: 'herculean', name: 'Herculean', description: 'Blessed with godly physical stature, immense muscle, and stamina.', category: 'congenital', diplomacyMod: 1, martialMod: 3, stewardshipMod: 0, intrigueMod: 0, learningMod: 0, prowessMod: 8 },
   { id: 'robust', name: 'Robust', description: 'Broad-shouldered, healthy, and resilient to battlefield injury.', category: 'congenital', diplomacyMod: 0, martialMod: 2, stewardshipMod: 0, intrigueMod: 0, learningMod: 0, prowessMod: 4 },
   { id: 'hale', name: 'Hale', description: 'Stout constitution and natural vitality against sickness.', category: 'congenital', diplomacyMod: 0, martialMod: 1, stewardshipMod: 0, intrigueMod: 0, learningMod: 0, prowessMod: 2 },
@@ -567,7 +565,6 @@ export const CHARACTER_TRAITS: CharacterTrait[] = [
   { id: 'frail', name: 'Frail', description: 'Weak-boned and easily bruised by armor plates.', category: 'congenital', diplomacyMod: 0, martialMod: -2, stewardshipMod: 0, intrigueMod: 0, learningMod: 0, prowessMod: -4 },
   { id: 'feeble', name: 'Feeble', description: 'Constantly bedridden with fever and exhaustion.', category: 'congenital', diplomacyMod: -1, martialMod: -3, stewardshipMod: -1, intrigueMod: 0, learningMod: 0, prowessMod: -6 },
 
-  // Special Congenital
   { id: 'giant', name: 'Giant', description: 'Towers head and shoulders over common knights with terrifying bulk.', category: 'congenital', diplomacyMod: -1, martialMod: 2, stewardshipMod: 0, intrigueMod: -1, learningMod: 0, prowessMod: 6, dreadMod: 10 },
   { id: 'dwarf', name: 'Dwarf', description: 'Diminutive stature; often underestimated by arrogant foes.', category: 'congenital', diplomacyMod: -1, martialMod: 0, stewardshipMod: 1, intrigueMod: 2, learningMod: 0, prowessMod: -2 },
   { id: 'pure_blooded', name: 'Pure-Blooded', description: 'Unbroken divine royal lineage resistant to genetic defects.', category: 'congenital', diplomacyMod: 2, martialMod: 1, stewardshipMod: 1, intrigueMod: 1, learningMod: 1, prowessMod: 2 },
@@ -581,7 +578,7 @@ export const CHARACTER_TRAITS: CharacterTrait[] = [
   { id: 'bleeder', name: 'Bleeder', description: 'Blood does not clot easily; minor wounds prove life-threatening.', category: 'congenital', diplomacyMod: 0, martialMod: -2, stewardshipMod: 0, intrigueMod: 0, learningMod: 0, prowessMod: -3 },
 
   // ==========================================
-  // 4. HEALTH, TRAUMA & CONDITION TRAITS (18 Traits)
+  // 4. HEALTH, TRAUMA & CONDITION TRAITS (21 Traits)
   // ==========================================
   { id: 'one_eyed', name: 'One-Eyed', description: 'Wears a leather patch over an eye lost in a castle breach.', category: 'health', diplomacyMod: 0, martialMod: 1, stewardshipMod: 0, intrigueMod: 1, learningMod: 0, prowessMod: -1, dreadMod: 10 },
   { id: 'one_legged', name: 'One-Legged', description: 'Walks with an ornate ironwood peg after a tourney shatter.', category: 'health', diplomacyMod: 0, martialMod: 0, stewardshipMod: 0, intrigueMod: 0, learningMod: 0, prowessMod: -4 },
@@ -623,7 +620,7 @@ export const CHARACTER_TRAITS: CharacterTrait[] = [
   { id: 'contrite', name: 'Contrite', description: 'Begs forgiveness from minor victims; wracked by feudal guilt.', category: 'lifestyle', diplomacyMod: 2, martialMod: -1, stewardshipMod: 0, intrigueMod: -2, learningMod: 1 },
 
   // ==========================================
-  // 6. COMMANDER WARFARE TRAITS (14 Traits)
+  // 6. COMMANDER WARFARE TRAITS (19 Traits)
   // ==========================================
   { id: 'holy_warrior', name: 'Holy Warrior', description: 'Devastating against armies of foreign faiths under blessed banners.', category: 'commander', diplomacyMod: 0, martialMod: 3, stewardshipMod: 0, intrigueMod: 0, learningMod: 1, prowessMod: 2 },
   { id: 'unyielding_defender', name: 'Unyielding Defender', description: 'Holds castle walls and mountain passes against overwhelming hosts.', category: 'commander', diplomacyMod: 0, martialMod: 3, stewardshipMod: 1, intrigueMod: 0, learningMod: 0, prowessMod: 2 },
@@ -696,6 +693,10 @@ export const CHARACTER_TRAITS: CharacterTrait[] = [
   { id: 'high_inquisitor', name: 'High Inquisitor', description: 'Hunts heretics and tortures suspects to enforce church orthodoxy.', category: 'status', diplomacyMod: -2, martialMod: 1, stewardshipMod: 0, intrigueMod: 3, learningMod: 2, dreadMod: 30 },
   { id: 'court_jester', name: 'Court Jester', description: 'Licensed fool whose biting jests relieve royal melancholy.', category: 'status', diplomacyMod: 2, martialMod: -1, stewardshipMod: 0, intrigueMod: 2, learningMod: 1 },
 ];
+
+const TRAIT_BY_LOWER_NAME = new Map<string, CharacterTrait>(
+  CHARACTER_TRAITS.map((t) => [t.name.toLowerCase(), t])
+);
 
 export interface MedievalGovernmentProfile {
   id: string;
@@ -1178,13 +1179,10 @@ export function getGovernmentProfile(govName?: string): MedievalGovernmentProfil
 }
 
 const REALM_PREFIX_REGEX =
-  /^(?:High Kingdom of|Electoral Kingdom of|Kingdom of|Crown of|High Realm of|Crown-Diet of|Empire of|Dominion of|Imperial Theme of|Archduchy of|Grand Duchy of|Royal Duchy of|Duchy of|Palatinate of|Earldom of|Crown County of|Appanage County of|County of|Shire of|Principality of|Sovereign Seat of|Margraviate of|March of|Border Ward of|Caliphate of|Sultanate of|Emirate of|Khaganate of|Khanate of|Golden Horde of|High Chiefdom of|Chiefdom of|Tribe of|Kindred of|Sept-League of|Highland Moot of|Clans of|City-State of|Free City of|Commune of|Signoria of|Serene Republic of|Merchant Realm of|Dogeate of|Republic of|Hanseatic League of|Guild League of|League of|Civic Pact of|Prince-Bishopric of|Archbishopric of|See of|Holy Order of|Commandery of|Knights of|Abbey-Realm of|Holy Commonwealth of|Sanctuary of|Free State of|Free Duchy of|Free County of)\s+/i;
+  /^(?:High Kingdom of|Electoral Kingdom of|Kingdom of|Crown of|High Realm of|Crown-Diet of|Empire of|Dominion of|Imperial Theme of|Archduchy of|Grand Duchy of|Royal Duchy of|Duchy of|Palatinate of|Earldom of|Crown County of|Appanage County of|County of|Shire of|Principality of|Sovereign Seat of|Margraviate of|Free March of|March of|Border Ward of|Caliphate of|Sultanate of|Emirate of|Khaganate of|Khanate of|Golden Horde of|High Chiefdom of|Chiefdom of|Tribe of|Kindred of|Sept-League of|Highland Moot of|Clans of|City-State of|Free City of|Commune of|Signoria of|Serene Republic of|Merchant Realm of|Dogeate of|Republic of|Hanseatic League of|Guild League of|League of|Civic Pact of|Prince-Bishopric of|Archbishopric of|See of|Holy Order of|Commandery of|Knights of|Abbey-Realm of|Holy Commonwealth of|Sanctuary of|Free State of|Free Duchy of|Free County of|Free Port of|Commonwealth of|Lordship of|Barony of)\s+/i;
 
-export function stripRealmPrefix(name?: string): string {
-  const raw = (name || '').trim();
-  if (!raw) return 'the Realm';
-  const stripped = raw.replace(REALM_PREFIX_REGEX, '').trim();
-  return stripped || raw;
+export function stripRealmPrefix(realmName = ''): string {
+  return realmName.replace(REALM_PREFIX_REGEX, '').trim();
 }
 
 export interface SovereignRankInfo {
@@ -1206,7 +1204,6 @@ export function getRealmSovereignRank(
   let femaleTitle = gov.rulerTitleFemale;
   let titleTier: TitleTier = 'King';
 
-  // Match explicit state prefix in realm name first so "Earldom of X" -> Earl, "Sultanate of X" -> Sultan, etc.
   if (rName.startsWith('empire of') || rName.startsWith('imperial ') || rName.startsWith('dominion of')) {
     maleTitle = 'Emperor';
     femaleTitle = 'Empress';
@@ -1300,7 +1297,6 @@ export function getRealmSovereignRank(
     femaleTitle = 'Arch-Abbess';
     titleTier = 'Duke';
   } else {
-    // Fallback by government profile ID
     if (gov.id === 'imperial_autocracy') titleTier = 'Emperor';
     else if (
       gov.id === 'feudal_monarchy' ||
@@ -1402,11 +1398,10 @@ export function getHeirStyleForRealm(
   fiefBurgName?: string
 ): { titleTier: TitleTier; title: string; fiefName?: string } {
   const isFem = gender === 'female';
-  const realmClean = stripRealmPrefix(realm?.name);
+  const realmClean = stripRealmPrefix(realm?.name || '');
   const gov = getGovernmentProfile(realm?.government);
   const isRoyalOrHigher = monarchTier === 'Emperor' || monarchTier === 'King';
 
-  // Ensure heir's tier is STRICTLY lower than the sovereign's tier
   const desiredTier: TitleTier = fiefBurgName
     ? 'Count'
     : isRoyalOrHigher
@@ -1461,37 +1456,205 @@ export function getHeirStyleForRealm(
   return { titleTier, title };
 }
 
-/**
- * True ONLY when the character belongs directly to the sovereign dynasty of a Kingdom or Empire
- * (never for Duchies, Counties, or children/heirs of subordinate vassal Dukes/Counts/Barons).
- */
-export function isCharacterRoyalLineage(
-  char: Partial<Character> | null | undefined,
-  world?: { realms?: Realm[]; characters?: Character[] } | null
+export interface RoyalLineageLookup {
+  charById?: Map<string, Partial<Character>>;
+  realmById?: Map<string, Realm>;
+  parentsByChildId?: Map<string, Partial<Character>[]>;
+}
+
+export function buildRoyalLineageLookup(
+  world?: { realms?: Realm[]; characters?: Partial<Character>[] } | null
+): RoyalLineageLookup {
+  const charById = new Map<string, Partial<Character>>();
+  const parentsByChildId = new Map<string, Partial<Character>[]>();
+  const realmById = new Map<string, Realm>();
+  for (const r of world?.realms || []) {
+    realmById.set(r.id, r);
+  }
+  for (const ch of world?.characters || []) {
+    if (ch.id) charById.set(ch.id, ch);
+    if (ch.children && ch.children.length > 0) {
+      for (const cid of ch.children) {
+        let arr = parentsByChildId.get(cid);
+        if (!arr) {
+          arr = [];
+          parentsByChildId.set(cid, arr);
+        }
+        arr.push(ch);
+      }
+    }
+  }
+  return { charById, realmById, parentsByChildId };
+}
+
+export function isRoyalSiblingOfMonarch(
+  candidate: Partial<Character> | null | undefined,
+  monarch: Partial<Character> | null | undefined,
+  world?: { characters?: Partial<Character>[] } | null,
+  lookup?: RoyalLineageLookup
 ): boolean {
-  if (!char) return false;
-  if (char.titleTier === 'Emperor' || char.titleTier === 'King') return true;
-  const realm = world?.realms?.find((r) => r.id === char.realmId);
+  if (!candidate || !monarch || !candidate.id || !monarch.id || candidate.id === monarch.id) {
+    return false;
+  }
+  if (candidate.role === 'Disinherited Bastard') return false;
+
+  const sharesFather = Boolean(
+    candidate.knownFatherId &&
+      (candidate.knownFatherId === monarch.knownFatherId ||
+        candidate.knownFatherId === monarch.realFatherId)
+  );
+  const sharesRealFather = Boolean(
+    candidate.realFatherId &&
+      (candidate.realFatherId === monarch.knownFatherId ||
+        candidate.realFatherId === monarch.realFatherId)
+  );
+  const sharesMother = Boolean(
+    candidate.motherId && monarch.motherId && candidate.motherId === monarch.motherId
+  );
+  if (sharesFather || sharesRealFather || sharesMother) {
+    return true;
+  }
+
+  if (lookup?.parentsByChildId) {
+    const monParents = lookup.parentsByChildId.get(monarch.id);
+    if (!monParents || monParents.length === 0) return false;
+    const candId = candidate.id;
+    for (let i = 0; i < monParents.length; i++) {
+      if (monParents[i].children?.includes(candId)) return true;
+    }
+    return false;
+  }
+
+  if (world?.characters) {
+    return world.characters.some(
+      (parent) =>
+        Boolean(parent?.children?.includes(monarch.id!)) &&
+        Boolean(parent?.children?.includes(candidate.id!))
+    );
+  }
+  return false;
+}
+
+export function isImmediateRoyalFamilyChild(
+  char: Partial<Character> | null | undefined,
+  world?: { realms?: Realm[]; characters?: Partial<Character>[] } | null,
+  realmOverride?: Pick<Realm, 'id' | 'name' | 'government' | 'rulerId'>,
+  lookup?: RoyalLineageLookup
+): boolean {
+  if (!char || char.role === 'Disinherited Bastard') return false;
+  const v17 = char.v17Traits || [];
+  if (v17.includes('Bastard') && !v17.includes('Legitimated Bastard') && !v17.includes('Legitimized_Bastard')) {
+    return false;
+  }
+
+  const realm =
+    realmOverride ||
+    (char.realmId && lookup?.realmById ? lookup.realmById.get(char.realmId) : world?.realms?.find((r) => r.id === char.realmId));
   if (!realm) return false;
   const sovRank = getRealmSovereignRank(realm);
   if (!sovRank.isRoyalOrHigher) return false;
 
-  const nonRoyalVassalRoles = new Set<string>([
-    'Vassal Duke',
-    'Vassal Count',
-    'Vassal Baron',
-    'Vassal Heir',
-    'Vassal Consort',
-    'Lord Mayor',
-    'Merchant Guildmaster',
-    'Guildmaster',
-    'Portmaster',
-    'Village Bailiff',
-    'Noble Scion',
-  ]);
-  if (char.role && nonRoyalVassalRoles.has(char.role)) return false;
+  const findChar = (id?: string) => {
+    if (!id) return undefined;
+    return lookup?.charById ? lookup.charById.get(id) : world?.characters?.find((c) => c.id === id);
+  };
 
-  const monarch = world?.characters?.find((c) => c.id === realm.rulerId);
+  const monarch = findChar(realm.rulerId);
+  if (!monarch) {
+    return (
+      char.role === 'Crown Heir' ||
+      char.role === 'Cadet Prince' ||
+      char.role === 'Cadet Princess'
+    );
+  }
+  if (char.id && char.id === monarch.id) return false;
+
+  const father = findChar(char.knownFatherId) || findChar(char.realFatherId);
+  const mother = findChar(char.motherId);
+
+  // Direct child of the reigning monarch or the monarch's consort
+  const isMonarchChild = Boolean(
+    (char.id && monarch.children?.includes(char.id)) ||
+      (monarch.id && (char.knownFatherId === monarch.id || char.realFatherId === monarch.id || char.motherId === monarch.id)) ||
+      (monarch.spouseId &&
+        (char.knownFatherId === monarch.spouseId ||
+          char.realFatherId === monarch.spouseId ||
+          char.motherId === monarch.spouseId))
+  );
+  if (isMonarchChild) return true;
+
+  // Child of the reigning monarch's brother or sister (royal nieces & nephews)
+  if (father && isRoyalSiblingOfMonarch(father, monarch, world, lookup)) return true;
+  if (mother && isRoyalSiblingOfMonarch(mother, monarch, world, lookup)) return true;
+
+  if (monarch.knownFatherId || monarch.realFatherId || monarch.motherId) {
+    if (lookup?.parentsByChildId && char.id) {
+      const charParents = lookup.parentsByChildId.get(char.id);
+      if (charParents) {
+        for (let i = 0; i < charParents.length; i++) {
+          const p = charParents[i];
+          if (!p.id) continue;
+          if (p.id === monarch.id || p.id === monarch.spouseId) return true;
+          if (isRoyalSiblingOfMonarch(p, monarch, world, lookup)) return true;
+        }
+      }
+      return false;
+    }
+    if (world?.characters) {
+      for (const p of world.characters) {
+        if (!p.id || !p.children?.includes(char.id || '')) continue;
+        if (p.id === monarch.id || p.id === monarch.spouseId) return true;
+        if (isRoyalSiblingOfMonarch(p, monarch, world, lookup)) return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+const NON_ROYAL_VASSAL_ROLES = new Set<string>([
+  'Vassal Duke',
+  'Vassal Count',
+  'Vassal Baron',
+  'Vassal Heir',
+  'Vassal Consort',
+  'Lord Mayor',
+  'Merchant Guildmaster',
+  'Guildmaster',
+  'Portmaster',
+  'Village Bailiff',
+  'Noble Scion',
+]);
+
+export function isCharacterRoyalLineage(
+  char: Partial<Character> | null | undefined,
+  world?: { realms?: Realm[]; characters?: Character[] } | null,
+  lookup?: RoyalLineageLookup
+): boolean {
+  if (!char) return false;
+  if (char.titleTier === 'Emperor' || char.titleTier === 'King') return true;
+  const realm =
+    char.realmId && lookup?.realmById
+      ? lookup.realmById.get(char.realmId)
+      : world?.realms?.find((r) => r.id === char.realmId);
+  if (!realm) return false;
+  const sovRank = getRealmSovereignRank(realm);
+  if (!sovRank.isRoyalOrHigher) return false;
+
+  const findChar = (id?: string) => {
+    if (!id) return undefined;
+    return lookup?.charById ? lookup.charById.get(id) : world?.characters?.find((c) => c.id === id);
+  };
+  const monarch = findChar(realm.rulerId);
+  if (
+    isImmediateRoyalFamilyChild(char, world, realm, lookup) ||
+    (monarch && isRoyalSiblingOfMonarch(char, monarch, world, lookup))
+  ) {
+    return char.role !== 'Disinherited Bastard';
+  }
+
+  if (char.role && NON_ROYAL_VASSAL_ROLES.has(char.role)) return false;
+
   if (!monarch) {
     return (
       char.role === 'Monarch' ||
@@ -1506,10 +1669,9 @@ export function isCharacterRoyalLineage(
     return true;
   }
 
-  // If parents are known, verify the character descends from the royal sovereign/house (not a vassal Duke/Count)
   if (char.knownFatherId || char.motherId) {
-    const father = char.knownFatherId ? world?.characters?.find((c) => c.id === char.knownFatherId) : undefined;
-    const mother = char.motherId ? world?.characters?.find((c) => c.id === char.motherId) : undefined;
+    const father = findChar(char.knownFatherId);
+    const mother = findChar(char.motherId);
     if (
       father?.id === monarch.id ||
       mother?.id === monarch.id ||
@@ -1522,13 +1684,12 @@ export function isCharacterRoyalLineage(
       return true;
     }
     if (father || mother) {
-      // Check one generation higher (e.g. monarch's siblings/cousins/grandchildren) via royal house name
       const royalHouse = monarch.houseName;
       const parentIsRoyalHouse = Boolean(
         royalHouse &&
           !char.isCadetFounder &&
-          ((father && father.houseName === royalHouse && !nonRoyalVassalRoles.has(father.role)) ||
-            (mother && mother.houseName === royalHouse && !nonRoyalVassalRoles.has(mother.role)))
+          ((father && father.houseName === royalHouse && !NON_ROYAL_VASSAL_ROLES.has(father.role || '')) ||
+            (mother && mother.houseName === royalHouse && !NON_ROYAL_VASSAL_ROLES.has(mother.role || '')))
       );
       return parentIsRoyalHouse;
     }
@@ -1544,10 +1705,11 @@ export function isCharacterRoyalLineage(
 export function getChildRoleForParents(
   mother: Partial<Character>,
   father: Partial<Character> | undefined,
-  _realm: Pick<Realm, 'id' | 'name' | 'government' | 'rulerId'> | undefined,
-  _isBoy: boolean,
+  realm: Pick<Realm, 'id' | 'name' | 'government' | 'rulerId'> | undefined,
+  isBoy: boolean,
   isBastard: boolean,
-  _monarch?: Partial<Character>
+  monarch?: Partial<Character>,
+  allCharacters?: Partial<Character>[]
 ): { role: CourtRole; title: string } {
   const dynName = isBastard ? (mother.houseName || 'Unknown') : (father?.houseName || mother.houseName || 'Unknown');
   if (isBastard) {
@@ -1556,6 +1718,41 @@ export function getChildRoleForParents(
       title: `Bastard Child of House ${dynName}`,
     };
   }
+
+  if (realm) {
+    const sovRank = getRealmSovereignRank(realm);
+    if (sovRank.isRoyalOrHigher) {
+      const worldCtx = allCharacters ? { characters: allCharacters } : undefined;
+      const effectiveMonarch =
+        monarch ||
+        (realm.rulerId && allCharacters
+          ? allCharacters.find((c) => c.id === realm.rulerId)
+          : undefined);
+      const isDirectMonarchChild = Boolean(
+        mother.role === 'Monarch' ||
+          father?.role === 'Monarch' ||
+          (effectiveMonarch &&
+            (mother.id === effectiveMonarch.id ||
+              father?.id === effectiveMonarch.id ||
+              (effectiveMonarch.spouseId &&
+                (mother.id === effectiveMonarch.spouseId || father?.id === effectiveMonarch.spouseId))))
+      );
+      const isRoyalNieceOrNephew = Boolean(
+        effectiveMonarch &&
+          (isRoyalSiblingOfMonarch(mother, effectiveMonarch, worldCtx) ||
+            isRoyalSiblingOfMonarch(father, effectiveMonarch, worldCtx))
+      );
+
+      if (isDirectMonarchChild || isRoyalNieceOrNephew) {
+        const realmClean = stripRealmPrefix(realm.name || '');
+        return {
+          role: isBoy ? 'Cadet Prince' : 'Cadet Princess',
+          title: isBoy ? `Prince of ${realmClean}` : `Princess of ${realmClean}`,
+        };
+      }
+    }
+  }
+
   return {
     role: 'Child',
     title: `Child of House ${dynName}`,
@@ -1567,25 +1764,51 @@ export function formatCharacterRoleLabel(
   world?: { realms?: Realm[]; characters?: Character[] } | null
 ): string {
   if (!char?.role) return 'Courtier';
+  const isRoyal = isCharacterRoyalLineage(char, world);
+  const realm = world?.realms?.find((r) => r.id === char.realmId);
+  const sovRank = realm ? getRealmSovereignRank(realm) : undefined;
+  const monarch = realm?.rulerId ? world?.characters?.find((c) => c.id === realm.rulerId) : undefined;
+  const isFem = char.gender === 'female';
+  const isImmediateChild = isImmediateRoyalFamilyChild(char, world, realm);
+  const isRoyalSib = Boolean(sovRank?.isRoyalOrHigher && monarch && isRoyalSiblingOfMonarch(char, monarch, world));
+
   if (
-    char.role === 'Child' ||
+    sovRank?.isRoyalOrHigher &&
+    char.role !== 'Disinherited Bastard' &&
+    (isImmediateChild || isRoyalSib || (isRoyal && (char.role === 'Cadet Prince' || char.role === 'Cadet Princess')))
+  ) {
+    if (char.role === 'Crown Heir' || (monarch?.heirId === char.id && char.id !== monarch?.id)) {
+      return isFem ? 'Crown Princess' : 'Crown Prince';
+    }
+    if (
+      char.role === 'Cadet Prince' ||
+      char.role === 'Cadet Princess' ||
+      char.role === 'Child' ||
+      char.role === 'Noble Scion' ||
+      char.role === 'Court Noble'
+    ) {
+      return isFem ? 'Princess' : 'Prince';
+    }
+  }
+
+  const isMinor = (char.age ?? 18) < 16;
+  if (char.role === 'Child') {
+    if (isMinor) return 'Child';
+    return char.houseName ? 'Noble Scion' : 'Courtier';
+  }
+  if (
     char.role === 'Cadet Prince' ||
     char.role === 'Cadet Princess' ||
     char.role === 'Noble Scion'
   ) {
-    return 'Child';
+    return isMinor ? 'Child' : 'Noble Scion';
   }
-  const isRoyal = isCharacterRoyalLineage(char, world);
-  const realm = world?.realms?.find((r) => r.id === char.realmId);
-  const sovRank = realm ? getRealmSovereignRank(realm) : undefined;
-  const isFem = char.gender === 'female';
 
   if (!isRoyal) {
     if (char.role === 'Royal Uncle') {
       return isFem ? 'Elder Kinswoman' : 'Elder Kinsman';
     }
     if (char.role === 'Crown Heir' || char.role === 'Heir') {
-      const monarch = realm?.rulerId ? world?.characters?.find((c) => c.id === realm.rulerId) : undefined;
       const isRealmHeir = Boolean(
         !monarch ||
           monarch.heirId === char.id ||
@@ -1600,28 +1823,32 @@ export function formatCharacterRoleLabel(
       if (!isRealmHeir) return 'Vassal Heir';
       return isFem ? 'Heiress' : 'Heir';
     }
+  } else if (char.role === 'Crown Heir') {
+    return isFem ? 'Crown Princess' : 'Crown Prince';
   }
   return char.role;
 }
 
 export function sanitizeNonRoyalTitle(
   title: string | undefined,
-  gender: 'male' | 'female' | undefined
+  gender: 'male' | 'female' | undefined,
+  age?: number
 ): string {
+  const isMinor = (age ?? 18) < 16;
+  const fallback = isMinor ? 'Child' : 'Noble Scion';
   const raw = (title || '').trim();
-  if (!raw) return 'Child';
-  // Never alter Principality or Prince-Bishopric ecclesiastical titles
+  if (!raw) return fallback;
   if (/prince-bishop|prince-abbess|principality/i.test(raw)) return raw;
   const isFem = gender === 'female';
   return raw
     .replace(/\bCrown Princess\b/gi, 'Heiress')
     .replace(/\bCrown Prince\b/gi, 'Heir')
-    .replace(/\bCadet Princess\b/gi, 'Child')
-    .replace(/\bCadet Prince\b/gi, 'Child')
-    .replace(/\bNoble Scion\b/gi, 'Child')
+    .replace(/\bCadet Princess\b/gi, fallback)
+    .replace(/\bCadet Prince\b/gi, fallback)
+    .replace(/\bNoble Scion\b/gi, fallback)
     .replace(/\bDowager Princess\b/gi, 'Dowager Lady')
     .replace(/\bPrincess\b/gi, isFem ? 'Heiress' : 'Heir')
-    .replace(/\bPrince\b/gi, isFem ? 'Heiress' : 'Child');
+    .replace(/\bPrince\b/gi, isFem ? 'Heiress' : fallback);
 }
 
 export interface SubordinateVassalStyle {
@@ -1750,7 +1977,6 @@ export function getSubordinateVassalStyle(
     };
   }
 
-  // kind === 'barony'
   const tier = getLowerTitleTier(liegeTier, 'Baron');
   if (tier === 'Baron') {
     const rankLabel = isTribal ? 'Thane' : isFem ? 'Baroness' : 'Baron';
@@ -1794,7 +2020,7 @@ export function getCharacterRankTitle(
     realmId?: string;
     countyId?: string;
   },
-  world?: Pick<WorldState, 'realms' | 'counties' | 'burgs'>
+  world?: Pick<WorldState, 'realms' | 'counties' | 'burgs'> & { characters?: Character[] }
 ): string {
   if (
     char.role === 'Exiled Claimant' ||
@@ -1815,15 +2041,38 @@ export function getCharacterRankTitle(
     return getRealmSovereignRank(realm, char.gender).rankTitle;
   }
 
+  const isFem = char.gender === 'female';
+  const sovRank = realm ? getRealmSovereignRank(realm, char.gender) : undefined;
+  if (sovRank?.isRoyalOrHigher) {
+    const monarch = realm?.rulerId ? world?.characters?.find((c) => c.id === realm.rulerId) : undefined;
+    if (char.role === 'Crown Heir' || (char.id && monarch?.heirId === char.id)) {
+      return isFem ? 'Crown Princess' : 'Crown Prince';
+    }
+    const isImmRoyal =
+      isImmediateRoyalFamilyChild(char as Partial<Character>, world, realm) ||
+      Boolean(monarch && isRoyalSiblingOfMonarch(char as Partial<Character>, monarch, world));
+    if (
+      char.role === 'Cadet Prince' ||
+      char.role === 'Cadet Princess' ||
+      (isImmRoyal &&
+        (char.role === 'Child' ||
+          char.role === 'Noble Scion' ||
+          char.role === 'Court Noble' ||
+          !char.titleTier ||
+          char.titleTier === 'Commoner' ||
+          char.titleTier === 'Baron'))
+    ) {
+      return isFem ? 'Princess' : 'Prince';
+    }
+  }
+
   let tier = char.titleTier;
-  if (realm && tier) {
-    const sovRank = getRealmSovereignRank(realm, char.gender);
+  if (realm && tier && sovRank) {
     if (getTitleTierRank(tier) >= getTitleTierRank(sovRank.titleTier)) {
       tier = getLowerTitleTier(sovRank.titleTier);
     }
   }
 
-  const isFem = char.gender === 'female';
   if (tier === 'Emperor') return isFem ? 'Empress' : 'Emperor';
   if (tier === 'King') return isFem ? 'Queen' : 'King';
   if (tier === 'Duke') {
@@ -1860,6 +2109,427 @@ export function getSocietyProfile(societyName?: string): MedievalSocietyProfile 
   const exact = MEDIEVAL_SOCIETY_TYPES.find((s) => s.name.toLowerCase() === clean || s.id === clean);
   if (exact) return exact;
   return MEDIEVAL_SOCIETY_TYPES[0];
+}
+
+// ============================================================================
+// MASSIVELY EXPANDED SETTLEMENT NAMING POOLS (60M+ COMBINATIONS)
+// ============================================================================
+
+export const BURG_SUFFIXES: string[] = [
+  // Fortifications, Seats & Keeps
+  'burg', 'burgh', 'borough', 'keep', 'hold', 'hall', 'watch', 'ward',
+  'bastion', 'tower', 'fort', 'castle', 'citadel', 'wall', 'gate', 'post',
+  'stockade', 'redoubt', 'rampart', 'bulwark', 'eyrie', 'fastness', 'bawn',
+  'garth', 'motte', 'bailey',
+
+  // Water, Rivers & Coasts
+  'ford', 'haven', 'port', 'bay', 'cove', 'quay', 'wharf', 'dock',
+  'landing', 'harbor', 'strand', 'tide', 'sound', 'ness', 'point', 'head',
+  'mouth', 'creek', 'brook', 'burn', 'beck', 'run', 'stream', 'well',
+  'spring', 'fount', 'pool', 'tarn', 'loch', 'mere', 'lake', 'weir',
+  'lock', 'sluice', 'ferry', 'pier', 'jetty', 'shoal', 'reef', 'isle',
+  'ey', 'holm', 'key', 'delta', 'reach', 'bank', 'shore', 'coast',
+
+  // Valleys, Highlands & Stone
+  'vale', 'valley', 'dell', 'glen', 'dene', 'combe', 'hollow', 'basin',
+  'gorge', 'canyon', 'chasm', 'rift', 'pass', 'gap', 'saddle', 'ridge',
+  'crest', 'spire', 'peak', 'tor', 'crag', 'cliff', 'scar', 'bluff',
+  'mesa', 'ledge', 'fell', 'mount', 'hill', 'knoll', 'down', 'barrow',
+  'cairn', 'mound', 'rock', 'stone', 'slate', 'shale', 'step',
+
+  // Woods, Meadows & Wetlands
+  'wood', 'woods', 'grove', 'glade', 'hurst', 'holt', 'shaw', 'bower',
+  'copse', 'thicket', 'frith', 'lea', 'leigh', 'ley', 'field', 'mead',
+  'meadow', 'croft', 'fold', 'pasture', 'green', 'heath', 'moor', 'marsh',
+  'fen', 'mire', 'bog', 'moss',
+
+  // Civic, Trade, Industry & Rural
+  'cross', 'way', 'road', 'lane', 'street', 'market', 'fair', 'guild',
+  'yard', 'court', 'plaza', 'square', 'stead', 'stow', 'ton', 'town',
+  'wick', 'wich', 'by', 'thorpe', 'thwaite', 'worth', 'bury', 'caster',
+  'chester', 'ham', 'mill', 'forge', 'anvil', 'hearth', 'mine', 'delve',
+  'lode', 'vein', 'vault', 'quarry', 'shaft', 'march', 'mark', 'land',
+  'shire',
+
+  // Sacred & Monastic
+  'minster', 'abbey', 'priory', 'chapel', 'kirk', 'shrine', 'altar',
+  'sanctum', 'cloister', 'hermitage', 'rood', 'chantry',
+
+  // Regional & Cultural Toponym Endings
+  'gard', 'heim', 'stad', 'vik', 'fjord', 'dal', 'nes', 'sund',
+  'havn', 'foss', 'torg', 'grad', 'gorod', 'mir', 'bor', 'ostrog',
+  'polis', 'kastron', 'liman', 'agora', 'abad', 'qasr', 'shahr', 'stan',
+  'pur', 'marsa', 'bandar', 'kala', 'ordu', 'bulak', 'tagh', 'kum',
+  'kent', 'castro', 'alcazar', 'mont', 'monte', 'puerto', 'cala', 'faro',
+  'rocca', 'torre', 'ponte', 'villa', 'campo', 'vega', 'mare', 'lido',
+  'porto', 'isola', 'bosco', 'selva', 'coed', 'glas',
+];
+
+export const BURG_PREFIXES: string[] = [
+  // Trees, Flora & Harvest
+  'Oak', 'Alder', 'Almond', 'Apple', 'Ash', 'Aspen', 'Barley', 'Bay',
+  'Beech', 'Berry', 'Birch', 'Bramble', 'Briar', 'Broom', 'Buckthorn', 'Cedar',
+  'Cherry', 'Chestnut', 'Clover', 'Cypress', 'Damson', 'Elder', 'Elm', 'Fern',
+  'Fig', 'Fir', 'Flax', 'Gorse', 'Grape', 'Haw', 'Hawthorn', 'Hazel',
+  'Heather', 'Hemlock', 'Holly', 'Hops', 'Hornbeam', 'Iris', 'Ivy', 'Juniper',
+  'Larch', 'Laurel', 'Lavender', 'Lichen', 'Lilac', 'Lily', 'Linden', 'Lotus',
+  'Mallow', 'Maple', 'Mint', 'Mulberry', 'Myrrh', 'Myrtle', 'Nettle', 'Nut',
+  'Oat', 'Olive', 'Orchard', 'Palm', 'Pear', 'Peat', 'Pine', 'Plum',
+  'Pomegranate', 'Poplar', 'Poppy', 'Quince', 'Reed', 'Rose', 'Rowan', 'Rue',
+  'Rush', 'Rye', 'Saffron', 'Sage', 'Sedge', 'Sorrel', 'Spruce', 'Sumac',
+  'Sycamore', 'Tansy', 'Thistle', 'Thorn', 'Thyme', 'Vetch', 'Vine', 'Walnut',
+  'Wheat', 'Willow', 'Woad', 'Wormwood', 'Yarrow', 'Yew',
+
+  // Birds, Beasts & Mythic Fauna
+  'Raven', 'Eagle', 'Falcon', 'Hawk', 'Osprey', 'Kestrel', 'Merlin', 'Goshawk',
+  'Heron', 'Egret', 'Swan', 'Crane', 'Stork', 'Crow', 'Rook', 'Jackdaw',
+  'Wren', 'Lark', 'Finch', 'Robin', 'Thrush', 'Starling', 'Swallow', 'Swift',
+  'Martlet', 'Magpie', 'Jay', 'Dove', 'Pigeon', 'Owl', 'Nightjar', 'Bittern',
+  'Plover', 'Curlew', 'Lapwing', 'Snipe', 'Gull', 'Tern', 'Skua', 'Puffin',
+  'Cormorant', 'Gannet', 'Pelican', 'Albatross', 'Stag', 'Hart', 'Hind', 'Fawn',
+  'Buck', 'Doe', 'Roe', 'Elk', 'Moose', 'Reindeer', 'Boar', 'Hog',
+  'Sow', 'Wolf', 'Fox', 'Vixen', 'Bear', 'Badger', 'Otter', 'Mink',
+  'Marten', 'Stoat', 'Weasel', 'Beaver', 'Hare', 'Rabbit', 'Cony', 'Hound',
+  'Mastiff', 'Stallion', 'Mare', 'Colt', 'Steed', 'Bull', 'Ox', 'Steer',
+  'Ram', 'Ewe', 'Lamb', 'Goat', 'Ibex', 'Chamois', 'Lynx', 'Pard',
+  'Lion', 'Griffin', 'Gryphon', 'Wyvern', 'Drake', 'Wyrm', 'Serpent', 'Adder',
+  'Viper', 'Salmon', 'Trout', 'Pike', 'Sturgeon', 'Carp', 'Perch', 'Eel',
+  'Seal', 'Whale', 'Walrus', 'Narwhal', 'Dolphin', 'Crab', 'Beetle', 'Hornet',
+  'Wasp', 'Bee',
+
+  // Stone, Metals, Gems & Earth
+  'Stone', 'Iron', 'Gold', 'Golden', 'Silver', 'Copper', 'Bronze', 'Tin',
+  'Lead', 'Steel', 'Brass', 'Pewter', 'Electrum', 'Mithril', 'Flint', 'Chert',
+  'Granite', 'Basalt', 'Marble', 'Alabaster', 'Chalk', 'Lime', 'Gypsum', 'Quartz',
+  'Crystal', 'Jasper', 'Agate', 'Onyx', 'Obsidian', 'Amber', 'Jet', 'Garnet',
+  'Ruby', 'Emerald', 'Sapphire', 'Beryl', 'Topaz', 'Amethyst', 'Pearl', 'Opal',
+  'Jade', 'Turquoise', 'Lapis', 'Ivory', 'Coral', 'Shell', 'Bone', 'Horn',
+  'Antler', 'Coal', 'Ember', 'Cinder', 'Soot', 'Ore', 'Pyrite', 'Sulfur',
+  'Salt', 'Brine', 'Sand', 'Clay', 'Loam', 'Marl', 'Silt', 'Gravel',
+  'Cobble', 'Pebble', 'Boulder', 'Grit', 'Porphyry', 'Ochre',
+
+  // Colors, Light & Celestial
+  'Black', 'White', 'Grey', 'Red', 'Scarlet', 'Crimson', 'Vermilion', 'Russet',
+  'Auburn', 'Dun', 'Tawny', 'Roan', 'Brown', 'Sable', 'Green', 'Verdant',
+  'Blue', 'Azure', 'Cobalt', 'Indigo', 'Cyan', 'Yellow', 'Purple', 'Violet',
+  'Mauve', 'Pale', 'Bleak', 'Bright', 'Clear', 'Fair', 'Dim', 'Dark',
+  'Shadow', 'Shade', 'Dusk', 'Dawn', 'Morn', 'Noon', 'Even', 'Vesper',
+  'Night', 'Midnight', 'Day', 'Sun', 'Moon', 'Crescent', 'Star', 'Comet',
+  'Aurora', 'Gilded', 'Gleam', 'Glint', 'Glow', 'Spark', 'Flame', 'Blaze',
+  'Beacon', 'Lantern', 'Torch', 'Candle', 'Solstice', 'Equinox',
+
+  // Weather, Seasons, Water & Elements
+  'Storm', 'Winter', 'Spring', 'Summer', 'Autumn', 'Harvest', 'Frost', 'Rime',
+  'Ice', 'Glacier', 'Snow', 'Sleet', 'Hail', 'Gale', 'Wind', 'Breeze',
+  'Zephyr', 'Tempest', 'Squall', 'Whirlwind', 'Thunder', 'Lightning', 'Rain', 'Shower',
+  'Drizzle', 'Mist', 'Fog', 'Haze', 'Cloud', 'Dew', 'Flood', 'Freshet',
+  'Torrent', 'Cascade', 'Rapid', 'Eddy', 'Whirl', 'Wave', 'Surf', 'Foam',
+  'Spray', 'Sea', 'Ocean', 'River', 'Water', 'Cold', 'Cool', 'Warm',
+  'Hot', 'Mild', 'Dry', 'Wet', 'Damp', 'Chill', 'Bitter', 'Wild',
+  'Calm', 'Still', 'Swift',
+
+  // Spatial, Cardinal, Numbers & Topography
+  'High', 'Deep', 'Low', 'Long', 'Short', 'Broad', 'Wide', 'Narrow',
+  'Steep', 'Sheer', 'Flat', 'Level', 'Smooth', 'Rough', 'Craggy', 'Broken',
+  'Split', 'Cleft', 'Twin', 'Double', 'Two', 'Three', 'Four', 'Five',
+  'Six', 'Seven', 'Nine', 'Ten', 'Half', 'First', 'Last', 'Far',
+  'Near', 'Nether', 'Hither', 'Yon', 'Old', 'New', 'Young', 'East',
+  'West', 'North', 'South', 'Mid', 'Middle', 'Upper', 'Lower', 'Inner',
+  'Outer', 'Fore', 'Hind', 'Over', 'Under', 'Great', 'Grand', 'Little',
+  'Small', 'Tall', 'Sharp', 'Blunt', 'Round', 'Crooked', 'Straight',
+
+  // Martial, Noble, Nautical, Craft & Folklore
+  'Crown', 'King', 'Queen', 'Prince', 'Duke', 'Earl', 'Count', 'Baron',
+  'Thane', 'Jarl', 'Knight', 'Squire', 'Paladin', 'Marshal', 'Warden', 'Ranger',
+  'Scout', 'Shield', 'Sword', 'Blade', 'Dagger', 'Spear', 'Halberd', 'Lance',
+  'Axe', 'Mace', 'Hammer', 'Bow', 'Arrow', 'Bolt', 'Quiver', 'Helm',
+  'Mail', 'Gauntlet', 'Banner', 'Pennant', 'Standard', 'Anchor', 'Oar', 'Keel',
+  'Sail', 'Mast', 'Prow', 'Rudder', 'Bell', 'Bugle', 'Drum', 'Harp',
+  'Lute', 'Fiddle', 'Pipe', 'Song', 'Rune', 'Oath', 'Truce', 'Peace',
+  'Valor', 'Honor', 'Glory', 'Grace', 'Hope', 'Mercy', 'Faith', 'Saint',
+  'Monk', 'Friar', 'Abbot', 'Prior', 'Bishop', 'Hermit', 'Pilgrim', 'Smith',
+  'Cooper', 'Miller', 'Tanner', 'Weaver', 'Mason', 'Wright', 'Baker', 'Brewer',
+  'Chandler', 'Fletcher', 'Carter', 'Drover', 'Shepherd', 'Fisher', 'Whaler', 'Smuggler',
+  'Corsair', 'Tinker', 'Peddler', 'Wheel', 'Cart', 'Wagon', 'Plow', 'Scythe',
+  'Sickle', 'Spindle', 'Loom', 'Kiln', 'Kettle', 'Cauldron', 'Chalice', 'Cup',
+  'Flagon', 'Tankard', 'Cask', 'Barrel',
+
+  // Evocative Cultural & Phonetic Toponym Roots
+  'Val', 'Cor', 'Mont', 'Bel', 'Aur', 'Sol', 'Clar', 'Mar',
+  'Ver', 'Dor', 'Lor', 'Cal', 'Taur', 'Brin', 'Cael', 'Edr',
+  'Gal', 'Lir', 'Ost', 'Pel', 'Riv', 'Tal', 'Ald', 'Bram',
+  'Dun', 'Est', 'Glast', 'Hen', 'Ken', 'Mal', 'Pen', 'Win',
+  'Skal', 'Fjor', 'Hrim', 'Norr', 'Valk', 'Sval', 'Kald', 'Drak',
+  'Jot', 'Bryn', 'Gunn', 'Hauk', 'Krak', 'Lof', 'Mjol', 'Ostr',
+  'Ragn', 'Skag', 'Torv', 'Ulv', 'Vind', 'Ymir', 'Asg', 'Berg',
+  'Dyr', 'Eik', 'Glim', 'Hval', 'Kjol', 'Alf', 'Eid', 'Foss',
+  'Grim', 'Hov', 'Lind', 'Nid', 'Rost', 'Skir', 'Trond', 'Qad',
+  'Zir', 'Sam', 'Tar', 'Kar', 'Nas', 'Shab', 'Dar', 'Khaz',
+  'Mahr', 'Sab', 'Tad', 'Wad', 'Zah', 'Bahr', 'Fay', 'Ghad',
+  'Hadr', 'Jaz', 'Kuf', 'Mad', 'Naf', 'Riy', 'Suf', 'Tab',
+  'Yab', 'Zuf', 'Syl', 'Ael', 'Eir', 'Fael', 'Glyn', 'Hyr',
+  'Ily', 'Kael', 'Mael', 'Nym', 'Oir', 'Pry', 'Rhi', 'Syr',
+  'Tir', 'Vael', 'Wyn', 'Caer', 'Gwen', 'Llan', 'Rath', 'Aber',
+  'Ard', 'Carn', 'Glan', 'Kil', 'Nant', 'Tref', 'Khar', 'Durn',
+  'Kaz', 'Grom', 'Karak', 'Mor', 'Nul', 'Ruk', 'Skar', 'Urz',
+  'Vorn', 'Zul', 'Balg', 'Falg', 'Gald', 'Hrok', 'Krag', 'Malg',
+  'Norg', 'Ralg', 'Thrag', 'Gund', 'Kadr', 'Morn', 'Narg', 'Zorn',
+  'Thess', 'Nik', 'Trap', 'Adr', 'Ant', 'Byz', 'Dyrr', 'Eph',
+  'Kor', 'Myst', 'Perg', 'Phil', 'Rhod', 'Sard', 'Smyr', 'Tars',
+  'Amas', 'Her', 'Sel', 'Amor', 'Att', 'Chrys', 'Edess', 'Kast',
+  'Laod', 'Mil', 'Patr', 'Serd', 'Sin', 'Treb', 'Orkh', 'Alm',
+  'Sar', 'Balk', 'Khot', 'Teng', 'Bat', 'Kyz', 'Otr', 'Sigh',
+  'Tash', 'Yark', 'Khov', 'Tuv', 'Aks', 'Besh', 'Buk', 'Nov',
+  'Bres', 'Kiev', 'Vlad', 'Prag', 'Gdan', 'Smol', 'Pol', 'Tver',
+  'Psk', 'Lviv', 'Hal', 'Vrat', 'Lub', 'Poz', 'Chern', 'Berd',
+  'Chelm', 'Dnip', 'Gnez', 'Grod', 'Jar', 'Kholm', 'Lut', 'Minsk',
+  'Mogh', 'Olm', 'Plock', 'Ryaz', 'Suz', 'Viln', 'Vyb', 'Zar',
+  'Tol', 'Cord', 'Sev', 'Burgo', 'Seg', 'Avil', 'Sal', 'Zam',
+  'Pam', 'Leon', 'Bad', 'Mur', 'Gran', 'Cart', 'Ast', 'Bilb',
+  'Cuen', 'Gij', 'Hues', 'Jaen', 'Jer', 'Logr', 'Lug', 'Mer',
+  'Pal', 'Plas', 'Rond', 'Sant', 'Truj', 'Vall', 'Vig', 'Ven',
+  'Gen', 'Rag', 'Pis', 'Amalf', 'Cand', 'Fam', 'Mod', 'Liv',
+  'Anc', 'Spal', 'Catt', 'Tran', 'Mess', 'Aqu', 'Chiog', 'Ferr',
+  'Fium', 'Gaet', 'Mant', 'Nap', 'Orv', 'Pad', 'Parm', 'Rim',
+  'Sav', 'Sien', 'Sir', 'Torn', 'Tri', 'Ud',
+];
+
+export const BURG_QUALIFIERS: string[] = [
+  'Old', 'New', 'High', 'Low', 'Upper', 'Lower', 'East', 'West',
+  'North', 'South', 'Inner', 'Outer', 'Great', 'Grand', 'Little', 'Lesser',
+  'Greater', 'Far', 'Near', 'Port', 'Fort', 'Mount', 'Saint', 'San',
+  'Santa', 'Cape', 'Villa', 'Caer', 'Dun', 'Castel', 'Monte', 'Porto',
+  'Tor', 'Glen', 'Loch', 'Vale', 'Fair', 'Cold', 'Warm', 'Bright',
+  'Dark', 'Black', 'White', 'Grey', 'Red', 'Golden', 'Silver', 'Iron',
+  'Green', 'Blue', 'Amber', 'Crimson', 'Scarlet', 'Pale', 'Deep', 'Wild',
+  'Free', 'Royal', 'Crown', 'Imperial', 'Sovereign', 'King’s', 'Queen’s', 'Prince’s',
+  'Duke’s', 'Baron’s', 'Earl’s', 'Abbot’s', 'Bishop’s', 'Saint’s', 'Watchman’s', 'Mariner’s',
+  'Trader’s', 'Smith’s', 'Miller’s', 'Falcon’s', 'Raven’s', 'Wolf’s', 'Stag’s', 'Lion’s',
+  'Dragons’', 'Giants’', 'Barrow', 'Mist', 'Storm', 'Frost', 'Sun', 'Moon',
+  'Star', 'Dawn', 'Dusk', 'Twin', 'Three', 'Seven', 'Cross', 'Bridge',
+];
+
+export const BURG_CONNECTORS: string[] = [
+  '-on-', '-by-', '-in-', '-at-', '-over-', '-under-',
+  '-by-the-', '-on-the-', '-of-the-', ' upon ', ' by ', '’s ',
+];
+
+export const BURG_PHONETIC_ONSETS: string[] = [
+  'Al', 'Ald', 'Ael', 'Ar', 'Ash', 'Aur', 'Bal', 'Bar', 'Bel', 'Ber',
+  'Bir', 'Bran', 'Bram', 'Bri', 'Brin', 'Bryn', 'Byz', 'Cael', 'Caer', 'Cal',
+  'Car', 'Cas', 'Cast', 'Ced', 'Cel', 'Clar', 'Cor', 'Dal', 'Dan', 'Dar',
+  'Dor', 'Drak', 'Dun', 'Dur', 'Edr', 'Eir', 'El', 'Est', 'Fael', 'Fal',
+  'Fau', 'Fen', 'Fjor', 'Flor', 'Gal', 'Gar', 'Gen', 'Glast', 'Glim', 'Glyn',
+  'Gran', 'Grim', 'Grom', 'Gwen', 'Had', 'Hal', 'Har', 'Hauk', 'Hel', 'Hen',
+  'Hrim', 'Ily', 'Is', 'Jar', 'Jaz', 'Jul', 'Kael', 'Kald', 'Kar', 'Kast',
+  'Kaz', 'Ken', 'Khar', 'Khaz', 'Khor', 'Kor', 'Krag', 'Krak', 'Lan', 'Lir',
+  'Lof', 'Lor', 'Luc', 'Lyr', 'Mael', 'Mal', 'Mar', 'Mer', 'Mir', 'Mont',
+  'Mor', 'Myst', 'Nid', 'Nik', 'Nor', 'Norr', 'Nov', 'Or', 'Ost', 'Ostr',
+  'Pal', 'Pel', 'Pen', 'Per', 'Pol', 'Prag', 'Qad', 'Rag', 'Rath', 'Rav',
+  'Rhi', 'Rhod', 'Riv', 'Roch', 'Rod', 'Ros', 'Sal', 'Sam', 'Sar', 'Sard',
+  'Seg', 'Sel', 'Ser', 'Sil', 'Skal', 'Skar', 'Sol', 'Syl', 'Tal', 'Tar',
+  'Taur', 'Teng', 'Thess', 'Thor', 'Tir', 'Tol', 'Tor', 'Treb', 'Val', 'Valk',
+  'Ven', 'Ver', 'Vorn', 'Win', 'Wyn', 'Zar', 'Zir', 'Zul',
+];
+
+export const BURG_PHONETIC_MIDDLES: string[] = [
+  'a', 'e', 'i', 'o', 'u', 'ae', 'ai', 'al', 'an', 'ar',
+  'as', 'av', 'az', 'el', 'em', 'en', 'er', 'es', 'et', 'il',
+  'im', 'in', 'ir', 'is', 'ol', 'om', 'on', 'or', 'os', 'ov',
+  'ul', 'un', 'ur', 'yn', 'yr', 'and', 'ard', 'ast', 'ond', 'und',
+];
+
+export const BURG_PHONETIC_ENDINGS: string[] = [
+  'a', 'abad', 'ael', 'ain', 'ak', 'al', 'an', 'ar', 'ara', 'ard',
+  'aria', 'as', 'at', 'berg', 'bor', 'borg', 'bury', 'by', 'cala', 'castro',
+  'coed', 'crag', 'dal', 'delve', 'dum', 'ea', 'edo', 'eia', 'el', 'ell',
+  'en', 'ena', 'encia', 'enza', 'era', 'eth', 'etto', 'ey', 'faro', 'fell',
+  'fjord', 'ford', 'foss', 'gard', 'gate', 'glen', 'grad', 'grim', 'hall', 'ham',
+  'haven', 'havn', 'heim', 'hold', 'holm', 'ia', 'ice', 'id', 'illa', 'im',
+  'in', 'ina', 'ion', 'ir', 'is', 'iya', 'kar', 'kastron', 'kent', 'kum',
+  'land', 'law', 'ley', 'lido', 'liman', 'mare', 'mark', 'mere', 'mir', 'mont',
+  'moor', 'more', 'nes', 'no', 'oa', 'ok', 'on', 'ona', 'or', 'ordu',
+  'oria', 'os', 'osa', 'ov', 'ovo', 'oza', 'peak', 'pol', 'polis', 'port',
+  'porto', 'pur', 'qasr', 'reach', 'ridge', 'sk', 'spire', 'stad', 'stan', 'sund',
+  'tagh', 'ton', 'tor', 'um', 'un', 'ur', 'vale', 'vann', 'vega', 'vik',
+  'ville', 'watch', 'well', 'wen', 'wick', 'wood', 'worth', 'yn', 'yr',
+];
+
+export const BURG_COMBINATION_ESTIMATE = {
+  compoundPairs: BURG_PREFIXES.length * BURG_SUFFIXES.length,
+  qualifiedCompounds:
+    BURG_QUALIFIERS.length * BURG_PREFIXES.length * BURG_SUFFIXES.length,
+  connectedScenics:
+    BURG_PREFIXES.length * BURG_CONNECTORS.length * BURG_SUFFIXES.length,
+  phoneticSingleWords:
+    BURG_PHONETIC_ONSETS.length *
+    BURG_PHONETIC_MIDDLES.length *
+    BURG_PHONETIC_ENDINGS.length,
+  totalPossibleCombinations:
+    BURG_PREFIXES.length * BURG_SUFFIXES.length +
+    BURG_QUALIFIERS.length * BURG_PREFIXES.length * BURG_SUFFIXES.length +
+    BURG_PREFIXES.length * BURG_CONNECTORS.length * BURG_SUFFIXES.length +
+    BURG_PHONETIC_ONSETS.length *
+      BURG_PHONETIC_MIDDLES.length *
+      BURG_PHONETIC_ENDINGS.length *
+      (1 + BURG_QUALIFIERS.length),
+};
+
+const POOL_BLOCKED_CLONES = new Set([
+  'asgard', 'midgard', 'alfheim', 'vanaheim', 'jotunheim', 'niflheim', 'helheim', 'valhalla',
+  'island', 'iceland', 'greenland', 'vinland', 'england', 'scotland', 'ireland', 'finland',
+  'poland', 'russia', 'prussia', 'france', 'spain', 'italy', 'greece', 'austria', 'sweden',
+  'norway', 'denmark', 'byzantion', 'byzantium', 'constantinople', 'thessaloniki',
+  'genoa', 'venice', 'venetia', 'amalfi', 'pisa', 'cordoba', 'toledo', 'sevilla', 'zaragoza',
+  'krakow', 'novgorod', 'kiev', 'prague', 'karakorum', 'samarkand', 'baghdad', 'damascus',
+  'basra', 'shiraz', 'camelot', 'avalon', 'moria', 'mordor', 'gondor', 'rohan', 'skyrim',
+  'westeros', 'essos',
+]);
+
+function smoothJoinBurgTokens(a: string, b: string): string {
+  const al = a.toLowerCase();
+  const bl = b.toLowerCase();
+  if (al === bl || al.endsWith(bl) || bl.startsWith(al)) return '';
+  if (al.length >= 2 && bl.length >= 3 && al.slice(-2) === bl.slice(0, 2)) {
+    return a + b.slice(2);
+  }
+  const lastA = al[al.length - 1];
+  const firstB = bl[0];
+  if (lastA === firstB && !['l', 'r', 'n', 's'].includes(lastA)) {
+    return a + b.slice(1);
+  }
+  return a + b;
+}
+
+function capitalizeBurgWord(w: string): string {
+  return w ? w.charAt(0).toUpperCase() + w.slice(1) : w;
+}
+
+function isAcceptablePoolWord(word: string): boolean {
+  const lower = word.toLowerCase().replace(/[\s'-]/g, '');
+  if (!lower || POOL_BLOCKED_CLONES.has(lower)) return false;
+  if (/[^aeiouy]{4,}/i.test(lower)) return false;
+  if (/[aeiouy]{3,}/i.test(lower)) return false;
+  if (/([a-z])\1\1/i.test(lower)) return false;
+  if (/([aeiouy][bcdfghjklmnpqrstvwxz])\1/i.test(lower)) return false;
+  return true;
+}
+
+/**
+ * Generates a crisp, culture-aware & euphony-checked settlement name across the expanded
+ * compound, phonetic, qualified, and scenic connector pools (60M+ total combinations).
+ * Respects `namingEngine.ts`'s two-consonant onset cap and anti-clone rules.
+ */
+export function generateBurgNameFromPools(
+  rng: () => number = Math.random,
+  options?: {
+    allowMultiWord?: boolean;
+    maxSingleWordLength?: number;
+    cultureName?: string;
+    explicitFamily?: string;
+    maxTwoConsonantChance?: number;
+  }
+): string {
+  const allowMultiWord = options?.allowMultiWord ?? true;
+  const maxLen = options?.maxSingleWordLength ?? 12;
+  const allowCC =
+    rng() < (options?.maxTwoConsonantChance ?? DEFAULT_MAX_TWO_CONSONANT_RATIO);
+
+  const culturalPools =
+    options?.cultureName || options?.explicitFamily
+      ? getCulturalBurgPools(options.cultureName, options.explicitFamily)
+      : null;
+
+  const prefixPool = culturalPools?.prefixes.length
+    ? culturalPools.prefixes
+    : BURG_PREFIXES;
+  const suffixPool = culturalPools?.suffixes.length
+    ? culturalPools.suffixes
+    : BURG_SUFFIXES;
+  const qualifierPool = culturalPools?.qualifiers.length
+    ? culturalPools.qualifiers
+    : BURG_QUALIFIERS;
+
+  const pickWithCap = (arr: readonly string[], allowTwoConsonants: boolean): string => {
+    if (!allowTwoConsonants) {
+      const filtered = arr.filter((w) => !startsWithTwoConsonants(w));
+      if (filtered.length > 0) {
+        return filtered[Math.floor(rng() * filtered.length)];
+      }
+    }
+    return arr[Math.floor(rng() * arr.length)];
+  };
+  const pick = <T>(arr: readonly T[]): T => arr[Math.floor(rng() * arr.length)];
+
+  for (let attempt = 0; attempt < 32; attempt++) {
+    const allowNow = attempt < 22 ? allowCC : true;
+    const mode = rng();
+
+    if (mode < 0.45) {
+      const p = pickWithCap(prefixPool, allowNow);
+      const s = pick(suffixPool);
+      const joined = smoothJoinBurgTokens(p, s);
+      if (
+        joined &&
+        joined.length >= 5 &&
+        joined.length <= maxLen &&
+        isAcceptablePoolWord(joined)
+      ) {
+        return capitalizeBurgWord(joined);
+      }
+      continue;
+    }
+
+    if (mode < 0.78 || !allowMultiWord) {
+      const o = pickWithCap(BURG_PHONETIC_ONSETS, allowNow);
+      const e = pick(BURG_PHONETIC_ENDINGS);
+      const useMid = o.length <= 4 && e.length <= 7 && rng() < 0.55;
+      const base = useMid
+        ? smoothJoinBurgTokens(smoothJoinBurgTokens(o, pick(BURG_PHONETIC_MIDDLES)), e)
+        : smoothJoinBurgTokens(o, e);
+      if (
+        base &&
+        base.length >= 4 &&
+        base.length <= maxLen &&
+        isAcceptablePoolWord(base)
+      ) {
+        return capitalizeBurgWord(base);
+      }
+      continue;
+    }
+
+    if (mode < 0.92) {
+      const q = pickWithCap(qualifierPool, allowNow);
+      const p = pick(prefixPool);
+      const s = pick(suffixPool);
+      if (q.toLowerCase().replace(/[’'\s-]/g, '') === p.toLowerCase()) continue;
+      const core = smoothJoinBurgTokens(p, s);
+      if (
+        core &&
+        core.length >= 5 &&
+        core.length <= maxLen &&
+        isAcceptablePoolWord(core)
+      ) {
+        return q.endsWith('-')
+          ? `${q}${capitalizeBurgWord(core)}`
+          : `${q} ${capitalizeBurgWord(core)}`;
+      }
+      continue;
+    }
+
+    const p = pickWithCap(prefixPool, allowNow);
+    const c = pick(BURG_CONNECTORS);
+    const s = pick(suffixPool);
+    if (p.toLowerCase() === s.toLowerCase()) continue;
+    const formattedSuffix =
+      c === '’s ' || c.endsWith('-') ? capitalizeBurgWord(s) : s;
+    const scenic = `${p}${c}${formattedSuffix}`;
+    if (isAcceptablePoolWord(p) && isAcceptablePoolWord(s)) {
+      return scenic;
+    }
+  }
+
+  return `${pickWithCap(prefixPool, false)}${pick(suffixPool)}`;
 }
 
 export const CULTURE_PRESETS = [
@@ -2128,10 +2798,6 @@ export const RELIGION_PRESETS = [
   },
 ];
 
-// ============================================================================
-// PROCEDURAL CULTURE & RELIGION SYNTHESIS (Unique Per Seed & Geography)
-// ============================================================================
-
 export type TerrainAffinity = 'coastal' | 'mountain' | 'forest' | 'arid' | 'steppe' | 'temperate';
 
 interface CultureSynthesisArchetype {
@@ -2302,11 +2968,16 @@ export function synthesizeProceduralCultures(
   const usedNames = new Set<string>();
   const usedColors = new Set<string>();
 
-  // 1. Honor any user-modded custom cultures first
   for (const mc of moddedCultures) {
     if (result.length >= count) break;
     usedNames.add(mc.name.toLowerCase());
     usedColors.add(mc.color.toLowerCase());
+    const family =
+      (mc as { linguisticFamily?: string }).linguisticFamily ||
+      resolveLinguisticFamily(mc.name);
+    const pools = getCulturalBurgPools(mc.name, family);
+    const customMc = mc as { burgPrefixes?: string[]; burgSuffixes?: string[] };
+
     result.push({
       id: `culture_${result.length + 1}`,
       name: mc.name,
@@ -2314,18 +2985,19 @@ export function synthesizeProceduralCultures(
       heritage: mc.heritage,
       folklore: `Traditional epics and court lays in ${mc.languageGroup}`,
       languageGroup: mc.languageGroup,
-      linguisticFamily: (mc as { linguisticFamily?: string }).linguisticFamily || resolveLinguisticFamily(mc.name),
+      linguisticFamily: family,
       martialTradition: mc.martialTradition,
       color: mc.color,
-      burgPrefixes: BURG_PREFIXES,
-      burgSuffixes: BURG_SUFFIXES,
+      burgPrefixes: customMc.burgPrefixes?.length ? customMc.burgPrefixes : pools.prefixes,
+      burgSuffixes: customMc.burgSuffixes?.length ? customMc.burgSuffixes : pools.suffixes,
     });
   }
 
-  // 2. Weight & diversify archetypes by world geography, guaranteeing fresh cultural families
-  const prioritized = [...CULTURE_ARCHETYPES].sort((a, b) => {
-    const scoreA = a.affinities.filter((af) => dominantAffinities.includes(af)).length + prng.next() * 2.2;
-    const scoreB = b.affinities.filter((af) => dominantAffinities.includes(af)).length + prng.next() * 2.2;
+  // Pre-shuffle archetypes with seed PRNG so ties don't always pick index 0 (Valorian)
+  const shuffledArchetypes = prngShuffle([...CULTURE_ARCHETYPES], prng);
+  const prioritized = shuffledArchetypes.sort((a, b) => {
+    const scoreA = a.affinities.filter((af) => dominantAffinities.includes(af)).length + prng.next() * 1.8;
+    const scoreB = b.affinities.filter((af) => dominantAffinities.includes(af)).length + prng.next() * 1.8;
     return scoreB - scoreA;
   });
 
@@ -2340,11 +3012,17 @@ export function synthesizeProceduralCultures(
     ostlandic: ['Ostland', 'Gradic', 'Volynian', 'Galician', 'Novgorodian', 'Polotsk', 'Moravic', 'Chernigov', 'Smolen', 'Brest'],
     iberan: ['Castellaran', 'Navarran', 'Toledan', 'Zaragan', 'Alcantaran', 'Cabreran', 'Zamoran', 'Cordoban', 'Leones', 'Aragoran'],
     maritime: ['Venedran', 'Genovan', 'Ragusian', 'Amalfi', 'Pelagic', 'Zaran', 'Candian', 'Coralli', 'Dalmat', 'Pisan'],
+    alpine: ['Bernic', 'Urien', 'Graubund', 'Valais', 'Engadin', 'Tirolan', 'Zermic', 'Schwyz', 'Glaric', 'Appenz'],
+    estuary: ['Bremic', 'Lubic', 'Frisian', 'Zeland', 'Flemic', 'Dordtic', 'Scheldan', 'Ostend', 'Ghentic', 'Hansean'],
+    sunsteppe: ['Samark', 'Bukharan', 'Sogdic', 'Fergan', 'Mervic', 'Khwarizm', 'Balkhan', 'Khotan', 'Turan', 'Zaranj'],
+    insular: ['Orknic', 'Hebrid', 'Mannan', 'Shetlan', 'Faroean', 'Aran', 'Skye', 'Galloway', 'Kildan', 'Pelag'],
+    fenland: ['Elyan', 'Poldric', 'Cambray', 'Mirend', 'Sedgewick', 'Wickan', 'Crowland', 'Hollandic', 'Somerset', 'Breck'],
+    taiga: ['Kalev', 'Karel', 'Savonic', 'Tavast', 'Lappic', 'Ostrob', 'Ingrian', 'Votic', 'Vepsan', 'Kajan'],
   };
 
   let idx = 0;
   let guard = 0;
-  while (result.length < count && guard < 40) {
+  while (result.length < count && guard < 60) {
     guard++;
     const arch = prioritized[idx % prioritized.length];
     idx++;
@@ -2370,6 +3048,7 @@ export function synthesizeProceduralCultures(
     const architectureStyle = prng.pick(arch.architectureStyles);
     const folklore = prng.pick(arch.folkloreTemplates).replace('{lang}', languageGroup);
     const customs = prngShuffle([...arch.customsPool], prng).slice(0, 3);
+    const culturalPools = getCulturalBurgPools(candidateName, arch.family);
 
     const fallbackPalette = ['#92400E', '#0369A1', '#B45309', '#15803D', '#4B5563', '#7E22CE', '#0F766E', '#B91C1C', '#0E7490', '#CA8A04'];
     const color =
@@ -2390,8 +3069,8 @@ export function synthesizeProceduralCultures(
       architectureStyle,
       customs,
       color,
-      burgPrefixes: BURG_PREFIXES,
-      burgSuffixes: BURG_SUFFIXES,
+      burgPrefixes: culturalPools.prefixes,
+      burgSuffixes: culturalPools.suffixes,
     });
   }
 
@@ -2555,7 +3234,7 @@ export const RELIGION_ARCHETYPES: ReligionSynthesisArchetype[] = [
     nameTemplates: ['Oath of {noun}', 'Sky-Rite of {deity}', 'Tumen-Faith of {noun}', 'Banner-Cult of {deity}'],
     deityNames: ['Tengri', 'Kok-Munkh', 'The Blue Vault', 'Umai the Hearth-Mother', 'Erlik-Judge'],
     deityTitles: ['Lord of Endless Sky', 'Watcher Over Saddles', 'Giver of Wind & Thunder', 'Protector of Clans'],
-    clergyTitles: ['Grand Shaman', 'Sky-Seer', 'Beki Elder', 'Banner-Oracle'],
+    clergyTitles: ['Clan Seer', 'Sky-Seer', 'Beki Elder', 'Banner-Oracle'],
     sacredTextPrefixes: ['Yassa', 'Chants', 'Chronicle', 'Oracles'],
     sacredTextNouns: ['of the Blue Heaven', 'of the White Mare', 'of Sacred Banners', 'of the Steppe Wind'],
     tenetsPool: ['Syncretic Tolerance of Foreign Faiths', 'Horse-Sacrifice Omens', 'Sacred Ancestor Standards', 'Kurultai Divination', 'Sky-Burial on High Crags'],
@@ -2582,7 +3261,7 @@ export const RELIGION_ARCHETYPES: ReligionSynthesisArchetype[] = [
       'During the Night of Three Comets, seven anchorites heard the crystal spheres turn in silence and transcribed {text} by candlelight.',
       '{deity} spun silver threads from starlight to anchor straying souls back toward the mountain monastery above the clouds.',
     ],
-    pilgrimageRites: ['Three-Day Silent Retreat in Cliffside Hermitages', 'Copying a Illuminated Psalm at the Mother Scriptorium'],
+    pilgrimageRites: ['Three-Day Silent Retreat in Cliffside Hermitages', 'Copying an Illuminated Psalm at the Mother Scriptorium'],
     symbols: ['✨', '🕯️', '🔮', '🕊️'],
     colors: ['#9333EA', '#7E22CE', '#6366F1', '#4F46E5'],
     zealousnessRange: [35, 68],
@@ -2603,7 +3282,6 @@ export function synthesizeProceduralReligions(
   const usedColors = new Set<string>();
   const usedSymbols = new Set<string>();
 
-  // 1. Honor user-modded custom religions first
   for (const mr of moddedReligions) {
     if (result.length >= count) break;
     usedNames.add(mr.name.toLowerCase());
@@ -2627,7 +3305,6 @@ export function synthesizeProceduralReligions(
     });
   }
 
-  // 2. Weight theology archetypes so every world explores distinct theological traditions
   const shuffledArchs = [...RELIGION_ARCHETYPES].sort((a, b) => {
     const scoreA = a.affinities.filter((af) => dominantAffinities.includes(af)).length + prng.next() * 2.4;
     const scoreB = b.affinities.filter((af) => dominantAffinities.includes(af)).length + prng.next() * 2.4;
@@ -2766,7 +3443,9 @@ export function generateDraftReligionFromArchetype(
   seedStr?: string,
   excludeNames: Set<string> = new Set()
 ): Omit<Religion, 'id'> {
-  const prng = new PRNG(seedStr || `rel_${Date.now()}_${Math.random()}`);
+  const prng = new PRNG(
+    seedStr || `rel_${family || 'any'}_${excludeNames.size}_${Math.floor(counterUnit('rel_gen', family || 'any', excludeNames.size, 0, 's') * 1e9)}`
+  );
   const arch =
     (family && RELIGION_ARCHETYPES.find((a) => a.family === family)) ||
     prng.pick(RELIGION_ARCHETYPES);
@@ -2833,9 +3512,6 @@ function prngShuffle<T>(arr: T[], prng: PRNG): T[] {
   }
   return copy;
 }
-
-export const BURG_SUFFIXES = ['ford', 'burg', 'haven', 'spire', 'vale', 'port', 'cross', 'watch', 'hall', 'keep', 'wick', 'dell', 'holm', 'glen', 'reach'];
-export const BURG_PREFIXES = ['Oakhaven', 'Stone', 'High', 'Raven', 'Iron', 'Golden', 'Silver', 'Storm', 'Winter', 'Sun', 'Deep', 'Black', 'Bright', 'North', 'Eagle', 'Falcon'];
 
 export const TRADE_GOODS = [
   'Fine Steel & Damascus Blades',
@@ -2904,30 +3580,30 @@ export const SCHEME_TYPES = [
 ];
 
 export const CHARACTER_SECRETS = [
-  'Secretly poisoned their elder brother during the winter famine to inherit the ducal coronet.',
-  'Conceals a bastard child born of an illicit affair with a rival sovereign’s spouse.',
-  'Practices forbidden midnight witchcraft and demonic scrying forbidden by sacred canon.',
-  'Forged the ancient charter granting their house exemption from royal war taxes.',
-  'Embezzled five thousand gold marks from the high temple construction treasury.',
-  'Carries the hereditary bloodline curse of madness, concealed behind powdered cosmetics.',
-  'Secretly swore initiation into a proscribed mystery cult in defiance of state orthodoxy.',
-  'Bribed a high prelate to condemn an innocent rival for false sorcery.',
-  'Maintains secret correspondence with foreign spies regarding border garrison strengths.',
-  'Rigged a royal tournament joust with blunted rival lances and bribed marshals.',
-  'Buried a missing tax caravan’s silver chest beneath the family granary.',
+  'Diverted grain levies during the winter dearth to buy off coastal privateers.',
+  'Maintains an unacknowledged household under a merchant guildmaster’s surname.',
+  'Consults banned almanacs and nocturnal astrolabes forbidden by sacred canon.',
+  'Forged an ancestral toll-exemption roll tucked inside the chancery chest.',
+  'Skimmed silver assay dues from the provincial mint and temple works.',
+  'Conceals severe melancholic fits behind rigid ceremonial etiquette.',
+  'Pledged covert patronage to an outlawed frontier brotherhood.',
+  'Suborned an assize clerk to seize a neighbor’s disputed salt-marsh.',
+  'Maintains ciphered correspondence with foreign factors regarding gate watches.',
+  'Colluded with tourney marshals to disqualify a troublesome border rival.',
+  'Hid an unlogged silver bullion chest beneath the manor granary.',
   'Quietly shelters a disinherited claimant sought under crown warrant.',
-  'Sells watered-down war-rations and rusted arrowheads to provincial levies at full price.',
-  'Paid cutthroats to silence a bailiff who uncovered forged toll exemptions.',
-  'Owns massive undisclosed debts to a foreign merchant syndicate.',
-  'Falsified ancestral battlefield exploits to secure a hereditary pension.',
+  'Issued short-weight rations and brittle bowstrings to shire levies at full coin.',
+  'Paid harbor watchmen to wave uninspected smuggling barges past the sea-chain.',
+  'Carries heavy undisclosed debts to a foreign banking house.',
+  'Purchased witness seals to invent battlefield deeds from a long-past campaign.',
 ];
 
 export const HOOK_REASONS = [
-  'Overheard a whispered confession of poisoned wine at the autumn tourney.',
-  'Possesses signed love letters proving an illicit affair with the Crown Consort.',
-  'Retains the original authentic land deed proving the current count holds forged titles.',
-  'Shielded them from an imperial writ of treason after the failed march revolt.',
-  'Funded their mercenary host with covert gold bullion in exchange for an unbreakable blood debt.',
+  'Holds double-entry customs tallies that contradict the sworn Crown Ledger.',
+  'Intercepted ciphered courier letters addressed under an unapproved household seal.',
+  'Retains the original witness roll proving a disputed land patent was altered.',
+  'Shielded them from a chancery writ of forfeiture after a failed frontier levy.',
+  'Covered their urgent silver shortfall before foreign creditors foreclosed.',
 ];
 
 // Calculate Derived Skills (Attributes) from base + traits
@@ -2951,7 +3627,7 @@ export function computeCharacterStats(char: Character) {
   ].filter(Boolean) as string[];
 
   for (const tName of allTraitNames) {
-    const tDef = CHARACTER_TRAITS.find((x) => x.name.toLowerCase() === tName.toLowerCase());
+    const tDef = TRAIT_BY_LOWER_NAME.get(tName.toLowerCase());
     if (tDef) {
       diplomacy += tDef.diplomacyMod;
       martial += tDef.martialMod;
@@ -2976,7 +3652,7 @@ export function computeCharacterStats(char: Character) {
 
 // Derive AI Personality Archetype from Traits
 export function deriveAIArchetype(personalityTraits: string[], educationTrait?: string, role?: string): AIArchetype {
-  const pSet = new Set(personalityTraits.map((t) => t.toLowerCase()));
+  const pSet = new Set((personalityTraits || []).map((t) => t.toLowerCase()));
 
   if (pSet.has('sadistic') || (pSet.has('callous') && pSet.has('wrathful'))) {
     return 'Hedonistic Tyrant';
@@ -3023,48 +3699,48 @@ export function calculateCharacterOpinion(
   sameFaith: boolean,
   sameCulture: boolean
 ): number {
-  let opinion = 0;
+  let opinion = sameRealm ? 5 : 0;
+  const traitsA = charA.personalityTraits || [];
+  const traitsB = charB.personalityTraits || [];
 
   // Base realm loyalty
   if (charB.id === charA.liegeId) {
-    opinion += 15; // Sworn allegiance
-    if (charA.personalityTraits.includes('Ambitious')) opinion -= 25; // Covets liege's crown
-    if (charA.personalityTraits.includes('Content')) opinion += 20; // Loyal subject
+    opinion += 15;
+    if (traitsA.includes('Ambitious')) opinion -= 25;
+    if (traitsA.includes('Content')) opinion += 20;
   }
   if (charA.id === charB.liegeId) {
-    if (charB.personalityTraits.includes('Ambitious')) opinion -= 15;
+    if (traitsB.includes('Ambitious')) opinion -= 15;
   }
 
   // Culture & Faith
   if (!sameFaith) {
     opinion -= 25;
-    if (charA.personalityTraits.includes('Zealous')) opinion -= 35; // Hates heretics
+    if (traitsA.includes('Zealous')) opinion -= 35;
   } else {
     opinion += 10;
-    if (charA.personalityTraits.includes('Zealous')) opinion += 15;
+    if (traitsA.includes('Zealous')) opinion += 15;
   }
 
   if (sameCulture) opinion += 10;
 
   // Opposite Trait Clashes
-  if (charA.personalityTraits.includes('Brave') && charB.personalityTraits.includes('Craven')) opinion -= 20;
-  if (charA.personalityTraits.includes('Honest') && charB.personalityTraits.includes('Deceitful')) opinion -= 30;
-  if (charA.personalityTraits.includes('Compassionate') && (charB.personalityTraits.includes('Sadistic') || charB.personalityTraits.includes('Callous'))) opinion -= 40;
-  if (charA.personalityTraits.includes('Just') && charB.personalityTraits.includes('Arbitrary')) opinion -= 25;
-  if (charA.personalityTraits.includes('Zealous') && charB.personalityTraits.includes('Cynical')) opinion -= 30;
+  if (traitsA.includes('Brave') && traitsB.includes('Craven')) opinion -= 20;
+  if (traitsA.includes('Honest') && traitsB.includes('Deceitful')) opinion -= 30;
+  if (traitsA.includes('Compassionate') && (traitsB.includes('Sadistic') || traitsB.includes('Callous'))) opinion -= 40;
+  if (traitsA.includes('Just') && traitsB.includes('Arbitrary')) opinion -= 25;
+  if (traitsA.includes('Zealous') && traitsB.includes('Cynical')) opinion -= 30;
 
   // Mutual Trait Affinity
-  if (charA.personalityTraits.includes('Brave') && charB.personalityTraits.includes('Brave')) opinion += 15;
-  if (charA.personalityTraits.includes('Just') && charB.personalityTraits.includes('Just')) opinion += 15;
-  if (charA.personalityTraits.includes('Gregarious') && charB.personalityTraits.includes('Gregarious')) opinion += 15;
-  if (charA.personalityTraits.includes('Diligent') && charB.personalityTraits.includes('Diligent')) opinion += 10;
+  if (traitsA.includes('Brave') && traitsB.includes('Brave')) opinion += 15;
+  if (traitsA.includes('Just') && traitsB.includes('Just')) opinion += 15;
+  if (traitsA.includes('Gregarious') && traitsB.includes('Gregarious')) opinion += 15;
+  if (traitsA.includes('Diligent') && traitsB.includes('Diligent')) opinion += 10;
 
   // Dread Impact
-  const statsB = computeCharacterStats(charB);
-  if (statsB.dread > 40 && charA.personalityTraits.includes('Craven')) {
-    opinion -= 15; // Terrified obedience
+  if (traitsA.includes('Craven') && computeCharacterStats(charB).dread > 40) {
+    opinion -= 15;
   }
 
-  // Bounds
   return Math.max(-100, Math.min(100, Math.round(opinion)));
 }

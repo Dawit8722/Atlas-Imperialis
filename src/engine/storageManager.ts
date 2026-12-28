@@ -6,6 +6,8 @@ import {
   SparseBrushDiffs,
 } from './worldGenerator';
 import { ensureEconomy } from './economyEngine';
+import { migrateLegacyWorldCanon } from './worldMigration';
+import { compactCanonicalLedger, rebuildLedgerIndexes } from './canonicalLedgerEngine';
 
 const STORAGE_INDEX_KEY = 'realmsmith_save_slots_v1';
 const STORAGE_PREFIX = 'realmsmith_save_payload_v1_';
@@ -24,8 +26,11 @@ export interface SaveSlotMeta {
   byteSize: number;
 }
 
+export const WORLD_GENERATOR_VERSION = '2026.12.1';
+
 export interface DehydratedWorldPayload {
   version: 2;
+  generatorVersion?: string;
   savedAt: string;
   world: Omit<WorldState, 'mesh' | 'sim'>;
   brushDiffs: SparseBrushDiffs;
@@ -60,7 +65,16 @@ function buildSaveMeta(
  * and typed grid density buffers while preserving all world history, dynasties, and sparse brush diffs.
  */
 export function dehydrateWorldForStorage(world: WorldState): DehydratedWorldPayload {
-  const { mesh: _mesh, sim: _sim, builderBaselineArchive: _baseline, ...restWorld } = world;
+  const {
+    mesh: _mesh,
+    sim: _sim,
+    builderBaselineArchive: _baseline,
+    ledgerIdIndex: _ledgerIdIdx,
+    ledgerChainIndex: _ledgerChainIdx,
+    ledgerTagIndex: _ledgerTagIdx,
+    canonicalLedger,
+    ...restWorld
+  } = world;
   const brushDiffs = exportBrushDiffs();
 
   const strippedCells = (world.cells || []).map((c) => ({
@@ -78,11 +92,15 @@ export function dehydrateWorldForStorage(world: WorldState): DehydratedWorldPayl
 
   return {
     version: 2,
+    generatorVersion: WORLD_GENERATOR_VERSION,
     savedAt: new Date().toISOString(),
     world: {
       ...restWorld,
       cells: strippedCells,
       tradeNetwork: strippedTrade,
+      ...(Array.isArray(canonicalLedger)
+        ? { canonicalLedger: compactCanonicalLedger(canonicalLedger, 2000) }
+        : {}),
     },
     brushDiffs,
   };
@@ -138,6 +156,8 @@ export function rehydrateWorldFromStorage(payload: DehydratedWorldPayload): Worl
   const safeDiffs = payload.brushDiffs ?? ({} as SparseBrushDiffs);
   const rehydrated = rehydrateMeshAndSim(baseWorld, safeDiffs);
   ensureEconomy(rehydrated);
+  migrateLegacyWorldCanon(rehydrated);
+  rebuildLedgerIndexes(rehydrated);
   return rehydrated;
 }
 

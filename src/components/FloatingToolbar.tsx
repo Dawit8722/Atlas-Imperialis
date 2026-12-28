@@ -252,6 +252,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
         ['biomes', 'Seasonal Biomes'],
         ['weather', 'Weather & Seasons'],
         ['rivers', 'Rivers & Basins'],
+        ['waterNames', 'Water Body Names'],
         ['contours', 'Contour Lines'],
       ],
     },
@@ -397,7 +398,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
 
       {/* Flyout 1: Map Layers Panel */}
       {activeFlyout === 'layers' && (
-        <div className="fixed inset-x-3 top-24 sm:inset-auto sm:absolute sm:right-14 sm:top-0 w-auto sm:w-72 p-4 glass-panel rounded-xl shadow-2xl text-xs space-y-3 z-40 max-h-[calc(100vh-11.5rem)] overflow-y-auto">
+        <div className="fixed inset-x-3 top-24 sm:inset-auto sm:absolute sm:left-14 sm:top-0 w-auto sm:w-72 p-4 glass-panel rounded-xl shadow-2xl text-xs space-y-3 z-40 max-h-[calc(100vh-11.5rem)] overflow-y-auto">
           <div className="flex items-center justify-between pb-2.5 border-b border-white/[0.08]">
             <span className="font-cinzel text-amber-100 font-semibold tracking-wide text-sm">
               Map Layers
@@ -486,7 +487,7 @@ export const FloatingToolbar: React.FC<FloatingToolbarProps> = ({
 
       {/* Flyout 2: World Generation, Continents & Feudal Hierarchy (Builder Mode Only) */}
       {brushesEnabled && activeFlyout === 'settings' && (
-        <div className="fixed inset-x-3 top-24 sm:inset-auto sm:absolute sm:right-14 sm:top-0 w-auto sm:w-80 md:w-96 p-4 bg-stone-950/95 backdrop-blur-2xl border border-stone-800 rounded-2xl shadow-2xl text-xs space-y-3 z-40 max-h-[calc(100vh-11.5rem)] overflow-y-auto">
+        <div className="fixed inset-x-3 top-24 sm:inset-auto sm:absolute sm:left-14 sm:top-0 w-auto sm:w-80 md:w-96 p-4 bg-stone-950/95 backdrop-blur-2xl border border-stone-800 rounded-2xl shadow-2xl text-xs space-y-3 z-40 max-h-[calc(100vh-11.5rem)] overflow-y-auto">
           <div className="flex items-center justify-between pb-2 border-b border-stone-800/80">
             <span className="font-cinzel text-amber-200 font-semibold tracking-wide">
               Landmass, Continents & States

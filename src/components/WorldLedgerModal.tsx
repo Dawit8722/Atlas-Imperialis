@@ -52,7 +52,10 @@ import { RealmDiplomacyEngine } from '../engine/v17GrandStrategyEngine';
 import { getArmyPositionAtProgress } from '../engine/armyPathfinding';
 import {
   buildAllRealmsFinancialOverview,
+  buildConsolidatedRealmsStatements,
+  buildConsolidatedTwoDecadeArchive,
   computeRealmFinancialStatements,
+  downloadAllRealmsConsolidatedFinancialsCsv,
   type RealmFinancialStatements,
 } from '../engine/realmAccountingEngine';
 import {
@@ -213,6 +216,8 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
   });
   const [sortKey, setSortKey] = useState<string>('default');
   const [sortDir, setSortDir] = useState<SortDir>('desc');
+  const [archiveGranularity, setArchiveGranularity] = useState<'annual' | 'monthly'>('annual');
+  const [selectedBattleRowId, setSelectedBattleRowId] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen && initialBook) {
@@ -307,6 +312,7 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
 
       return {
         realm,
+        ruler: sovereign,
         name: realm.name,
         sovereignName: sovereign ? `${sovereign.name}` : 'Vacant Throne',
         sovereignRank,
@@ -442,6 +448,8 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
           prw: Math.round(char.baseProwess || 0),
           prestige: Math.round(char.prestige || 0),
           prestigeRank: pRank.rank,
+          prestigeSummary: pRank.summary,
+          prestigeAccentClass: pRank.tierAccentClass,
           influence: inf.score,
           influenceRank: inf.rank,
           councilVoteWeight: inf.councilVoteWeight,
@@ -778,6 +786,9 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
       victor: string;
       casualties: number;
       tacticSummary: string;
+      fullNarrative?: string;
+      turningPoint?: string;
+      roundReport?: import('../types/warfare').BattleRoundReport;
       x?: number;
       y?: number;
     }> = [];
@@ -796,7 +807,10 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
           defenderCommander: b.defenderCommanderName,
           victor: b.attackerWon ? `${b.attackerCommanderName} (Atk)` : `${b.defenderCommanderName} (Def)`,
           casualties: (b.attackerCasualties || 0) + (b.defenderCasualties || 0),
-          tacticSummary: b.tacticalSummary || `${b.attackerTactic} vs ${b.defenderTactic}`,
+          tacticSummary: b.turningPoint || b.tacticalSummary || `${b.attackerTactic} vs ${b.defenderTactic}`,
+          fullNarrative: b.roundReport?.tacticalNarrative || b.tacticalNarrative,
+          turningPoint: b.roundReport?.turningPointSummary || b.turningPoint,
+          roundReport: b.roundReport,
           x: b.x,
           y: b.y,
         });
@@ -816,6 +830,7 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
         victor: rb.attackerWon ? `${rb.attackerCommanderName} (Atk)` : `${rb.defenderCommanderName} (Def)`,
         casualties: (rb.attackerCasualties || 0) + (rb.defenderCasualties || 0),
         tacticSummary: rb.shockTierLabel || rb.duelSummary || 'Pitched Engagement',
+        fullNarrative: rb.duelSummary ? `${rb.shockTierLabel || 'Pitched Engagement'}. ${rb.duelSummary}` : undefined,
         x: rb.x,
         y: rb.y,
       });
@@ -834,12 +849,38 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
           victor: ev.warRecord.status,
           casualties: ev.warRecord.totalCasualties || 0,
           tacticSummary: ev.warRecord.treatySummary || ev.warRecord.casusBelli,
+          fullNarrative: (ev.warRecord.chapters || [])
+            .map((ch) => `[${ch.year} AC] ${ch.title}: ${ch.summary}`)
+            .join('\n\n'),
+        });
+      } else if (
+        (ev.category === 'Battle' || (ev.id || '').startsWith('hist_battle') || (ev.id || '').startsWith('hist_clash') || (ev.id || '').startsWith('hist_siege_fall')) &&
+        !seen.has(`ev-${ev.id}`)
+      ) {
+        seen.add(`ev-${ev.id}`);
+        const atk = ev.primaryActorId ? charById.get(ev.primaryActorId)?.name : undefined;
+        const def = ev.secondaryActorId ? charById.get(ev.secondaryActorId)?.name : undefined;
+        const cas =
+          typeof ev.meta?.totalCasualties === 'number'
+            ? ev.meta.totalCasualties
+            : Number(ev.meta?.attackerLosses || 0) + Number(ev.meta?.defenderLosses || 0);
+        out.push({
+          id: `ev-${ev.id}`,
+          year: ev.year,
+          location: ev.title,
+          mode: (ev.id || '').startsWith('hist_siege') ? 'Siege' : 'Battle Chronicle',
+          attackerCommander: atk || 'Vanguard',
+          defenderCommander: def || 'Opposition',
+          victor: /repulse|defend/i.test(ev.title) ? (def || 'Defenders') : (atk || 'Attackers'),
+          casualties: cas,
+          tacticSummary: ev.description.split('\n')[0] || ev.title,
+          fullNarrative: ev.description,
         });
       }
     }
 
     return out;
-  }, [world.activeWars, world.recentBattles, world.history]);
+  }, [world.activeWars, world.recentBattles, world.history, charById]);
 
   // 8. ECONOMY DATASETS
   const commodityRows = useMemo(() => {
@@ -1272,14 +1313,16 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
       onClose();
     };
   } else if (activeBook === 'financials') {
+    const twoDecadeArchive = buildConsolidatedTwoDecadeArchive(world, realmFilterId);
     subTabs = [
       { id: 'overview', label: 'All Realms Summary', count: financialOverviewRows.length },
       { id: 'balance_sheet', label: 'Balance Sheet' },
       { id: 'income_statement', label: 'Income Statement' },
       { id: 'cash_flow', label: 'Cash Flow Statement' },
       { id: 'general_ledger', label: 'General Ledger' },
+      { id: 'archive_20y', label: '20-Year Archive', count: twoDecadeArchive.yearsTracked },
     ];
-    const sub = ['balance_sheet', 'income_statement', 'cash_flow', 'general_ledger'].includes(currentSubView)
+    const sub = ['balance_sheet', 'income_statement', 'cash_flow', 'general_ledger', 'archive_20y'].includes(currentSubView)
       ? currentSubView
       : 'overview';
 
@@ -1316,14 +1359,14 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
         },
         {
           key: 'totalAssets',
-          label: 'Total Assets',
+          label: 'Crown Assets',
           align: 'right',
           sortValue: (r) => r.totalAssets,
           render: (r) => <span className="font-mono tabular-nums text-stone-100">{fmtFloat(r.totalAssets, 1)}g</span>,
         },
         {
           key: 'totalDebt',
-          label: 'Total Debt',
+          label: 'Crown Debt',
           align: 'right',
           sortValue: (r) => r.totalDebt,
           render: (r) => (
@@ -1334,10 +1377,17 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
         },
         {
           key: 'netEquity',
-          label: 'Sovereign Equity',
+          label: 'Crown Equity',
           align: 'right',
           sortValue: (r) => r.netEquity,
           render: (r) => <span className="font-mono tabular-nums text-emerald-400">{fmtFloat(r.netEquity, 1)}g</span>,
+        },
+        {
+          key: 'nationalMarketWealth',
+          label: 'Market Wealth',
+          align: 'right',
+          sortValue: (r) => r.nationalMarketWealth,
+          render: (r) => <span className="font-mono tabular-nums text-stone-300">{fmtFloat(r.nationalMarketWealth, 1)}g</span>,
         },
         {
           key: 'monthlyRevenue',
@@ -1395,21 +1445,151 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
       const sumEquity = filtered.reduce((s, r) => s + r.netEquity, 0);
       const sumNetIncome = filtered.reduce((s, r) => s + r.netIncome, 0);
       kpis = [
-        { label: 'Combined Sovereign Assets', value: `${fmtNum(sumAssets)}g`, tone: 'amber' },
+        { label: 'Combined Crown Assets', value: `${fmtNum(sumAssets)}g`, tone: 'amber' },
         { label: 'Aggregate Crown Debt', value: `${fmtNum(sumDebt)}g`, tone: sumDebt > 0 ? 'rose' : 'default' },
-        { label: 'Net World Equity', value: `${fmtNum(sumEquity)}g`, tone: 'emerald' },
+        { label: 'Net Crown Equity', value: `${fmtNum(sumEquity)}g`, tone: 'emerald' },
         { label: 'Combined Monthly Net Income', value: `${fmtSigned(sumNetIncome)}g`, tone: sumNetIncome >= 0 ? 'emerald' : 'rose' },
       ];
       onRowClick = (r) => {
         setRealmFilterId(r.realm.id);
         setBookSubView('financials', 'balance_sheet');
       };
+    } else if (sub === 'archive_20y') {
+      extraHeaderNode = (
+        <div className="inline-flex rounded-lg border border-white/[0.08] bg-stone-900 p-0.5 text-xs">
+          <button
+            type="button"
+            onClick={() => setArchiveGranularity('annual')}
+            className={`rounded-md px-2.5 py-1 transition-colors cursor-pointer ${
+              archiveGranularity === 'annual' ? 'bg-amber-600/25 text-amber-200' : 'text-stone-400 hover:text-stone-200'
+            }`}
+          >
+            Annual Summary (20y)
+          </button>
+          <button
+            type="button"
+            onClick={() => setArchiveGranularity('monthly')}
+            className={`rounded-md px-2.5 py-1 transition-colors cursor-pointer ${
+              archiveGranularity === 'monthly' ? 'bg-amber-600/25 text-amber-200' : 'text-stone-400 hover:text-stone-200'
+            }`}
+          >
+            Monthly Closes (240m)
+          </button>
+        </div>
+      );
+      const sourceArchiveRows =
+        archiveGranularity === 'annual' ? twoDecadeArchive.annualRows : twoDecadeArchive.monthlyRows;
+      const filteredArchive = sourceArchiveRows.filter((r) => {
+        if (!q) return true;
+        return `${r.periodLabel} ${r.year}`.toLowerCase().includes(q);
+      });
+      columns = [
+        {
+          key: 'period',
+          label: archiveGranularity === 'annual' ? 'Fiscal Year' : 'Month Period',
+          sortValue: (r) => r.year * 100 + r.month,
+          render: (r) => (
+            <div>
+              <div className="font-mono font-medium text-amber-200">{r.periodLabel}</div>
+              <div className="text-[11px] text-stone-400">{r.realmsReporting} realm{r.realmsReporting === 1 ? '' : 's'} reporting</div>
+            </div>
+          ),
+        },
+        {
+          key: 'openingCash',
+          label: 'Opening Cash',
+          align: 'right',
+          sortValue: (r) => r.openingCrownCash,
+          render: (r) => <span className="font-mono tabular-nums text-stone-400">{fmtFloat(r.openingCrownCash, 1)}g</span>,
+        },
+        {
+          key: 'revenue',
+          label: 'Revenue',
+          align: 'right',
+          sortValue: (r) => r.totalRevenue,
+          render: (r) => <span className="font-mono tabular-nums text-emerald-300">+{fmtFloat(r.totalRevenue, 1)}g</span>,
+        },
+        {
+          key: 'expense',
+          label: 'Expense',
+          align: 'right',
+          sortValue: (r) => r.totalExpense,
+          render: (r) => <span className="font-mono tabular-nums text-rose-300">-{fmtFloat(r.totalExpense, 1)}g</span>,
+        },
+        {
+          key: 'netIncome',
+          label: 'Net Income',
+          align: 'right',
+          sortValue: (r) => r.netIncome,
+          render: (r) => (
+            <span className={`font-mono tabular-nums ${r.netIncome >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+              {r.netIncome >= 0 ? '+' : ''}
+              {fmtFloat(r.netIncome, 1)}g
+            </span>
+          ),
+        },
+        {
+          key: 'operatingCF',
+          label: 'Operating CF',
+          align: 'right',
+          sortValue: (r) => r.operatingCashFlow,
+          render: (r) => (
+            <span className={`font-mono tabular-nums ${r.operatingCashFlow >= 0 ? 'text-stone-200' : 'text-rose-400'}`}>
+              {r.operatingCashFlow >= 0 ? '+' : ''}
+              {fmtFloat(r.operatingCashFlow, 1)}g
+            </span>
+          ),
+        },
+        {
+          key: 'investingCF',
+          label: 'Investing CF',
+          align: 'right',
+          sortValue: (r) => r.investingCashFlow,
+          render: (r) => <span className="font-mono tabular-nums text-stone-300">{fmtSigned(r.investingCashFlow)}g</span>,
+        },
+        {
+          key: 'financingCF',
+          label: 'Financing CF',
+          align: 'right',
+          sortValue: (r) => r.financingCashFlow,
+          render: (r) => <span className="font-mono tabular-nums text-amber-200">{fmtSigned(r.financingCashFlow)}g</span>,
+        },
+        {
+          key: 'closingCash',
+          label: 'Closing Cash',
+          align: 'right',
+          sortValue: (r) => r.closingCrownCash,
+          render: (r) => <span className="font-mono tabular-nums font-semibold text-stone-100">{fmtFloat(r.closingCrownCash, 1)}g</span>,
+        },
+        {
+          key: 'netEquity',
+          label: 'Net Equity',
+          align: 'right',
+          sortValue: (r) => r.netEquity,
+          render: (r) => <span className="font-mono tabular-nums text-emerald-400">{fmtFloat(r.netEquity, 1)}g</span>,
+        },
+      ];
+      rows = applySort(filteredArchive, columns, (a, b) => b.year - a.year || b.month - a.month);
+      const cumRev = twoDecadeArchive.annualRows.reduce((s, r) => s + r.totalRevenue, 0);
+      const cumNet = twoDecadeArchive.annualRows.reduce((s, r) => s + r.netIncome, 0);
+      const latestEquity = twoDecadeArchive.monthlyRows[0]?.netEquity ?? 0;
+      kpis = [
+        {
+          label: 'Archive Window',
+          value: twoDecadeArchive.monthsTracked > 0
+            ? `${twoDecadeArchive.fromYear}–${twoDecadeArchive.toYear} AC (${twoDecadeArchive.monthsTracked}m)`
+            : 'No Closed Periods Yet',
+          tone: 'amber',
+        },
+        { label: 'Cumulative Revenue', value: `${fmtNum(cumRev)}g`, tone: 'emerald' },
+        { label: 'Cumulative Net Income', value: `${fmtSigned(cumNet)}g`, tone: cumNet >= 0 ? 'emerald' : 'rose' },
+        { label: 'Latest Crown Equity', value: `${fmtNum(latestEquity)}g`, tone: 'amber' },
+      ];
     } else {
-      const targetRealmId =
-        realmFilterId !== 'all'
-          ? realmFilterId
-          : world.playerRealmId || world.realms?.[0]?.id || '';
-      const computed = targetRealmId ? computeRealmFinancialStatements(targetRealmId, world) : null;
+      const computed =
+        realmFilterId === 'all'
+          ? buildConsolidatedRealmsStatements(world)
+          : computeRealmFinancialStatements(realmFilterId, world);
       if (computed) {
         activeFinancialStatementView = {
           statements: computed,
@@ -1719,9 +1899,9 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
         align: 'right',
         sortValue: (r) => r.prestige,
         render: (r) => (
-          <div className="text-right">
+          <div className="text-right cursor-help" title={`${r.prestigeRank}: ${r.prestigeSummary}`}>
             <div className="font-mono tabular-nums text-amber-200">{fmtNum(r.prestige)}</div>
-            <div className="text-[10px] text-stone-400">{r.prestigeRank}</div>
+            <div className={`text-[10px] ${r.prestigeAccentClass}`}>{r.prestigeRank}</div>
           </div>
         ),
       },
@@ -2040,7 +2220,7 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
     } else {
       const filtered = battleRows.filter((b) => {
         if (!q) return true;
-        return `${b.location} ${b.mode} ${b.attackerCommander} ${b.defenderCommander} ${b.victor} ${b.tacticSummary}`.toLowerCase().includes(q);
+        return `${b.location} ${b.mode} ${b.attackerCommander} ${b.defenderCommander} ${b.victor} ${b.tacticSummary} ${b.fullNarrative || ''}`.toLowerCase().includes(q);
       });
       columns = [
         { key: 'year', label: 'Year', align: 'right', sortValue: (r) => r.year, render: (r) => <span className="font-mono tabular-nums text-amber-200">{r.year}</span> },
@@ -2048,7 +2228,7 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
         { key: 'cmdrs', label: 'Commanders', sortValue: (r) => r.attackerCommander, render: (r) => <span className="text-xs text-stone-200">{r.attackerCommander} vs {r.defenderCommander}</span> },
         { key: 'victor', label: 'Outcome', sortValue: (r) => r.victor, render: (r) => <span className="text-xs text-emerald-300">{r.victor}</span> },
         { key: 'casualties', label: 'Casualties', align: 'right', sortValue: (r) => r.casualties, render: (r) => <span className="font-mono tabular-nums text-rose-300">{fmtNum(r.casualties)}</span> },
-        { key: 'tactic', label: 'Tactical Notes', sortValue: (r) => r.tacticSummary, render: (r) => <span className="text-xs text-stone-400 truncate block max-w-[260px]">{r.tacticSummary}</span> },
+        { key: 'tactic', label: 'Tactical Dispatch', sortValue: (r) => r.tacticSummary, render: (r) => <span className="text-xs text-stone-300 line-clamp-2 max-w-[340px]">{r.tacticSummary}</span> },
       ];
       rows = applySort(filtered, columns, (a, b) => b.year - a.year || b.casualties - a.casualties);
       kpis = [
@@ -2058,10 +2238,7 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
         { label: 'Last Stands / Sallies', value: fmtNum(filtered.filter((b) => b.mode === 'Last Stand' || b.mode === 'Garrison Sally').length), tone: 'amber' },
       ];
       onRowClick = (r) => {
-        if (typeof r.x === 'number' && typeof r.y === 'number') {
-          onCenterPoint(r.x, r.y, 1.5);
-          onClose();
-        }
+        setSelectedBattleRowId((prev) => (prev === r.id ? null : r.id));
       };
     }
   } else if (activeBook === 'economy') {
@@ -2177,17 +2354,35 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
       };
     } else {
       const combined = [
-        ...bankingRows.banks.map((bk) => ({
-          rowType: 'Bank House',
-          name: bk.name,
-          subtitle: `${bk.patricianName || 'Patrician'} (${bk.houseName || 'Guild'}) · HQ: ${burgById.get(bk.headquartersBurgId)?.name || '—'}`,
-          metricA: fmtNum(bk.treasury) + 'g',
-          metricNum: bk.treasury,
-          metricB: `${fmtFloat(bk.baseInterestRate * 100, 1)}% APR`,
-          status: bk.isSolvent === false ? 'Insolvent' : 'Solvent',
-          realmId: burgById.get(bk.headquartersBurgId)?.stateId || '',
-          burg: burgById.get(bk.headquartersBurgId),
-        })),
+        ...bankingRows.banks.map((bk) => {
+          const specLabel =
+            bk.specialty === 'military_order' || bk.isMilitaryOrder
+              ? 'Sacred Order'
+              : bk.specialty === 'mining_consortium'
+              ? 'Mining Syndicate'
+              : bk.specialty === 'maritime_exchange'
+              ? 'Maritime Exchange'
+              : bk.specialty === 'merchant_bourse'
+              ? 'Merchant Bourse'
+              : bk.specialty === 'lombard_broker'
+              ? 'Lombard Broker'
+              : bk.specialty === 'regional_clearinghouse'
+              ? 'Regional House'
+              : 'Bank House';
+          const isFrozen = Boolean(bk.creditFreezeUntilYear && bk.creditFreezeUntilYear >= (world.currentYear || 1042));
+          const liqNote = bk.liquidityRatio !== undefined ? ` · ${Math.round(bk.liquidityRatio * 100)}% Liq` : '';
+          return {
+            rowType: specLabel,
+            name: bk.name,
+            subtitle: `${bk.patricianName || 'Patrician'} (${bk.houseName || 'Guild'}) · HQ: ${burgById.get(bk.headquartersBurgId)?.name || '—'}${bk.syndicateShares?.length ? ` · ${bk.syndicateShares.length} Partners` : ''}`,
+            metricA: fmtNum(bk.treasury) + 'g',
+            metricNum: bk.treasury,
+            metricB: `${fmtFloat(bk.baseInterestRate * 100, 1)}% APR${liqNote}`,
+            status: bk.isSolvent === false ? 'Insolvent' : isFrozen ? 'Frozen' : 'Solvent',
+            realmId: burgById.get(bk.headquartersBurgId)?.stateId || '',
+            burg: burgById.get(bk.headquartersBurgId),
+          };
+        }),
         ...bankingRows.loans.map((ln) => ({
           rowType: 'Sovereign Loan',
           name: `${charById.get(ln.borrowerId)?.name || ln.borrowerId} -> ${ln.bankName}`,
@@ -2248,10 +2443,53 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
       const filtered = realmRows.filter((r) => {
         if (realmFilterId !== 'all' && r.realm.id !== realmFilterId) return false;
         if (!q) return true;
-        return `${r.name} ${r.government} ${r.realm.sovereigntyCharter?.title || ''}`.toLowerCase().includes(q);
+        const sovName = r.ruler?.name || '';
+        return `${r.name} ${sovName} ${r.government} ${r.realm.sovereigntyCharter?.title || ''}`.toLowerCase().includes(q);
       });
       columns = [
         { key: 'realm', label: 'Realm', sortValue: (r) => r.name, render: (r) => <span className="text-stone-100 font-medium">{r.name}</span> },
+        {
+          key: 'ruler',
+          label: 'Sovereign & Chancellor',
+          sortValue: (r) => r.ruler?.name || '',
+          render: (r) => {
+            const chancellor = (world.characters || []).find(
+              (c) => c.isAlive !== false && c.realmId === r.realm.id && c.role === 'Chancellor'
+            );
+            return (
+              <div className="text-xs space-y-0.5">
+                {r.ruler ? (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSelectCharacter(r.ruler!);
+                      onClose();
+                    }}
+                    className="text-amber-200 hover:text-amber-100 hover:underline font-medium block text-left cursor-pointer"
+                  >
+                    {r.ruler.name}
+                  </button>
+                ) : (
+                  <span className="text-stone-400">Interregnum</span>
+                )}
+                {chancellor && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSelectCharacter(chancellor);
+                      onClose();
+                    }}
+                    className="text-[11px] text-stone-400 hover:text-amber-200 hover:underline block text-left cursor-pointer"
+                  >
+                    Chancellor: {chancellor.name}
+                  </button>
+                )}
+              </div>
+            );
+          },
+        },
         { key: 'gov', label: 'Polity & Charter', sortValue: (r) => r.government, render: (r) => <div className="text-xs"><div className="text-stone-200">{r.government}</div><div className="text-stone-400">{r.realm.sovereigntyCharter ? r.realm.sovereigntyCharter.title : 'Standard Crown Charter'}</div></div> },
         { key: 'laws', label: 'Succession / Auth / Justice', sortValue: () => laws?.succession || '', render: () => <span className="text-xs text-stone-300">{laws ? `${laws.succession} (${laws.gender}) · ${laws.authority} · ${laws.justice}` : 'Feudal Custom'}</span> },
         { key: 'regime', label: 'Institutional Regime', sortValue: () => health?.regimeType || '', render: () => <span className="text-xs text-amber-200">{health?.regimeType || sys?.votingSystem || 'Feudal Court'}</span> },
@@ -2277,6 +2515,37 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
       });
       columns = [
         { key: 'realm', label: 'Realm', sortValue: (r) => r.realmName, render: (r) => <span className="text-stone-100 font-medium">{r.realmName}</span> },
+        {
+          key: 'steward',
+          label: 'Steward / Sovereign',
+          sortValue: (r) => {
+            const st = (world.characters || []).find((c) => c.isAlive !== false && c.realmId === r.realmId && c.role === 'Steward');
+            const sov = r.realm?.rulerId ? charById.get(r.realm.rulerId) : undefined;
+            return st?.name || sov?.name || '';
+          },
+          render: (r) => {
+            const st = (world.characters || []).find(
+              (c) => c.isAlive !== false && c.realmId === r.realmId && c.role === 'Steward'
+            );
+            const sov = r.realm?.rulerId ? charById.get(r.realm.rulerId) : undefined;
+            const target = st || sov;
+            return target ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectCharacter(target);
+                  onClose();
+                }}
+                className="text-xs text-amber-200 hover:text-amber-100 hover:underline text-left cursor-pointer"
+              >
+                {target.name} <span className="text-stone-500">({target.role})</span>
+              </button>
+            ) : (
+              <span className="text-xs text-stone-500">Council Steward</span>
+            );
+          },
+        },
         { key: 'crown', label: 'Crown Land %', align: 'right', sortValue: (r) => r.crownLand, render: (r) => <span className="font-mono tabular-nums text-amber-200">{r.crownLand}%</span> },
         { key: 'nob', label: 'Nobility (Loy / Inf)', align: 'right', sortValue: (r) => r.nobilityLoyalty, render: (r) => <span className="font-mono tabular-nums text-stone-200">{r.nobilityLoyalty}% / {r.nobilityInf}%</span> },
         { key: 'clg', label: 'Clergy (Loy / Inf)', align: 'right', sortValue: (r) => r.clergyLoyalty, render: (r) => <span className="font-mono tabular-nums text-stone-200">{r.clergyLoyalty}% / {r.clergyInf}%</span> },
@@ -2292,13 +2561,39 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
         { label: 'Disloyal Estates (<30%)', value: fmtNum(filtered.filter((e) => e.nobilityLoyalty < 30 || e.clergyLoyalty < 30 || e.burgherLoyalty < 30).length), tone: 'rose' },
       ];
       onRowClick = (r) => {
-        if (r.realm) { onSelectRealm(r.realm); onClose(); }
+        if (r.realm) { onSelectRealm(r.realm); if (onOpenGovernance) onOpenGovernance(); onClose(); }
       };
     } else {
-      const filtered = billRows.filter((b) => !q || `${b.title} ${b.category} ${b.proposedValue} ${b.status}`.toLowerCase().includes(q));
+      const enrichedBills = billRows.map((b) => {
+        const sponsor = b.proposerId ? charById.get(b.proposerId) : undefined;
+        const sponsorRealm = sponsor?.realmId ? realmById.get(sponsor.realmId) : undefined;
+        return { ...b, sponsor, sponsorRealm };
+      });
+      const filtered = enrichedBills.filter((b) => !q || `${b.title} ${b.category} ${b.proposedValue} ${b.status} ${b.sponsor?.name || ''}`.toLowerCase().includes(q));
       columns = [
         { key: 'year', label: 'Year', align: 'right', sortValue: (r) => r.proposedYear, render: (r) => <span className="font-mono tabular-nums text-stone-400">{r.proposedYear}</span> },
         { key: 'title', label: 'Bill / Reform', sortValue: (r) => r.title, render: (r) => <div><div className="text-stone-100 font-medium">{r.title}</div><div className="text-[11px] text-stone-400">{r.previousValue} → {r.proposedValue}</div></div> },
+        {
+          key: 'proposer',
+          label: 'Proposer',
+          sortValue: (r) => r.sponsor?.name || '',
+          render: (r) =>
+            r.sponsor ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectCharacter(r.sponsor!);
+                  onClose();
+                }}
+                className="text-xs text-amber-200 hover:text-amber-100 hover:underline text-left cursor-pointer"
+              >
+                {r.sponsor.name} <span className="text-stone-500">({r.sponsor.role})</span>
+              </button>
+            ) : (
+              <span className="text-xs text-stone-500">Privy Council</span>
+            ),
+        },
         { key: 'aye', label: 'Aye %', align: 'right', sortValue: (r) => r.ayePct, render: (r) => <span className="font-mono tabular-nums text-amber-200">{Math.round((r.ayePct || 0) * 100)}%</span> },
         { key: 'status', label: 'Outcome', sortValue: (r) => r.status, render: (r) => <span className={`text-xs ${r.status === 'Enacted' ? 'text-emerald-400' : r.status === 'Rejected' ? 'text-rose-400' : 'text-amber-300'}`}>{r.status}</span> },
       ];
@@ -2309,6 +2604,19 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
         { label: 'Enacted Laws', value: fmtNum(filtered.filter((b) => b.status === 'Enacted').length), tone: 'emerald' },
         { label: 'Rejected Bills', value: fmtNum(filtered.filter((b) => b.status === 'Rejected').length), tone: 'rose' },
       ];
+      onRowClick = (r) => {
+        if (r.sponsorRealm) {
+          onSelectRealm(r.sponsorRealm);
+          if (onOpenGovernance) onOpenGovernance();
+          onClose();
+        } else if (r.sponsor) {
+          onSelectCharacter(r.sponsor);
+          onClose();
+        } else if (onOpenGovernance) {
+          onOpenGovernance();
+          onClose();
+        }
+      };
     }
   } else if (activeBook === 'cultures') {
     subTabs = [
@@ -2490,6 +2798,17 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
+            {activeBook === 'financials' && (
+              <button
+                type="button"
+                onClick={() => downloadAllRealmsConsolidatedFinancialsCsv(world)}
+                className="flex items-center gap-1.5 rounded-lg border border-amber-500/45 bg-amber-950/50 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-900/60 hover:text-white transition-colors cursor-pointer"
+                title="Download consolidated financial statements and two-decade (20-year / 240-month) history for all realms at once"
+              >
+                <Download className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                <span>Download All-Realms Consolidated (CSV)</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -2650,18 +2969,16 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
 
                 {activeBook !== 'cultures' && (
                   <select
-                    value={
-                      activeFinancialStatementView
-                        ? activeFinancialStatementView.statements.realm.id
-                        : realmFilterId
-                    }
+                    value={realmFilterId}
                     onChange={(e) => setRealmFilterId(e.target.value)}
-                    className="rounded-lg border border-white/[0.08] bg-stone-900 px-2.5 py-1.5 text-xs text-stone-200 focus:border-amber-500/60 focus:outline-none cursor-pointer max-w-[210px]"
-                    aria-label={activeFinancialStatementView ? 'Select Realm Statement' : 'Filter by Realm'}
+                    className="rounded-lg border border-white/[0.08] bg-stone-900 px-2.5 py-1.5 text-xs text-stone-200 focus:border-amber-500/60 focus:outline-none cursor-pointer max-w-[230px]"
+                    aria-label={activeFinancialStatementView ? 'Select Realm or Consolidated Statement' : 'Filter by Realm'}
                   >
-                    {!activeFinancialStatementView && (
-                      <option value="all">All Realms ({world.realms?.length || 0})</option>
-                    )}
+                    <option value="all">
+                      {activeBook === 'financials'
+                        ? `Consolidated — All Realms (${world.realms?.length || 0})`
+                        : `All Realms (${world.realms?.length || 0})`}
+                    </option>
                     {(world.realms || []).map((r) => (
                       <option key={r.id} value={r.id}>
                         {r.name}
@@ -2689,6 +3006,7 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
                 <RealmFinancialStatementsView
                   statements={activeFinancialStatementView.statements}
                   activeStatement={activeFinancialStatementView.tab}
+                  onExportConsolidatedCsv={() => downloadAllRealmsConsolidatedFinancialsCsv(world)}
                 />
               ) : rows.length === 0 ? (
                 <div className="flex h-full min-h-[260px] flex-col items-center justify-center p-8 text-center">
@@ -2780,6 +3098,61 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
                   </tbody>
                 </table>
               )}
+
+              {activeBook === 'warfare' && currentSubView === 'battles' && selectedBattleRowId && (() => {
+                const detail = battleRows.find((b) => b.id === selectedBattleRowId);
+                if (!detail) return null;
+                return (
+                  <div className="m-3 p-4 rounded-xl bg-stone-950/90 border border-amber-500/35 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] pb-2">
+                      <div>
+                        <div className="text-sm font-serif font-bold text-amber-200">
+                          {detail.location} ({detail.year} AC · {detail.mode})
+                        </div>
+                        <div className="text-xs text-stone-400">
+                          {detail.attackerCommander} vs. {detail.defenderCommander} · Victor: {detail.victor} ({fmtNum(detail.casualties)} casualties)
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {typeof detail.x === 'number' && typeof detail.y === 'number' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onCenterPoint(detail.x!, detail.y!, 1.5);
+                              onClose();
+                            }}
+                            className="px-2.5 py-1 rounded border border-amber-500/40 bg-amber-600/20 text-[11px] font-medium text-amber-200 hover:bg-amber-600/30 cursor-pointer"
+                          >
+                            Locate Field
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setSelectedBattleRowId(null)}
+                          className="px-2 py-1 rounded border border-white/10 bg-stone-900 text-[11px] text-stone-400 hover:text-white cursor-pointer"
+                        >
+                          Close
+                        </button>
+                      </div>
+                    </div>
+                    {detail.turningPoint && (
+                      <div className="text-xs text-amber-100 bg-amber-950/25 border border-amber-500/25 rounded p-2">
+                        <span className="font-semibold text-amber-300">Turning Point: </span>
+                        {detail.turningPoint}
+                      </div>
+                    )}
+                    <div className="text-xs text-stone-200 leading-relaxed whitespace-pre-line">
+                      {detail.fullNarrative || detail.tacticSummary}
+                    </div>
+                    {detail.roundReport?.heroicDeeds && detail.roundReport.heroicDeeds.length > 0 && (
+                      <div className="text-[11px] text-emerald-300 pt-1 border-t border-white/[0.06]">
+                        <span className="font-semibold">Heroic Deeds: </span>
+                        {detail.roundReport.heroicDeeds.join(' · ')}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Footer Status Line */}

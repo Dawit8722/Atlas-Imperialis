@@ -1,3 +1,4 @@
+import { makeUniqueId } from '../utils/uniqueId';
 import type {
   Character,
   CharacterMemory,
@@ -12,7 +13,9 @@ import {
   computeAIStrategyWeight,
   getV17Trait,
 } from './v17TraitDB';
-import { sanitizeChronicleText, sanitizeHouseName } from './namingEngine';
+import { resolveLinguisticFamily, sanitizeChronicleText, sanitizeHouseName } from './namingEngine';
+import { recordRealmBudgetExtra } from './economyEngine';
+import { worldRand } from './proceduralDepthCore';
 
 export interface PersonalityProfile {
   headline: string;
@@ -49,6 +52,14 @@ const OFFICE_TO_PASSION_KEYS: Record<string, SkillPassionKey[]> = {
   'Smuggler King': ['intrigue'],
   'Court Chaplain': ['learning'],
   'Court Physician': ['learning'],
+  'Grand Admiral': ['martial', 'stewardship'],
+  'Master of the Mint': ['stewardship', 'learning'],
+  'High Archivist': ['learning', 'diplomacy'],
+  'Lord Constable': ['martial', 'prowess'],
+  'Caravan Warden': ['stewardship', 'martial'],
+  'Grand Inquisitor': ['intrigue', 'learning'],
+  'High Almoner': ['diplomacy', 'learning'],
+  'Keeper of Rites': ['learning', 'diplomacy'],
 };
 
 const SKILL_KEYS: readonly SkillPassionKey[] = [
@@ -107,6 +118,49 @@ export function formatCharacterDisplayName(
   if (!cleanEp) return cleanName;
   if (cleanName.toLowerCase().endsWith(cleanEp.toLowerCase())) return cleanName;
   return `${cleanName} ${cleanEp}`;
+}
+
+/**
+ * Ensures any gendered noble/civic honorific agrees with the character's gender
+ * (e.g. preventing "Count of Misksahel Layra", "Baroness of Volow Igoslav", "Lady Mayor Carlanzo").
+ */
+export function alignTitleToGender(
+  title: string | undefined | null,
+  gender: 'male' | 'female' | undefined | null
+): string {
+  if (!title) return '';
+  const trimmed = title.trim();
+  if (!trimmed || (gender !== 'male' && gender !== 'female')) return trimmed;
+
+  const isFem = gender === 'female';
+  const pairs: Array<[RegExp, string, string]> = [
+    [/\b(Empress|Emperor)\b/gi, 'Emperor', 'Empress'],
+    [/\b(Queen|King)\b/gi, 'King', 'Queen'],
+    [/\b(Grand\s+Duchess|Grand\s+Duke)\b/gi, 'Grand Duke', 'Grand Duchess'],
+    [/\b(Archduchess|Archduke)\b/gi, 'Archduke', 'Archduchess'],
+    [/\b(Duchess|Duke)\b/gi, 'Duke', 'Duchess'],
+    [/\b(Margravine|Margrave)\b/gi, 'Margrave', 'Margravine'],
+    [/\b(Viscountess|Viscount)\b/gi, 'Viscount', 'Viscountess'],
+    [/\b(Countess|Count)\b/gi, 'Count', 'Countess'],
+    [/\bEarl\b/gi, 'Earl', 'Countess'],
+    [/\b(Baroness|Baron)\b/gi, 'Baron', 'Baroness'],
+    [/\b(Lady\s+Mayor|Lord\s+Mayor)\b/gi, 'Lord Mayor', 'Lady Mayor'],
+    [/\b(Crown\s+Princess|Crown\s+Prince)\b/gi, 'Crown Prince', 'Crown Princess'],
+    [/\b(Princess|Prince)\b/gi, 'Prince', 'Princess'],
+    [/\b(Heiress|Heir)\b/gi, 'Heir', 'Heiress'],
+    [/\b(Lady|Lord)\b/gi, 'Lord', 'Lady'],
+  ];
+
+  // Match only the leading/title honorific phrases, avoiding mangling place names after "of "
+  const ofIdx = trimmed.search(/\s+of\s+/i);
+  const head = ofIdx >= 0 ? trimmed.slice(0, ofIdx) : trimmed;
+  const tail = ofIdx >= 0 ? trimmed.slice(ofIdx) : '';
+
+  let alignedHead = head;
+  for (const [rx, maleForm, femForm] of pairs) {
+    alignedHead = alignedHead.replace(rx, isFem ? femForm : maleForm);
+  }
+  return `${alignedHead}${tail}`;
 }
 
 /**
@@ -1029,7 +1083,12 @@ export function refreshCharacterMoodAndStress(
 
     if (roll === 0) {
       const gain = 65;
-      realm.treasury = Math.round(((realm.treasury || 0) + gain) * 10) / 10;
+      const prevT = realm.treasury || 0;
+      realm.treasury = Math.round((prevT + gain) * 10) / 10;
+      const actualGain = Math.round((realm.treasury - prevT) * 10) / 10;
+      if (actualGain > 0) {
+        recordRealmBudgetExtra(realm, world, 'customsTariffs', actualGain);
+      }
       if (homeBurg) {
         homeBurg.tradeVolume = Math.round((homeBurg.tradeVolume || 40) + 18);
       }
@@ -1039,8 +1098,8 @@ export function refreshCharacterMoodAndStress(
         label: 'Sovereign Trade Inspiration',
         detail: `Serene clarity inspired a royal merchant charter in ${homeBurg?.name || realm.name} (+${gain}g).`,
       });
-      world.history.unshift({
-        id: `hist_insp_trade_${char.id}_${world.currentYear}`,
+      world.history.push({
+        id: makeUniqueId(`hist_insp_trade_${char.id}_${world.currentYear}`),
         year: world.currentYear,
         title: `Sovereign Inspiration: Royal Trade Charter`,
         category: 'Diplomacy',
@@ -1058,10 +1117,19 @@ export function refreshCharacterMoodAndStress(
         label: 'Martial Quartermaster Reform',
         detail: `Streamlined musters cut professional regiment recruitment costs by 25%.`,
       });
-      world.history.unshift({
-        id: `hist_insp_arms_${char.id}_${world.currentYear}`,
+      const drillTitles = [
+        'Quartermaster Drill',
+        'Supply-Train Charter',
+        'Garrison Muster Ledger',
+        'Arsenal Standardization',
+        'Marching-Pack Reform',
+        'Baggage-Wagon Ordinance',
+      ];
+      const dTitle = drillTitles[(char.id.length + (world.currentYear || 1042) + (char.baseMartial || 0)) % drillTitles.length];
+      world.history.push({
+        id: makeUniqueId(`hist_insp_arms_${char.id}_${world.currentYear}`),
         year: world.currentYear,
-        title: `Sovereign Inspiration: Quartermaster Drill`,
+        title: `Sovereign Inspiration: ${dTitle}`,
         category: 'War & Conquest',
         description: sanitizeChronicleText(
           `${formatCharacterDisplayName(char)} devised an efficient muster table, cutting next regiment recruitment costs by 25%.`
@@ -1077,8 +1145,8 @@ export function refreshCharacterMoodAndStress(
         label: 'Patron of a Crown Masterwork',
         detail: `Commissioned an enduring chronicle & illuminated regalia (+40 Prestige).`,
       });
-      world.history.unshift({
-        id: `hist_insp_art_${char.id}_${world.currentYear}`,
+      world.history.push({
+        id: makeUniqueId(`hist_insp_art_${char.id}_${world.currentYear}`),
         year: world.currentYear,
         title: `Sovereign Inspiration: Royal Masterwork`,
         category: 'Dynastic Drama',
@@ -1116,61 +1184,513 @@ export type EpithetTrigger =
   | 'scholar'
   | 'reveler';
 
+const EPITHET_VARIANT_POOLS: Record<EpithetTrigger, readonly string[]> = {
+  one_eyed: [
+    'the One-Eyed',
+    'Half-Sight',
+    'the Cyclops',
+    'of the Black Patch',
+    'Glass-Eye',
+    'the Blind-Side',
+    'the Watchful',
+    'Ravens-Eye',
+    'the Grim-Eyed',
+    'Single-Gaze',
+  ],
+  scarred: [
+    'the Scarred',
+    'Iron-Brow',
+    'the Cleft-Cheek',
+    'Battle-Marked',
+    'of the Red Seam',
+    'Grey-Scar',
+    'the Twice-Struck',
+    'the Grim-Visaged',
+    'the Sundered',
+    'Steel-Bitten',
+  ],
+  kinslayer: [
+    'the Kin-Slayer',
+    'the Fratricide',
+    'Blood-Cursed',
+    'of the Red Hearth',
+    'the Hearth-Breaker',
+    'the Accursed',
+    'Blood-Handed',
+    'the Oath-Blighted',
+  ],
+  siege_victor: [
+    'the Siege-Breaker',
+    'Wall-Shatterer',
+    'Gate-Render',
+    'Bastion-Bane',
+    'the Battering Ram',
+    'Stone-Breaker',
+    'Tower-Feller',
+    'the Stormer',
+    'Iron-Trench',
+    'Keep-Crusher',
+  ],
+  bankruptcy: [
+    'the Penniless',
+    'Empty-Coffers',
+    'the Debt-Crowned',
+    'Copper-Crown',
+    'the Ruined',
+    'Lack-Gold',
+    'the Spendthrift',
+    'Hollow-Purse',
+    'the Beggar-Lord',
+    'of the Bare Vault',
+  ],
+  plague_survivor: [
+    'the Undying',
+    'Pale-Breathed',
+    'Plague-Born',
+    'the Spared',
+    'Death-Cheater',
+    'Ash-Lungs',
+    'the Pale-Marked',
+    'Grave-Spurned',
+    'the Blight-Proof',
+    'the Unclaimed',
+  ],
+  spymaster: [
+    'the Spider',
+    'the Whisperer',
+    'Velvet-Dagger',
+    'of the Hundred Ears',
+    'the Shadow-Hand',
+    'Night-Scribe',
+    'the Rook',
+    'Keyhole-Lord',
+    'the Veiled',
+    'the Quiet Blade',
+  ],
+  lawgiver: [
+    'the Lawgiver',
+    'the Codifier',
+    'of the Iron Charter',
+    'the Arbiter',
+    'the Scales-Keeper',
+    'the Justiciar',
+    'the Upright',
+    'the Charter-Maker',
+    'the Fair-Handed',
+    'of the High Assize',
+  ],
+  pious: [
+    'the Pious',
+    'the Confessor',
+    'the Devout',
+    'Candle-Bearer',
+    'the Pilgrim-Lord',
+    'the Anointed',
+    'the Vesper-Kept',
+    'the Penitent',
+    'the Sanctified',
+    'of the Hairshirt',
+  ],
+  tourney: [
+    'of the Golden Lance',
+    'the Tilt-Master',
+    'the Unhorsed-None',
+    'Silver-Spur',
+    'the Lists-King',
+    'Splinter-Lance',
+    'the Laurel-Crowned',
+    'the Pavise-Breaker',
+    'of the Red Plume',
+    'the Gallant',
+  ],
+  king_slayer: [
+    'the King-Slayer',
+    'Crown-Breaker',
+    'the Regicide',
+    'Throne-Feller',
+    'Sceptre-Bane',
+    'the Sovereign-Slayer',
+    'Anointed-Bane',
+    'the Crown-Reaver',
+  ],
+  gatekeeper: [
+    'the Gatekeeper',
+    'the Bulwark',
+    'Shield of the Marches',
+    'the Unyielding',
+    'Wall-Warden',
+    'the Iron-Gate',
+    'Pass-Holder',
+    'the Bastion',
+    'the Steadfast',
+    'the Warden',
+  ],
+  hare: [
+    'the Hare',
+    'Swift-Heel',
+    'the Faint-Heart',
+    'Turn-Cloak',
+    'the Wind-Fleeing',
+    'the Craven',
+    'Fleet-Foot',
+    'the Pale-Spur',
+    'the Shy-Blade',
+    'the Retreat-Maker',
+  ],
+  scourge: [
+    'the Scourge',
+    'the Ash-Maker',
+    'Torch-Bearer',
+    'the Ravager',
+    'Red-Winter',
+    'the Dread',
+    'Hearth-Burner',
+    'the Ruin-Bringer',
+    'the Black-Banner',
+    'the Ruthless',
+  ],
+  seducer: [
+    'the Heartbreaker',
+    'the Silver-Tongued',
+    'the Rose-Thief',
+    'the Enchanting',
+    'of the Silk Bower',
+    'the Wanton',
+    'the Charmer',
+    'Sweet-Vow',
+    'the Gallant-Rogue',
+    'the Love-Struck',
+  ],
+  duelist: [
+    'the Blade',
+    'Steel-Hand',
+    'the Red-Point',
+    'Quick-Edge',
+    'the Duelist',
+    'Iron-Wrist',
+    'the First-Blood',
+    'the Unscathed',
+    'Sword-Saint',
+    'the Keen',
+  ],
+  builder: [
+    'the Builder',
+    'the Mason-Lord',
+    'Stone-Raiser',
+    'the Founder',
+    'of the High Towers',
+    'the Architect',
+    'Bridge-Maker',
+    'the Quarrier',
+    'the Spire-Crowned',
+    'the Steward-King',
+  ],
+  peacemaker: [
+    'the Peacemaker',
+    'the Olive-Crowned',
+    'the Conciliator',
+    'Truce-Weaver',
+    'the Gentle',
+    'the Accord-Keeper',
+    'the Pacific',
+    'the Mender',
+    'the Calm',
+    'the Covenant-Maker',
+  ],
+  scholar: [
+    'the Wise',
+    'the Chronicler',
+    'the Learned',
+    'Ink-Stained',
+    'the Philosopher',
+    'Star-Gazer',
+    'the Polymath',
+    'the Archivist',
+    'the Sage',
+    'of the Great Library',
+  ],
+  reveler: [
+    'the Merry',
+    'the Feast-Maker',
+    'Golden-Cup',
+    'the Jovial',
+    'the Wine-Crowned',
+    'Mirth-Bringer',
+    'the Open-Handed',
+    'the Reveler',
+    'the Song-Lover',
+    'the Banquet-Lord',
+  ],
+};
+
+const CULTURAL_TRIGGER_EPITHETS: Partial<
+  Record<string, Partial<Record<EpithetTrigger, readonly string[]>>>
+> = {
+  skaldic: {
+    siege_victor: ['Shield-Splitter', 'Oar-Breaker', 'Timber-Burner'],
+    scourge: ['Bloodaxe', 'the Red-Sailed', 'Raven-Feeder'],
+    lawgiver: ['Law-Speaker', 'Thing-Holder', 'the Oath-Keeper'],
+    duelist: ['the Holmgang-Victor', 'Iron-Sark', 'Wolf-Fang'],
+    gatekeeper: ['Fjord-Ward', 'Ice-Shield'],
+  },
+  qadiri: {
+    siege_victor: ['Al-Mansur', 'Gate-of-Bronze', 'the Victorious'],
+    lawgiver: ['Al-Adil', 'Al-Rashid', 'the Rightly-Guided'],
+    scholar: ['Star-Reader', 'the Astrolabe-Sage', 'the Illuminator'],
+    pious: ['the Crescent-Keeper', 'of the Minaret'],
+    builder: ['the Cistern-Maker', 'of the Marble Dome'],
+  },
+  byzantion: {
+    siege_victor: ['the Poliorcetes', 'the Strategos', 'the Unconquered'],
+    lawgiver: ['the Nomothete', 'the Basilike', 'the Codifier'],
+    scholar: ['the Philosopher', 'the Porphyrogenitus', 'the Rhetor'],
+    spymaster: ['of the Purple Ink', 'the Logothete of Shadows'],
+  },
+  steppic: {
+    siege_victor: ['Wall-Trampler', 'Thunder-Hoof', 'Sky-Arrow'],
+    scourge: ['the Steppe-Fire', 'Wolf-Bane', 'the Iron-Stirrup'],
+    duelist: ['Bow-Master', 'Hawk-Eye'],
+  },
+  kharaz: {
+    siege_victor: ['Stonehammer', 'Anvil-Fist', 'Delve-Breaker'],
+    builder: ['Deepdelver', 'the Keystone-Maker', 'Runesmith'],
+    gatekeeper: ['Ironbeard', 'Pass-Warden'],
+  },
+  ostlandic: {
+    siege_victor: ['the Iron Boyar', 'Grad-Breaker'],
+    scourge: ['the Terrible', 'Winter-Wolf'],
+    lawgiver: ['the Fair Sun', 'the Grand-Arbitrator'],
+    builder: ['the Grad-Builder', 'Timber-Lord'],
+  },
+  iberan: {
+    siege_victor: ['el Campeador', 'the Reconqueror', 'Iron-Lance'],
+    pious: ['the Crusade-Vowed', 'of the Silver Cross'],
+    lawgiver: ['el Sabio', 'the Fuero-Maker'],
+  },
+  maritime: {
+    builder: ['the Doge-Builder', 'of the Arsenal'],
+    peacemaker: ['the Serene', 'the Treaty-Broker'],
+    siege_victor: ['the Corsair-Bane', 'Sea-Lord'],
+  },
+};
+
+const EPITHET_RARITY_CHANCE: Record<EpithetTrigger, number> = {
+  kinslayer: 0.42,
+  king_slayer: 0.36,
+  scourge: 0.05,
+  siege_victor: 0.045,
+  gatekeeper: 0.04,
+  bankruptcy: 0.045,
+  lawgiver: 0.025,
+  pious: 0.025,
+  peacemaker: 0.03,
+  builder: 0.025,
+  scholar: 0.02,
+  spymaster: 0.025,
+  duelist: 0.025,
+  tourney: 0.015,
+  one_eyed: 0.025,
+  scarred: 0.01,
+  plague_survivor: 0.01,
+  hare: 0.02,
+  seducer: 0.015,
+  reveler: 0.01,
+};
+
+const EPITHET_GLOBAL_COOLDOWN_YEARS = 8;
+const EPITHET_PER_REALM_COOLDOWN_YEARS = 20;
+
+function getEpithetAwardYear(char: Character): number | undefined {
+  const stamped = (char as Character & { epithetYear?: number }).epithetYear;
+  if (typeof stamped === 'number' && Number.isFinite(stamped)) return stamped;
+  if (char.memories && char.epithet) {
+    for (let i = char.memories.length - 1; i >= 0; i--) {
+      const m = char.memories[i];
+      if (m.label?.startsWith('Known as "') && typeof m.year === 'number') {
+        return m.year;
+      }
+    }
+  }
+  return undefined;
+}
+
 export function maybeAwardEpithet(
   char: Character | undefined,
   trigger: EpithetTrigger,
   world?: WorldState
 ): string | undefined {
   if (!char) return undefined;
-  // Children/juveniles (< 16) cannot earn adult rulership or career epithets (e.g., "the Lawgiver" at age 11)
-  const juvenileAllowed: EpithetTrigger[] = ['one_eyed', 'scarred'];
-  if ((char.age ?? 18) < 16 && !juvenileAllowed.includes(trigger)) {
+  // Children/juveniles (< 16) cannot earn adult epithets
+  if ((char.age ?? 18) < 16) {
     return char.epithet;
   }
   // Don't overwrite dramatic historical infamies like Kin-Slayer unless upgrading
-  if (char.epithet && char.epithet === 'the Kin-Slayer' && trigger !== 'kinslayer') {
+  if (
+    char.epithet &&
+    EPITHET_VARIANT_POOLS.kinslayer.includes(char.epithet) &&
+    trigger !== 'kinslayer'
+  ) {
     return char.epithet;
   }
-  const map: Record<EpithetTrigger, string> = {
-    one_eyed: 'the One-Eyed',
-    scarred: 'the Scarred',
-    kinslayer: 'the Kin-Slayer',
-    siege_victor: 'the Siege-Breaker',
-    bankruptcy: 'the Penniless',
-    plague_survivor: 'the Undying',
-    spymaster: 'the Spider',
-    lawgiver: 'the Lawgiver',
-    pious: 'the Pious',
-    tourney: 'of the Golden Lance',
-    king_slayer: 'the King-Slayer',
-    gatekeeper: 'the Gatekeeper',
-    hare: 'the Hare',
-    scourge: 'the Scourge',
-    seducer: 'the Heartbreaker',
-    duelist: 'the Blade',
-    builder: 'the Builder',
-    peacemaker: 'the Peacemaker',
-    scholar: 'the Wise',
-    reveler: 'the Merry',
-  };
-  const nextEp = map[trigger];
-  if (!nextEp || char.epithet === nextEp) return char.epithet;
-  // Keep higher-impact epithets over minor flavor ones if already earned
-  const overrideTriggers: EpithetTrigger[] = [
-    'kinslayer',
-    'king_slayer',
-    'siege_victor',
-    'bankruptcy',
-    'gatekeeper',
-    'scourge',
-  ];
+
+  const overrideTriggers: EpithetTrigger[] = ['kinslayer', 'king_slayer'];
+  const isExtremeInfamyOrGlory = trigger === 'kinslayer' || trigger === 'king_slayer';
+
+  // Keep existing epithet unless superseded by legendary regicide/kinslaying
   if (char.epithet && !overrideTriggers.includes(trigger)) {
     return char.epithet;
   }
+
+  // Strict rarity gating: only monarchs, sovereign dukes, or truly legendary figures earn epithets
+  const isMonarch =
+    char.role === 'Monarch' || char.titleTier === 'Emperor' || char.titleTier === 'King';
+  const isNotable =
+    isMonarch ||
+    (char.titleTier === 'Duke' && (char.prestige || 0) >= 550) ||
+    (char.prestige || 0) >= 750 ||
+    (char.battlesWon || 0) >= 8;
+  if (!isNotable && !isExtremeInfamyOrGlory) {
+    return char.epithet;
+  }
+
+  // Trigger-specific achievement bars so epithets reflect extraordinary deeds
+  if (trigger === 'siege_victor' && (char.siegesWon || 0) < 6 && (char.battlesWon || 0) < 8) {
+    return char.epithet;
+  }
+  if (trigger === 'gatekeeper' && (char.battlesWon || 0) < 5) {
+    return char.epithet;
+  }
+  if (trigger === 'scourge' && (char.battlesWon || 0) < 5 && (char.dread || 0) < 65) {
+    return char.epithet;
+  }
+  if (trigger === 'lawgiver' && (!isMonarch || (char.prestige || 0) < 500)) {
+    return char.epithet;
+  }
+  if (trigger === 'tourney' && (char.battlesWon || 0) < 3 && (char.prestige || 0) < 500) {
+    return char.epithet;
+  }
+
+  // Enforce strict world-wide cap, per-realm limit, and award cooldowns
+  const usedLiving = new Set<string>();
+  const usedRecent = new Set<string>();
+  const curYear = world?.currentYear ?? 1042;
+  if (world?.characters) {
+    let livingWithEpithet = 0;
+    let livingMonarchs = 0;
+    let realmLivingWithEpithet = 0;
+    let lastGlobalAwardYear = -Infinity;
+    let lastRealmAwardYear = -Infinity;
+
+    for (const other of world.characters) {
+      if (other.epithet) {
+        const awardYr = getEpithetAwardYear(other);
+        if (typeof awardYr === 'number') {
+          if (awardYr > lastGlobalAwardYear) lastGlobalAwardYear = awardYr;
+          if (other.realmId && other.realmId === char.realmId && awardYr > lastRealmAwardYear) {
+            lastRealmAwardYear = awardYr;
+          }
+        }
+      }
+
+      if (other.isAlive !== false) {
+        if (
+          other.role === 'Monarch' ||
+          other.titleTier === 'Emperor' ||
+          other.titleTier === 'King'
+        ) {
+          livingMonarchs++;
+        }
+        if (other.epithet) {
+          livingWithEpithet++;
+          usedLiving.add(other.epithet.toLowerCase());
+          usedRecent.add(other.epithet.toLowerCase());
+          if (other.realmId && other.realmId === char.realmId) {
+            realmLivingWithEpithet++;
+          }
+        }
+      } else if (other.epithet && curYear - (other.deathYear ?? curYear) <= 100) {
+        usedRecent.add(other.epithet.toLowerCase());
+      }
+    }
+
+    if (!isExtremeInfamyOrGlory && !char.epithet) {
+      // Strictly cap living epithets (~25% of living monarchs, clamped to 2–8 worldwide)
+      const worldCap = Math.min(8, Math.max(2, Math.round(livingMonarchs * 0.25)));
+      if (livingWithEpithet >= worldCap) {
+        return char.epithet;
+      }
+      // At most 1 living epithet per realm
+      if (realmLivingWithEpithet >= 1) {
+        return char.epithet;
+      }
+      // Global & per-realm cooldowns prevent clusters of epithets in the same era
+      if (curYear - lastGlobalAwardYear < EPITHET_GLOBAL_COOLDOWN_YEARS) {
+        return char.epithet;
+      }
+      if (char.realmId && curYear - lastRealmAwardYear < EPITHET_PER_REALM_COOLDOWN_YEARS) {
+        return char.epithet;
+      }
+    }
+  }
+
+  // Probabilistic rarity roll (Monarchs have modestly higher chronicle visibility)
+  const baseChance = EPITHET_RARITY_CHANCE[trigger] ?? 0.02;
+  const effectiveChance =
+    trigger === 'kinslayer' && isMonarch
+      ? 0.55
+      : isMonarch
+      ? Math.min(0.45, baseChance * 1.35)
+      : baseChance;
+  if (worldRand(world, 'epithet_award', char.id, trigger) > effectiveChance) {
+    return char.epithet;
+  }
+
+  // Build diversified candidate pool combining universal + cultural variants
+  const realmObj = world?.realms?.find((r) => r.id === char.realmId);
+  const family = resolveLinguisticFamily(char.cultureId || realmObj?.culture);
+  const culturalExtras = CULTURAL_TRIGGER_EPITHETS[family]?.[trigger] || [];
+  const basePool = EPITHET_VARIANT_POOLS[trigger] || [];
+  const combinedPool: string[] = [];
+  const seenCand = new Set<string>();
+  for (const ep of [...culturalExtras, ...basePool]) {
+    const key = ep.toLowerCase();
+    if (!seenCand.has(key)) {
+      seenCand.add(key);
+      combinedPool.push(ep);
+    }
+  }
+
+  // Strictly avoid repeating any epithet held by living or recently deceased characters
+  const completelyFresh = combinedPool.filter((ep) => !usedRecent.has(ep.toLowerCase()));
+  const livingFresh = combinedPool.filter((ep) => !usedLiving.has(ep.toLowerCase()));
+  const candidatePool =
+    completelyFresh.length > 0
+      ? completelyFresh
+      : livingFresh.length > 0
+      ? livingFresh
+      : isExtremeInfamyOrGlory
+      ? combinedPool
+      : [];
+
+  if (candidatePool.length === 0) {
+    return char.epithet;
+  }
+
+  // Prefer cultural variants ~40% of the time when available in the fresh pool
+  const freshCultural = candidatePool.filter((ep) => culturalExtras.includes(ep));
+  const pickPool =
+    freshCultural.length > 0 && worldRand(world, 'epithet_culture', char.id, trigger) < 0.42
+      ? freshCultural
+      : candidatePool;
+  const nextEp =
+    pickPool[Math.floor(worldRand(world, 'epithet_pick', char.id, trigger) * pickPool.length)];
+  if (!nextEp || char.epithet === nextEp) return char.epithet;
+
   char.epithet = nextEp;
+  (char as Character & { epithetYear?: number }).epithetYear = curYear;
   if (world) {
     recordCharacterMemory(char, {
-      year: world.currentYear,
+      year: curYear,
       type:
         trigger === 'bankruptcy' || trigger === 'hare'
           ? 'trauma'
@@ -1178,7 +1698,7 @@ export function maybeAwardEpithet(
           ? 'vendetta'
           : 'pride',
       label: `Known as "${nextEp}"`,
-      detail: `Chroniclers across the realm bestowed the epithet "${nextEp}".`,
+      detail: `Chroniclers across the realm bestowed the rare epithet "${nextEp}".`,
     });
   }
   return nextEp;

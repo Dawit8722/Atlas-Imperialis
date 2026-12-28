@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useMemo, useCallback, useRef, startTransition, Component, ErrorInfo, ReactNode } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef, startTransition, lazy, Suspense, Component, ErrorInfo, ReactNode } from 'react';
+import { ensureWorldUniqueIds } from './utils/uniqueId';
 import {
   Crown,
   Shield,
@@ -26,6 +27,13 @@ import {
   ChevronDown,
   Sliders,
   Table2,
+  Globe2,
+  Inbox,
+  Keyboard,
+  Pin,
+  ArrowLeft,
+  Settings,
+  Home,
 } from 'lucide-react';
 import { isElectronDesktop } from './utils/runtimeEnv';
 import {
@@ -56,6 +64,9 @@ import {
 } from './engine/weatherSimulation';
 import {
   generateWorld,
+  generateWorldWithWarmupProgress,
+  runPreHistoryWarmupAsync,
+  WarmupProgress,
   generateWorldSeedFromNamingEngine,
   paintOnWorld,
   captureBrushSnapshot,
@@ -74,6 +85,7 @@ import {
 } from './engine/worldGenerator';
 import { advanceTimeline, advanceTimelineMonths } from './engine/timelineSimulation';
 import { ArmyCommandEngine } from './engine/v17GrandStrategyEngine';
+import { generateProceduralInitialEraName } from './engine/narrativeCompendiumEngine';
 import { getArmyPositionAtProgress } from './engine/armyPathfinding';
 import type { SelectionFocus } from './engine/territorySelection';
 import { cloneWorldState } from './utils/cloneWorldState';
@@ -86,21 +98,65 @@ import { FlowEconomyPanels } from './components/FlowEconomyPanels';
 import { V17GrandStrategyPanels } from './components/V17GrandStrategyPanels';
 import { TimelineBar } from './components/TimelineBar';
 import { CommandPalette } from './components/CommandPalette';
-import { CompendiumModal } from './components/CompendiumModal';
-import { WorldLedgerModal } from './components/WorldLedgerModal';
 import { SaveLoadModal } from './components/SaveLoadModal';
-import { HouseDynastyModal } from './components/HouseDynastyModal';
 import { ChroniclesView } from './components/ChroniclesView';
+import { CulturesAndReligionsView } from './components/CulturesAndReligionsView';
 import { SagaWeaver, GeneratedSagaPayload } from './components/SagaWeaver';
-import { MapExportModal } from './components/builder/MapExportModal';
-import { ModManagerModal } from './components/modding/ModManagerModal';
-import { OptionalModuleSettingsModal } from './components/OptionalModuleSettingsModal';
+import { AtlasLoadingOverlay } from './components/AtlasLoadingOverlay';
+import { RichTooltip } from './components/ux/RichTooltip';
+import { InboxDrawer, WorldOutliner } from './components/ux/InboxDrawer';
+import { OnboardingPrompt, FirstStepsChecklist } from './components/ux/OnboardingPrompt';
+import { MapQuickActionBar } from './components/ux/MapQuickActionBar';
+import { KeyboardShortcutsModal } from './components/ux/KeyboardShortcutsModal';
+import {
+  buildInboxItems,
+  detectAutoPauseTrigger,
+  InboxItem,
+  resolveBurgForHoldingId,
+} from './components/ux/eventInbox';
+import {
+  loadUxPreferences,
+  saveUxPreferences,
+  UxPreferences,
+  AutoPauseRules,
+  PlaystyleMode,
+} from './utils/uxPreferences';
+
+import { lazyWithRetry } from './utils/lazyWithRetry';
+import { CompendiumModal } from './components/CompendiumModal';
+
+const WorldLedgerModal = lazyWithRetry(
+  () => import('./components/WorldLedgerModal').then((m) => ({ default: m.WorldLedgerModal })),
+  'World Ledger'
+);
+const HouseDynastyModal = lazyWithRetry(
+  () => import('./components/HouseDynastyModal').then((m) => ({ default: m.HouseDynastyModal })),
+  'Dynasty Tree'
+);
+const MapExportModal = lazyWithRetry(
+  () => import('./components/builder/MapExportModal').then((m) => ({ default: m.MapExportModal })),
+  'Map Exporter'
+);
+const ModManagerModal = lazyWithRetry(
+  () => import('./components/modding/ModManagerModal').then((m) => ({ default: m.ModManagerModal })),
+  'Mod Manager'
+);
+const OptionalModuleSettingsModal = lazyWithRetry(
+  () => import('./components/OptionalModuleSettingsModal').then((m) => ({ default: m.OptionalModuleSettingsModal })),
+  'Optional Modules'
+);
 import { getInstalledOptionalPlugins } from './engine/optionalModules/pluginHost';
 import {
   saveBaselineSlot,
   hasBaselineSlot,
   loadBaselineSlot,
+  loadFromSlotAsync,
+  SaveSlotMeta,
 } from './engine/storageManager';
+import { LandingScreen } from './components/LandingScreen';
+import { SettingsModal, SettingsTab } from './components/SettingsModal';
+import { WikiModal } from './components/WikiModal';
+import type { WikiActionKind } from './data/wikiArticles';
 import { reconcileFeudalHierarchy, recalculateFeudalDemesne } from './engine/feudalEngine';
 import { ensureEconomy } from './engine/economyEngine';
 import { seedVanillaModRegistries } from './engine/modSystem/vanillaBootstrap';
@@ -125,11 +181,23 @@ import {
   randomizeAllWorldHeraldry,
 } from './engine/worldEditor';
 import { HeraldryStudioModal, HeraldryEditTarget } from './components/builder/HeraldryStudioModal';
+import { initHeraldryCatalog } from './utils/heraldryCatalog';
 import { ReligionBuilderModal } from './components/builder/ReligionBuilderModal';
 import { NewWorldModal } from './components/builder/NewWorldModal';
 import { BuilderPalette } from './components/builder/BuilderPalette';
 import { RoyalBudgetModal } from './components/RoyalBudgetModal';
 import { ChronicleEventModal } from './components/ChronicleEventModal';
+import { WorldEventModal } from './components/WorldEventModal';
+import { AssumeLeadershipModal } from './components/AssumeLeadershipModal';
+import { HeraldryShield } from './components/HeraldryShield';
+import { getRealmSovereignRank } from './engine/fantasyTables';
+import { formatCharacterDisplayName } from './engine/personalityEngine';
+import {
+  autoResolveForeignOrObserverEvents,
+  pickAIStrategicEventChoice,
+  resolveWorldEventChoice,
+} from './engine/naturalEventsEngine';
+import { sanitizeHouseName } from './engine/namingEngine';
 
 // Seed Vanilla Core registries before initial world generation runs
 seedVanillaModRegistries();
@@ -281,7 +349,7 @@ class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
 const DEFAULT_SETTINGS = {
   seed: 'realmsmith-v17-genesis',
   year: 1042,
-  eraName: 'The Era of Partitioned Crowns',
+  eraName: generateProceduralInitialEraName('realmsmith-v17-genesis'),
   loreTheme: 'gritty-medieval' as const,
   template: 'Continents' as const,
   climateTemplate: 'Temperate Hearth' as const,
@@ -290,7 +358,7 @@ const DEFAULT_SETTINGS = {
   countiesPerRealm: 10,
   continentCount: 2,
   perContinentMode: false,
-  cultureCount: 4,
+  cultureCount: 7,
   seaLevel: 0.28,
   terrainSim: {
     windAngleDeg: 45,
@@ -324,11 +392,42 @@ export default function App() {
       ...DEFAULT_SETTINGS,
       seed: urlSeed || createFreshWorldSeed(),
       ...(urlTemplate ? { template: urlTemplate } : {}),
+      skipPreHistoryWarmup: true,
     } as any);
   });
   const worldRef = useRef(world);
   worldRef.current = world;
   const mapCanvasRef = useRef<MapCanvasHandle | null>(null);
+  const warmupRunIdRef = useRef(0);
+  const warmupFadeTimerRef = useRef<number | null>(null);
+
+  const [hasCompletedInitialWarmup, setHasCompletedInitialWarmup] = useState<boolean>(
+    () => Boolean(world.preHistoryWarmupComplete)
+  );
+  const [warmupOverlay, setWarmupOverlay] = useState<{
+    active: boolean;
+    fading: boolean;
+    title: string;
+    subtitle: string;
+    percent: number;
+    currentYear?: number;
+    targetYear?: number;
+    completedYears?: number;
+    totalYears?: number;
+  }>(() => {
+    const targetYear = DEFAULT_SETTINGS.year ?? 1042;
+    return {
+      active: true,
+      fading: false,
+      title: 'Simulating ten-year pre-history',
+      subtitle: 'Weaving a decade of dynasties, wars, and treaties',
+      percent: 6,
+      currentYear: targetYear - 10,
+      targetYear,
+      completedYears: 0,
+      totalYears: 10,
+    };
+  });
 
   const [brushUndoStack, setBrushUndoStack] = useState<BrushSnapshot[]>([]);
   const [brushRedoStack, setBrushRedoStack] = useState<BrushSnapshot[]>([]);
@@ -336,12 +435,84 @@ export default function App() {
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [simSpeed, setSimSpeed] = useState<number>(1);
   const [monthProgress, setMonthProgress] = useState<number>(0);
-  const [showStartupSplash, setShowStartupSplash] = useState<boolean>(true);
+  const [showStartupSplash, setShowStartupSplash] = useState<boolean>(false);
   const [splashFading, setSplashFading] = useState<boolean>(false);
+
+  const applyWarmupProgress = useCallback((p: WarmupProgress) => {
+    setWarmupOverlay({
+      active: true,
+      fading: false,
+      title:
+        p.phase === 'terrain'
+          ? 'Charting continents & realms'
+          : p.phase === 'finalizing'
+          ? 'Binding the opening chronicles'
+          : 'Simulating ten-year pre-history',
+      subtitle: p.message,
+      percent: p.percent,
+      currentYear: p.currentYear,
+      targetYear: p.targetYear,
+      completedYears: p.completedYears,
+      totalYears: p.totalYears,
+    });
+  }, []);
+
+  const dismissWarmupOverlay = useCallback((runId: number) => {
+    if (warmupRunIdRef.current !== runId) return;
+    if (warmupFadeTimerRef.current !== null) {
+      window.clearTimeout(warmupFadeTimerRef.current);
+    }
+    setWarmupOverlay((prev) => ({ ...prev, fading: true, percent: 100 }));
+    warmupFadeTimerRef.current = window.setTimeout(() => {
+      warmupFadeTimerRef.current = null;
+      if (warmupRunIdRef.current !== runId) return;
+      setWarmupOverlay((prev) => ({ ...prev, active: false, fading: false }));
+    }, 300);
+  }, []);
+
+  const heraldryCatalogInitRef = useRef(false);
+
+  useEffect(() => {
+    const initialWorld = worldRef.current;
+    if (initialWorld.preHistoryWarmupComplete) {
+      setHasCompletedInitialWarmup(true);
+      setWarmupOverlay((prev) => ({ ...prev, active: false, fading: false }));
+      return;
+    }
+    const runId = ++warmupRunIdRef.current;
+    let cancelled = false;
+    const targetYear = initialWorld.settings?.year ?? initialWorld.currentYear ?? 1042;
+    const snapshot = cloneWorldState(initialWorld);
+
+    void runPreHistoryWarmupAsync(
+      snapshot,
+      targetYear,
+      (p) => {
+        if (cancelled || warmupRunIdRef.current !== runId) return;
+        applyWarmupProgress(p);
+      },
+      () => cancelled || warmupRunIdRef.current !== runId
+    ).then((warmed) => {
+      if (cancelled || warmupRunIdRef.current !== runId) return;
+      setWorld(warmed);
+      setHasCompletedInitialWarmup(true);
+      window.setTimeout(() => {
+        dismissWarmupOverlay(runId);
+      }, 180);
+    });
+
+    return () => {
+      cancelled = true;
+      if (warmupFadeTimerRef.current !== null) {
+        window.clearTimeout(warmupFadeTimerRef.current);
+        warmupFadeTimerRef.current = null;
+      }
+    };
+  }, [applyWarmupProgress, dismissWarmupOverlay]);
   
-  // Navigation tabs updated with 'houses' and 'sagas'
+  // Navigation tabs updated with 'houses', 'peoples', 'sagas', and 'compendium'
   const [activeTab, setActiveTab] = useState<
-    'overview' | 'houses' | 'court' | 'feudal' | 'economy' | 'v17' | 'sagas' | 'chronicles'
+    'overview' | 'houses' | 'peoples' | 'court' | 'feudal' | 'economy' | 'v17' | 'sagas' | 'chronicles' | 'compendium'
   >('overview');
 
   const [selectedBurgId, setSelectedBurgId] = useState<string | null>(null);
@@ -382,8 +553,69 @@ export default function App() {
   const [isNewWorldModalOpen, setIsNewWorldModalOpen] = useState<boolean>(false);
   const [isRoyalBudgetOpen, setIsRoyalBudgetOpen] = useState<boolean>(false);
   const [isCourtEventModalOpen, setIsCourtEventModalOpen] = useState<boolean>(false);
+  const [isAssumeLeadershipOpen, setIsAssumeLeadershipOpen] = useState<boolean>(false);
+  const [successionNotice, setSuccessionNotice] = useState<{
+    realmId: string;
+    realmName: string;
+    oldRulerName: string;
+    newRulerId: string;
+    newRulerName: string;
+    newRulerTitle: string;
+    newRulerAge: number;
+    year: number;
+  } | null>(null);
+  const lastObservedRulerRef = useRef<{ realmId: string; rulerId: string; rulerName: string } | null>(null);
   const [acknowledgedBankruptcyKey, setAcknowledgedBankruptcyKey] = useState<string | null>(null);
   const [isToolsMenuOpen, setIsToolsMenuOpen] = useState<boolean>(false);
+  const [isInboxOpen, setIsInboxOpen] = useState<boolean>(false);
+  const [isShortcutsOpen, setIsShortcutsOpen] = useState<boolean>(false);
+  const [showLandingScreen, setShowLandingScreen] = useState<boolean>(true);
+  useEffect(() => {
+    if (showLandingScreen || heraldryCatalogInitRef.current) return;
+    heraldryCatalogInitRef.current = true;
+    void initHeraldryCatalog();
+  }, [showLandingScreen]);
+  const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('gameplay');
+  const [isWikiOpen, setIsWikiOpen] = useState<boolean>(false);
+  const [wikiInitialArticleId, setWikiInitialArticleId] = useState<string | null>(null);
+  const openSettings = useCallback((tab: SettingsTab = 'gameplay') => {
+    setSettingsInitialTab(tab);
+    setIsSettingsOpen(true);
+  }, []);
+  const openWiki = useCallback((articleId: string | null = null) => {
+    setWikiInitialArticleId(articleId);
+    setIsWikiOpen(true);
+  }, []);
+  const [pauseReason, setPauseReason] = useState<string | null>(null);
+  const [uxPrefs, setUxPrefs] = useState<UxPreferences>(() => loadUxPreferences());
+  const uxPrefsRef = useRef<UxPreferences>(uxPrefs);
+  useEffect(() => {
+    uxPrefsRef.current = uxPrefs;
+    saveUxPreferences(uxPrefs);
+  }, [uxPrefs]);
+  const [dismissedInboxIds, setDismissedInboxIds] = useState<Set<string>>(() => new Set());
+  const [readInboxIds, setReadInboxIds] = useState<Set<string>>(() => new Set());
+  const [chronicleDeepQuery, setChronicleDeepQuery] = useState<string>('');
+  const [inspectorHistory, setInspectorHistory] = useState<
+    Array<{
+      focus: SelectionFocus;
+      realmId: string | null;
+      countyId: string | null;
+      burgId: string | null;
+      characterId: string | null;
+      label: string;
+    }>
+  >([]);
+  const lastRealmSubTabRef = useRef<'court' | 'feudal' | 'v17' | 'houses'>('court');
+  const lastWorldSubTabRef = useRef<'economy' | 'peoples'>('economy');
+  useEffect(() => {
+    if (activeTab === 'court' || activeTab === 'feudal' || activeTab === 'v17' || activeTab === 'houses') {
+      lastRealmSubTabRef.current = activeTab;
+    } else if (activeTab === 'economy' || activeTab === 'peoples') {
+      lastWorldSubTabRef.current = activeTab;
+    }
+  }, [activeTab]);
   const [heraldryTarget, setHeraldryTarget] = useState<HeraldryEditTarget | null>(null);
   const [isReligionBuilderOpen, setIsReligionBuilderOpen] = useState<boolean>(false);
   const [religionBuilderTargetKey, setReligionBuilderTargetKey] = useState<string | null>(null);
@@ -440,8 +672,8 @@ export default function App() {
   const [selectedHouseModalName, setSelectedHouseModalName] = useState<string | null>(null);
 
   const handleOpenHouse = useCallback((houseName: string) => {
-    const clean = houseName.replace(/^House\s+/i, '').trim();
-    if (!clean) return;
+    const clean = sanitizeHouseName(houseName);
+    if (!clean || /^unknown$/i.test(clean)) return;
     setSelectedHouseModalName(clean);
     setIsHouseModalOpen(false);
     setActiveTab('houses');
@@ -457,6 +689,7 @@ export default function App() {
     wind: false,
     burgs: true,
     rivers: true,
+    waterNames: false,
     relief: false,
     reliefMountains: false,
     reliefHills: false,
@@ -490,6 +723,11 @@ export default function App() {
         relief: true,
         [matchedReliefLayer]: true,
       }));
+    }
+    if (patch.brushMode) {
+      if (patch.brushMode !== 'draw_river') setDraftRiverPoints([]);
+      if (patch.brushMode !== 'draw_border') setDraftBorderPoints([]);
+      if (patch.brushMode !== 'draw_route') setDraftRoutePoints([]);
     }
     setWorld((prev) => {
       const nextTerrainSim: TerrainSimConfig = {
@@ -690,6 +928,65 @@ export default function App() {
 
       if (isTyping) return;
 
+      if (e.key === 'Escape') {
+        if (isShortcutsOpen) {
+          setIsShortcutsOpen(false);
+          return;
+        }
+        if (isInboxOpen) {
+          setIsInboxOpen(false);
+          return;
+        }
+        if (isToolsMenuOpen) {
+          setIsToolsMenuOpen(false);
+          return;
+        }
+      }
+
+      if (e.key === 'F1') {
+        e.preventDefault();
+        setIsWikiOpen((v) => !v);
+        return;
+      }
+
+      if (e.key === '?') {
+        e.preventDefault();
+        setIsShortcutsOpen((v) => !v);
+        return;
+      }
+
+      if (showLandingScreen || isSettingsOpen || isWikiOpen) return;
+
+      if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+        const lower = e.key.toLowerCase();
+        if (lower === 'i') {
+          e.preventDefault();
+          setIsInboxOpen((v) => !v);
+          return;
+        }
+        if (lower === 'o') {
+          e.preventDefault();
+          setUxPrefs((prev) => ({ ...prev, outlinerPinned: !prev.outlinerPinned }));
+          return;
+        }
+        if (e.key === '1') {
+          setActiveTab('overview');
+          return;
+        }
+        if (e.key === '2') {
+          setActiveTab(lastRealmSubTabRef.current);
+          return;
+        }
+        if (e.key === '3') {
+          setActiveTab(lastWorldSubTabRef.current);
+          return;
+        }
+        if (e.key === '4') {
+          setActiveTab('chronicles');
+          return;
+        }
+      }
+
       if (e.code === 'Space') {
         const anyModalOpen =
           isCommandPaletteOpen ||
@@ -703,11 +1000,57 @@ export default function App() {
           isRoyalBudgetOpen ||
           isCourtEventModalOpen ||
           isHouseModalOpen ||
+          isShortcutsOpen ||
+          isSettingsOpen ||
+          isWikiOpen ||
+          showLandingScreen ||
           Boolean(heraldryTarget) ||
           isReligionBuilderOpen;
         if (!anyModalOpen && worldRef.current.appMode !== 'builder') {
           e.preventDefault();
+          setPauseReason(null);
           setIsPlaying((prev) => !prev);
+          return;
+        }
+      }
+
+      if (e.key === 'Escape' && worldRef.current.appMode === 'builder') {
+        if (draftRiverPoints.length > 0) {
+          e.preventDefault();
+          setDraftRiverPoints([]);
+          return;
+        }
+        if (draftBorderPoints.length > 0) {
+          e.preventDefault();
+          setDraftBorderPoints([]);
+          return;
+        }
+        if (draftRoutePoints.length > 0) {
+          e.preventDefault();
+          setDraftRoutePoints([]);
+          return;
+        }
+      }
+
+      if (e.key === 'Enter' && worldRef.current.appMode === 'builder') {
+        const modeNow = worldRef.current.settings.terrainSim?.brushMode;
+        if (modeNow === 'draw_route' && draftRoutePoints.length >= 2) {
+          e.preventDefault();
+          handleFinishDraftRoute();
+          return;
+        }
+        if (modeNow === 'draw_border' && draftBorderPoints.length >= 2) {
+          e.preventDefault();
+          handleFinishDraftBorder();
+          return;
+        }
+        if (modeNow === 'draw_river' && draftRiverPoints.length >= 2) {
+          e.preventDefault();
+          const updated = addCustomRiver(worldRef.current, riverNameDraft, draftRiverPoints, riverWidthScale);
+          setWorld(updated);
+          setDraftRiverPoints([]);
+          setRiverNameDraft('');
+          showStatusBanner('Added custom river channel to atlas.');
           return;
         }
       }
@@ -741,6 +1084,14 @@ export default function App() {
     brushRedoStack.length,
     handleUndoBrush,
     handleRedoBrush,
+    handleFinishDraftRoute,
+    handleFinishDraftBorder,
+    draftRiverPoints,
+    draftBorderPoints,
+    draftRoutePoints,
+    riverNameDraft,
+    riverWidthScale,
+    showStatusBanner,
     selectedArmyId,
     isCommandPaletteOpen,
     isLedgerOpen,
@@ -753,6 +1104,12 @@ export default function App() {
     isRoyalBudgetOpen,
     isCourtEventModalOpen,
     isHouseModalOpen,
+    isShortcutsOpen,
+    isSettingsOpen,
+    isWikiOpen,
+    showLandingScreen,
+    isInboxOpen,
+    isToolsMenuOpen,
     heraldryTarget,
     isReligionBuilderOpen,
   ]);
@@ -793,11 +1150,11 @@ export default function App() {
     }
   }, [activeTab, world.settings.terrainSim?.brushMode, handleUpdateBrushConfig]);
 
-  // Ensure selectedCharacterId always tracks a living noble (auto-rebind on death/purge)
+  // Keep selectedCharacterId valid if purged on regeneration; allow viewing deceased ancestors cleanly
   useEffect(() => {
     if (selectedCharacterId && world.characters) {
-      const existsLiving = world.characters.some((c) => c.id === selectedCharacterId && c.isAlive !== false);
-      if (!existsLiving) {
+      const existsInWorld = world.characters.some((c) => c.id === selectedCharacterId);
+      if (!existsInWorld) {
         const successor =
           world.characters.find((c) => c.id === world.monarchId && c.isAlive !== false) ||
           world.characters.find((c) => c.isAlive !== false);
@@ -806,10 +1163,80 @@ export default function App() {
     }
   }, [selectedCharacterId, world.characters, world.monarchId]);
 
+  const entityLookups = useMemo(() => {
+    const realmById = new Map<string, Realm>();
+    for (const r of world.realms || []) realmById.set(r.id, r);
+    const countyById = new Map<string, County>();
+    for (const c of world.counties || []) countyById.set(c.id, c);
+    const burgById = new Map<string, Burg>();
+    for (const b of world.burgs || []) burgById.set(b.id, b);
+    const charById = new Map<string, Character>();
+    for (const ch of world.characters || []) charById.set(ch.id, ch);
+    return { realmById, countyById, burgById, charById };
+  }, [world.realms, world.counties, world.burgs, world.characters]);
+
+  const isObserverMode = uxPrefs.preferredPlaystyle === 'observer' || !world.playerRealmId;
+  const memoizedInboxItems = useMemo(
+    () => buildInboxItems(world, dismissedInboxIds, readInboxIds, isObserverMode),
+    [world, dismissedInboxIds, readInboxIds, isObserverMode]
+  );
+
+  const pushInspectorHistory = useCallback(() => {
+    const prevLabel =
+      selectionFocus === 'character' && selectedCharacterId
+        ? entityLookups.charById.get(selectedCharacterId)?.name
+        : selectionFocus === 'burg' && selectedBurgId
+        ? entityLookups.burgById.get(selectedBurgId)?.name
+        : (selectionFocus === 'county' || selectionFocus === 'duchy') && selectedCountyId
+        ? entityLookups.countyById.get(selectedCountyId)?.name
+        : selectedRealmId
+        ? entityLookups.realmById.get(selectedRealmId)?.name
+        : undefined;
+    if (!prevLabel) return;
+    setInspectorHistory((prev) => {
+      const top = prev[prev.length - 1];
+      if (
+        top &&
+        top.focus === selectionFocus &&
+        top.realmId === selectedRealmId &&
+        top.countyId === selectedCountyId &&
+        top.burgId === selectedBurgId &&
+        top.characterId === selectedCharacterId
+      ) {
+        return prev;
+      }
+      return [
+        ...prev.slice(-9),
+        {
+          focus: selectionFocus,
+          realmId: selectedRealmId,
+          countyId: selectedCountyId,
+          burgId: selectedBurgId,
+          characterId: selectedCharacterId,
+          label: prevLabel,
+        },
+      ];
+    });
+  }, [selectionFocus, selectedRealmId, selectedCountyId, selectedBurgId, selectedCharacterId, entityLookups]);
+
+  const handleInspectorBack = useCallback(() => {
+    setInspectorHistory((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setSelectionFocus(last.focus);
+      setSelectedRealmId(last.realmId);
+      setSelectedCountyId(last.countyId);
+      setSelectedBurgId(last.burgId);
+      setSelectedCharacterId(last.characterId);
+      return prev.slice(0, -1);
+    });
+  }, []);
+
   const handleSelectBurg = (
     burg: Burg,
     opts?: { preserveTerritory?: boolean; circleBurg?: boolean }
   ) => {
+    if (selectedBurgId !== burg.id || selectionFocus !== 'burg') pushInspectorHistory();
     const shouldCircle = opts?.circleBurg !== false;
     setSelectedBurgId(burg.id);
     setCircledBurgId(shouldCircle ? burg.id : null);
@@ -818,22 +1245,22 @@ export default function App() {
       if (burg.countyId) setSelectedCountyId(burg.countyId);
       setSelectionFocus('burg');
     }
-    const burgCounty = burg.countyId ? world.counties?.find((c) => c.id === burg.countyId) : undefined;
-    const burgRealm = world.realms?.find((r) => r.id === burg.stateId);
+    const burgCounty = burg.countyId ? entityLookups.countyById.get(burg.countyId) : undefined;
+    const burgRealm = entityLookups.realmById.get(burg.stateId);
+    const ownerChar = burg.ownerId ? entityLookups.charById.get(burg.ownerId) : undefined;
+    const countyChar = burgCounty?.rulerId ? entityLookups.charById.get(burgCounty.rulerId) : undefined;
+    const realmChar = burgRealm?.rulerId ? entityLookups.charById.get(burgRealm.rulerId) : undefined;
     const ruler =
-      world.characters?.find((c) => c.id === burg.ownerId && c.isAlive !== false) ||
-      (burgCounty?.rulerId
-        ? world.characters?.find((c) => c.id === burgCounty.rulerId && c.isAlive !== false)
-        : undefined) ||
-      (burgRealm?.rulerId
-        ? world.characters?.find((c) => c.id === burgRealm.rulerId && c.isAlive !== false)
-        : undefined);
+      (ownerChar && ownerChar.isAlive !== false ? ownerChar : undefined) ||
+      (countyChar && countyChar.isAlive !== false ? countyChar : undefined) ||
+      (realmChar && realmChar.isAlive !== false ? realmChar : undefined);
     setSelectedCharacterId(ruler ? ruler.id : null);
-    if (activeTab === 'sagas' || activeTab === 'chronicles' || activeTab === 'houses') setActiveTab('overview');
+    if (activeTab === 'sagas' || activeTab === 'chronicles' || activeTab === 'compendium' || activeTab === 'houses' || activeTab === 'peoples') setActiveTab('overview');
     setIsInspectorOpen(true);
   };
 
   const handleSelectRealm = (realm: Realm) => {
+    if (selectedRealmId !== realm.id || selectionFocus !== 'realm') pushInspectorHistory();
     setSelectedRealmId(realm.id);
     const crownDuchy =
       world.counties?.find(
@@ -845,38 +1272,41 @@ export default function App() {
     setSelectedCountyId(crownDuchy ? crownDuchy.id : null);
     setSelectedBurgId(capitalBurg ? capitalBurg.id : null);
     setCircledBurgId(null);
-    const monarch = world.characters?.find((c) => c.id === realm.rulerId && c.isAlive !== false);
+    const rawMonarch = realm.rulerId ? entityLookups.charById.get(realm.rulerId) : undefined;
+    const monarch = rawMonarch && rawMonarch.isAlive !== false ? rawMonarch : undefined;
     setSelectedCharacterId(monarch ? monarch.id : null);
     setSelectionFocus('realm');
-    if (activeTab === 'sagas' || activeTab === 'chronicles' || activeTab === 'houses') setActiveTab('overview');
+    if (activeTab === 'sagas' || activeTab === 'chronicles' || activeTab === 'compendium' || activeTab === 'houses' || activeTab === 'peoples') setActiveTab('overview');
     setIsInspectorOpen(true);
   };
 
   const handleSelectCounty = (county: County, focusOverride?: 'duchy' | 'county') => {
+    if (selectedCountyId !== county.id) pushInspectorHistory();
     setSelectedCountyId(county.id);
     setSelectedRealmId(county.realmId);
     setSelectedBurgId(null);
     setCircledBurgId(null);
-    const realm = world.realms?.find((r) => r.id === county.realmId);
+    const realm = entityLookups.realmById.get(county.realmId);
+    const countyChar = county.rulerId ? entityLookups.charById.get(county.rulerId) : undefined;
+    const realmChar = realm?.rulerId ? entityLookups.charById.get(realm.rulerId) : undefined;
     const lord =
-      world.characters?.find((c) => c.id === county.rulerId && c.isAlive !== false) ||
-      (realm?.rulerId
-        ? world.characters?.find((c) => c.id === realm.rulerId && c.isAlive !== false)
-        : undefined);
+      (countyChar && countyChar.isAlive !== false ? countyChar : undefined) ||
+      (realmChar && realmChar.isAlive !== false ? realmChar : undefined);
     setSelectedCharacterId(lord ? lord.id : null);
     const resolvedFocus: SelectionFocus =
       focusOverride ||
       (county.tier === 'Duchy' || county.name.includes('Duchy') ? 'duchy' : 'county');
     setSelectionFocus(resolvedFocus);
-    if (activeTab === 'sagas' || activeTab === 'chronicles' || activeTab === 'houses') setActiveTab('overview');
+    if (activeTab === 'sagas' || activeTab === 'chronicles' || activeTab === 'compendium' || activeTab === 'houses' || activeTab === 'peoples') setActiveTab('overview');
     setIsInspectorOpen(true);
   };
 
   const handleSelectCharacter = (char: Character) => {
+    if (selectedCharacterId !== char.id || selectionFocus !== 'character') pushInspectorHistory();
     setSelectedCharacterId(char.id);
     setSelectedRealmId(char.realmId);
     const charCounty =
-      (char.countyId ? world.counties?.find((c) => c.id === char.countyId) : undefined) ||
+      (char.countyId ? entityLookups.countyById.get(char.countyId) : undefined) ||
       world.counties?.find((c) => c.rulerId === char.id);
     const charBurg =
       world.burgs?.find((b) => b.ownerId === char.id) ||
@@ -885,9 +1315,98 @@ export default function App() {
     setSelectedBurgId(charBurg ? charBurg.id : null);
     setCircledBurgId(null);
     setSelectionFocus('character');
-    if (activeTab === 'sagas' || activeTab === 'chronicles' || activeTab === 'houses') setActiveTab('overview');
+    if (activeTab === 'sagas' || activeTab === 'chronicles' || activeTab === 'compendium' || activeTab === 'houses' || activeTab === 'peoples') setActiveTab('overview');
     setIsInspectorOpen(true);
   };
+
+  const handleAssumeRealmLeadership = useCallback((targetRealm: Realm) => {
+    const rawRuler = targetRealm.rulerId ? entityLookups.charById.get(targetRealm.rulerId) : undefined;
+    const livingRuler = rawRuler && rawRuler.isAlive !== false ? rawRuler : undefined;
+    lastObservedRulerRef.current = {
+      realmId: targetRealm.id,
+      rulerId: livingRuler?.id || targetRealm.rulerId || '',
+      rulerName: livingRuler ? formatCharacterDisplayName(livingRuler) : 'Previous Sovereign',
+    };
+    setSuccessionNotice(null);
+    setWorld((prev) => {
+      const next = cloneWorldState(prev);
+      next.appMode = 'game';
+      next.playerRealmId = targetRealm.id;
+      const realmInNext = next.realms?.find((r) => r.id === targetRealm.id);
+      if (realmInNext?.rulerId) next.monarchId = realmInNext.rulerId;
+      if (realmInNext?.realmLaws) next.realmLaws = { ...realmInNext.realmLaws };
+      const rulerHouse = livingRuler?.houseName ? sanitizeHouseName(livingRuler.houseName) : '';
+      next.playerHouseName = rulerHouse && rulerHouse.toLowerCase() !== 'unknown' ? rulerHouse : null;
+      autoResolveForeignOrObserverEvents(next);
+      return next;
+    });
+    handleSelectRealm(targetRealm);
+    mapCanvasRef.current?.centerOnRealm(targetRealm);
+    const rank = getRealmSovereignRank(targetRealm, livingRuler?.gender);
+    showStatusBanner(
+      livingRuler
+        ? `Now ruling ${targetRealm.name} as ${rank.rankTitle} ${formatCharacterDisplayName(livingRuler)}.`
+        : `Now ruling ${targetRealm.name}.`
+    );
+  }, [entityLookups.charById, showStatusBanner]);
+
+  const handleEnterObserverMode = useCallback(() => {
+    lastObservedRulerRef.current = null;
+    setSuccessionNotice(null);
+    setWorld((prev) => {
+      const next = cloneWorldState(prev);
+      next.playerRealmId = null;
+      autoResolveForeignOrObserverEvents(next);
+      return next;
+    });
+    showStatusBanner('Observer mode active — all realms act autonomously.');
+  }, [showStatusBanner]);
+
+  // First-person succession handoff when the player's ruling sovereign changes
+  useEffect(() => {
+    if (world.appMode !== 'game' || !world.playerRealmId) {
+      lastObservedRulerRef.current = null;
+      return;
+    }
+    const ruledRealm = world.realms?.find((r) => r.id === world.playerRealmId);
+    if (!ruledRealm || !ruledRealm.rulerId) return;
+    const newRuler = world.characters?.find((c) => c.id === ruledRealm.rulerId && c.isAlive !== false);
+    if (!newRuler) return;
+    const newRulerName = formatCharacterDisplayName(newRuler);
+    const prev = lastObservedRulerRef.current;
+
+    if (!prev || prev.realmId !== ruledRealm.id) {
+      lastObservedRulerRef.current = { realmId: ruledRealm.id, rulerId: newRuler.id, rulerName: newRulerName };
+      return;
+    }
+    if (prev.rulerId !== newRuler.id) {
+      const rank = getRealmSovereignRank(ruledRealm, newRuler.gender);
+      const activePauseRules =
+        uxPrefsRef.current.preferredPlaystyle === 'observer'
+          ? uxPrefsRef.current.autoPauseObserver
+          : uxPrefsRef.current.autoPauseRuler;
+      if (activePauseRules.succession) {
+        setPauseReason('Succession occurred');
+        setIsPlaying(false);
+        setSuccessionNotice({
+          realmId: ruledRealm.id,
+          realmName: ruledRealm.name,
+          oldRulerName: prev.rulerName,
+          newRulerId: newRuler.id,
+          newRulerName,
+          newRulerTitle: rank.rankTitle,
+          newRulerAge: newRuler.age ?? 18,
+          year: world.currentYear || 1042,
+        });
+      } else {
+        showStatusBanner(`${ruledRealm.name}: ${rank.rankTitle} ${newRulerName} ascends the throne.`);
+      }
+      lastObservedRulerRef.current = { realmId: ruledRealm.id, rulerId: newRuler.id, rulerName: newRulerName };
+      if (world.monarchId !== newRuler.id) {
+        setWorld((wPrev) => (wPrev.playerRealmId === ruledRealm.id ? { ...wPrev, monarchId: newRuler.id } : wPrev));
+      }
+    }
+  }, [world.appMode, world.playerRealmId, world.realms, world.characters, world.currentYear, world.monarchId]);
 
   const handleSelectBlank = () => {
     setSelectedRealmId(null);
@@ -999,19 +1518,21 @@ export default function App() {
     }
   }, [world.settings.seed]);
 
-  // Simulation Clock: accurate delta-time accumulator, StrictMode-safe (computes outside setState), respects simSpeed & tab visibility
+  // Simulation Clock: runs smoothly in foreground and background tabs using a Web Worker heartbeat
+  // (falls back to window.setInterval). Still respects Pause, Builder mode, and all Auto-Pause rules.
   const lastProgressSyncAtRef = useRef(0);
   useEffect(() => {
     if (!isPlaying) return;
     const TICK_MS = 80;
-    let lastTickAt = performance.now();
+    let lastTickAt = Date.now();
+    let disposed = false;
 
-    const timer = window.setInterval(() => {
-      const now = performance.now();
-      const dtSec = Math.min(0.25, Math.max(0, (now - lastTickAt) / 1000));
+    const runTick = () => {
+      if (disposed) return;
+      const now = Date.now();
+      const dtSec = Math.min(2.0, Math.max(0, (now - lastTickAt) / 1000));
       lastTickAt = now;
 
-      if (typeof document !== 'undefined' && document.hidden) return;
       if (worldRef.current.appMode === 'builder') {
         setIsPlaying(false);
         return;
@@ -1025,15 +1546,22 @@ export default function App() {
         const totalAccum = monthAccumRef.current + dtSec * speed;
         const wholeMonths = Math.floor(totalAccum);
         const remainder = totalAccum - wholeMonths;
-        monthAccumRef.current = remainder;
+        monthAccumRef.current = Math.min(remainder, 0.999);
 
         const curWorld = worldRef.current;
+        const isHidden = typeof document !== 'undefined' && document.hidden;
+        const prefs = uxPrefsRef.current;
+        const isEffectiveObserver =
+          prefs.preferredPlaystyle === 'observer' || !curWorld.playerRealmId;
+        const activeRules: AutoPauseRules = isEffectiveObserver
+          ? prefs.autoPauseObserver
+          : prefs.autoPauseRuler;
         if (wholeMonths > 0) {
           try {
             const safeStep = Math.min(4, wholeMonths);
             const updated = advanceTimelineMonths(curWorld, safeStep);
             const nextPhase = computeCanonicalPhase(updated.month, remainder);
-            const nextSeason = computeSeasonalState(nextPhase).currentSeason;
+            const nextSeason = computeSeasonalState(nextPhase, undefined, updated.settings?.climateTemplate).currentSeason;
             const seasonChanged = nextSeason !== prevSeasonRef.current;
             prevSeasonRef.current = nextSeason;
             seasonPhaseRef.current = nextPhase;
@@ -1041,12 +1569,18 @@ export default function App() {
             if (seasonChanged) {
               const nextWeather =
                 Math.random() < 0.2
-                  ? generateSpontaneousAnomaly(nextSeason, updated)
-                  : generateSeasonalWeather(nextSeason, updated);
+                  ? generateSpontaneousAnomaly(nextSeason, updated, undefined, true)
+                  : generateSeasonalWeather(nextSeason, updated, undefined, true);
               recordWeatherAndTriggerDrift(nextWeather, updated);
               updated.activeWeather = nextWeather;
               updated.activeWeatherMod = computeWeatherEconomyMod(nextWeather);
             }
+            const pauseTrigger = detectAutoPauseTrigger(curWorld, updated, activeRules);
+            if (pauseTrigger) {
+              setPauseReason(pauseTrigger.reason);
+              setIsPlaying(false);
+            }
+            worldRef.current = updated;
             lastProgressSyncAtRef.current = now;
             startTransition(() => {
               setMonthProgress(remainder);
@@ -1055,9 +1589,11 @@ export default function App() {
             });
           } catch (err) {
             console.error('Simulation tick recovered without losing world:', err);
+            setPauseReason('Paused after simulation error');
             setIsPlaying(false);
           }
-        } else if (now - lastProgressSyncAtRef.current >= 220) {
+        } else if (!isHidden && now - lastProgressSyncAtRef.current >= 220) {
+          // Skip purely visual sub-month progress bar repaints while tab is hidden
           lastProgressSyncAtRef.current = now;
           const nextPhase = computeCanonicalPhase(curWorld.month, remainder);
           seasonPhaseRef.current = nextPhase;
@@ -1069,52 +1605,111 @@ export default function App() {
       } finally {
         isSteppingRef.current = false;
       }
-    }, TICK_MS);
+    };
+
+    let worker: Worker | null = null;
+    let workerUrl: string | null = null;
+    let fallbackTimer: number | null = null;
+
+    if (typeof Worker !== 'undefined' && typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
+      try {
+        const blob = new Blob(
+          [
+            `let id = null;
+             self.onmessage = function(e) {
+               if (e.data && e.data.cmd === 'start') {
+                 if (id !== null) clearInterval(id);
+                 id = setInterval(function() { self.postMessage(0); }, e.data.ms || 80);
+               } else if (e.data && e.data.cmd === 'stop') {
+                 if (id !== null) { clearInterval(id); id = null; }
+               }
+             };`,
+          ],
+          { type: 'application/javascript' }
+        );
+        workerUrl = URL.createObjectURL(blob);
+        worker = new Worker(workerUrl);
+        worker.onmessage = () => runTick();
+        worker.onerror = () => {
+          if (disposed || fallbackTimer !== null) return;
+          fallbackTimer = window.setInterval(runTick, TICK_MS);
+        };
+        worker.postMessage({ cmd: 'start', ms: TICK_MS });
+      } catch {
+        worker = null;
+        if (workerUrl) {
+          URL.revokeObjectURL(workerUrl);
+          workerUrl = null;
+        }
+      }
+    }
+
+    if (!worker) {
+      fallbackTimer = window.setInterval(runTick, TICK_MS);
+    }
 
     return () => {
-      window.clearInterval(timer);
+      disposed = true;
+      if (worker) {
+        try {
+          worker.postMessage({ cmd: 'stop' });
+          worker.terminate();
+        } catch {
+          // Ignore teardown errors
+        }
+      }
+      if (workerUrl) {
+        try {
+          URL.revokeObjectURL(workerUrl);
+        } catch {
+          // Ignore revoke errors
+        }
+      }
+      if (fallbackTimer !== null) {
+        window.clearInterval(fallbackTimer);
+      }
       isSteppingRef.current = false;
     };
   }, [isPlaying, computeCanonicalPhase]);
 
   const seasonalState = useMemo(
-    () => computeSeasonalState(seasonPhase, world.activeWeather),
-    [seasonPhase, world.activeWeather]
+    () => computeSeasonalState(seasonPhase, world.activeWeather, world.settings?.climateTemplate),
+    [seasonPhase, world.activeWeather, world.settings?.climateTemplate]
   );
   const currentSeason = seasonalState.currentSeason;
 
   const activeRealm = useMemo(() => {
-    const directRealm = world.realms?.find((r) => r.id === selectedRealmId);
+    const directRealm = selectedRealmId ? entityLookups.realmById.get(selectedRealmId) : undefined;
     if (directRealm) return directRealm;
-    const selCounty = world.counties?.find((c) => c.id === selectedCountyId);
+    const selCounty = selectedCountyId ? entityLookups.countyById.get(selectedCountyId) : undefined;
     if (selCounty) {
-      const fromCounty = world.realms?.find((r) => r.id === selCounty.realmId);
+      const fromCounty = entityLookups.realmById.get(selCounty.realmId);
       if (fromCounty) return fromCounty;
     }
-    const selBurg = world.burgs?.find((b) => b.id === selectedBurgId);
+    const selBurg = selectedBurgId ? entityLookups.burgById.get(selectedBurgId) : undefined;
     if (selBurg) {
-      const fromBurg = world.realms?.find((r) => r.id === selBurg.stateId);
+      const fromBurg = entityLookups.realmById.get(selBurg.stateId);
       if (fromBurg) return fromBurg;
     }
-    const selChar = world.characters?.find((c) => c.id === selectedCharacterId && c.isAlive !== false);
+    const selChar = selectedCharacterId ? entityLookups.charById.get(selectedCharacterId) : undefined;
     if (selChar) {
-      const fromChar = world.realms?.find((r) => r.id === selChar.realmId);
+      const fromChar = entityLookups.realmById.get(selChar.realmId);
       if (fromChar) return fromChar;
     }
     return resolvePlayerRealm(world) || world.realms?.[0];
-  }, [world, selectedRealmId, selectedCountyId, selectedBurgId, selectedCharacterId]);
+  }, [world, entityLookups, selectedRealmId, selectedCountyId, selectedBurgId, selectedCharacterId]);
 
   const activeCounty = useMemo(() => {
-    const direct = world.counties?.find((c) => c.id === selectedCountyId);
+    const direct = selectedCountyId ? entityLookups.countyById.get(selectedCountyId) : undefined;
     if (direct) return direct;
-    const selBurg = world.burgs?.find((b) => b.id === selectedBurgId);
+    const selBurg = selectedBurgId ? entityLookups.burgById.get(selectedBurgId) : undefined;
     if (selBurg?.countyId) {
-      const fromBurg = world.counties?.find((c) => c.id === selBurg.countyId);
+      const fromBurg = entityLookups.countyById.get(selBurg.countyId);
       if (fromBurg) return fromBurg;
     }
-    const selChar = world.characters?.find((c) => c.id === selectedCharacterId && c.isAlive !== false);
+    const selChar = selectedCharacterId ? entityLookups.charById.get(selectedCharacterId) : undefined;
     if (selChar?.countyId) {
-      const fromChar = world.counties?.find((c) => c.id === selChar.countyId);
+      const fromChar = entityLookups.countyById.get(selChar.countyId);
       if (fromChar) return fromChar;
     }
     if (activeRealm) {
@@ -1125,10 +1720,10 @@ export default function App() {
       if (realmCounty) return realmCounty;
     }
     return world.counties?.[0];
-  }, [world.counties, world.burgs, world.characters, selectedCountyId, selectedBurgId, selectedCharacterId, activeRealm]);
+  }, [world.counties, entityLookups, selectedCountyId, selectedBurgId, selectedCharacterId, activeRealm]);
 
   const activeBurg = useMemo(() => {
-    const direct = world.burgs?.find((b) => b.id === selectedBurgId);
+    const direct = selectedBurgId ? entityLookups.burgById.get(selectedBurgId) : undefined;
     if (direct) return direct;
 
     // Resolve the primary/largest settlement inside the selected County or Duchy
@@ -1171,56 +1766,101 @@ export default function App() {
     }
 
     return world.burgs?.[0];
-  }, [world.burgs, world.counties, selectedBurgId, activeCounty, activeRealm]);
+  }, [world.burgs, world.counties, entityLookups, selectedBurgId, activeCounty, activeRealm]);
 
   const activeChar = useMemo(() => {
-    const direct = world.characters?.find((c) => c.id === selectedCharacterId && c.isAlive !== false);
+    const direct = selectedCharacterId ? entityLookups.charById.get(selectedCharacterId) : undefined;
     if (direct) return direct;
     if (activeBurg?.ownerId) {
-      const burgOwner = world.characters?.find((c) => c.id === activeBurg.ownerId && c.isAlive !== false);
-      if (burgOwner) return burgOwner;
+      const burgOwner = entityLookups.charById.get(activeBurg.ownerId);
+      if (burgOwner && burgOwner.isAlive !== false) return burgOwner;
     }
     if (activeCounty?.rulerId) {
-      const countyLord = world.characters?.find((c) => c.id === activeCounty.rulerId && c.isAlive !== false);
-      if (countyLord) return countyLord;
+      const countyLord = entityLookups.charById.get(activeCounty.rulerId);
+      if (countyLord && countyLord.isAlive !== false) return countyLord;
     }
     if (activeRealm?.rulerId) {
-      const realmMonarch = world.characters?.find((c) => c.id === activeRealm.rulerId && c.isAlive !== false);
-      if (realmMonarch) return realmMonarch;
+      const realmMonarch = entityLookups.charById.get(activeRealm.rulerId);
+      if (realmMonarch && realmMonarch.isAlive !== false) return realmMonarch;
     }
+    const worldMonarch = world.monarchId ? entityLookups.charById.get(world.monarchId) : undefined;
+    if (worldMonarch && worldMonarch.isAlive !== false) return worldMonarch;
     return (
-      world.characters?.find((c) => c.id === world.monarchId && c.isAlive !== false) ||
       world.characters?.find((c) => c.isAlive !== false) ||
       world.characters?.[0]
     );
-  }, [world.characters, world.monarchId, selectedCharacterId, activeBurg, activeCounty, activeRealm]);
+  }, [world.characters, world.monarchId, entityLookups, selectedCharacterId, activeBurg, activeCounty, activeRealm]);
+
+  const runAsyncWorldGeneration = useCallback(
+    (nextSettings: WorldState['settings'], options?: { banner?: string; clearDrafts?: boolean }) => {
+      const runId = ++warmupRunIdRef.current;
+      const targetYear = nextSettings.year ?? 1042;
+      if (warmupFadeTimerRef.current !== null) {
+        window.clearTimeout(warmupFadeTimerRef.current);
+        warmupFadeTimerRef.current = null;
+      }
+      setIsPlaying(false);
+      monthAccumRef.current = 0;
+      setMonthProgress(0);
+      setWarmupOverlay({
+        active: true,
+        fading: false,
+        title: 'Charting continents & realms',
+        subtitle: 'Sculpting continents, rivers, and realms',
+        percent: 4,
+        currentYear: targetYear - 10,
+        targetYear,
+        completedYears: 0,
+        totalYears: 10,
+      });
+
+      void generateWorldWithWarmupProgress(
+        nextSettings,
+        (p) => {
+          if (warmupRunIdRef.current !== runId) return;
+          applyWarmupProgress(p);
+        },
+        () => warmupRunIdRef.current !== runId
+      ).then((newWorld) => {
+        if (warmupRunIdRef.current !== runId) return;
+        setWorld(newWorld);
+        setSelectedBurgId(null);
+        setSelectedCharacterId(null);
+        setSelectedRealmId(null);
+        setSelectedCountyId(null);
+        setSelectedArmyId(null);
+        setBrushUndoStack([]);
+        setBrushRedoStack([]);
+        if (options?.clearDrafts) {
+          setDraftRiverPoints([]);
+          setDraftRoutePoints([]);
+          setDraftBorderPoints([]);
+          setIsToolsMenuOpen(false);
+        }
+        if (options?.banner) {
+          showStatusBanner(options.banner);
+        }
+        window.setTimeout(() => {
+          dismissWarmupOverlay(runId);
+        }, 180);
+      });
+    },
+    [applyWarmupProgress, dismissWarmupOverlay]
+  );
 
   const handleRegenerateFromSeed = (seedOverride?: string) => {
     const cleanSeed =
       (seedOverride ?? String(world.settings.seed || '')).trim() ||
       generateWorldSeedFromNamingEngine();
     const isDifferentSeed = cleanSeed !== String(world.settings.seed || '').trim();
-    setIsPlaying(false);
-    monthAccumRef.current = 0;
-    setMonthProgress(0);
-    const newWorld = generateWorld({
-      ...world.settings,
-      seed: cleanSeed,
-      ...(isDifferentSeed ? { name: undefined } : {}),
-    });
-    setWorld(newWorld);
-    setSelectedBurgId(null);
-    setSelectedCharacterId(null);
-    setSelectedRealmId(null);
-    setSelectedCountyId(null);
-    setSelectedArmyId(null);
-    setBrushUndoStack([]);
-    setBrushRedoStack([]);
-    setDraftRiverPoints([]);
-    setDraftRoutePoints([]);
-    setDraftBorderPoints([]);
-    setIsToolsMenuOpen(false);
-    showStatusBanner(`World generated from seed: ${cleanSeed}`);
+    runAsyncWorldGeneration(
+      {
+        ...world.settings,
+        seed: cleanSeed,
+        ...(isDifferentSeed ? { name: undefined, eraName: generateProceduralInitialEraName(cleanSeed) } : {}),
+      },
+      { banner: `World generated from seed: ${cleanSeed}`, clearDrafts: true }
+    );
   };
 
   const handleRegenerateWorld = () => {
@@ -1366,314 +2006,778 @@ export default function App() {
       <div className="flex h-screen w-screen flex-col overflow-hidden bg-stone-950 font-sans text-stone-100 select-none">
         
         {/* ==================================================================== */}
-        {/* SINGLE CALM HEADER BAR: BRAND · 5 WORKSPACE TABS · UTILITIES & CTA  */}
+        {/* STREAMLINED TOP BAR: BRAND · 4 WORKSPACES · SEARCH, INBOX & MENU     */}
         {/* ==================================================================== */}
-        <header className="z-30 flex h-13 shrink-0 items-center justify-between gap-2 sm:gap-4 border-b border-white/[0.08] bg-stone-950/95 px-2.5 sm:px-4 backdrop-blur-md">
-          {/* Left: Brand Logo & Wordmark */}
-          <div className="flex items-center gap-2 shrink-0">
-            <img
-              src="/atlas-imperialis-logo.png"
-              alt="Atlas Imperialis"
-              className="h-7 w-7 object-contain shrink-0"
-              draggable={false}
-            />
-            <span className="hidden sm:inline font-cinzel text-sm sm:text-base font-bold tracking-wide text-amber-200 whitespace-nowrap shrink-0">
-              Atlas Imperialis
-            </span>
-          </div>
+        {(() => {
+          const inboxItems = memoizedInboxItems;
+          const unreadCount = inboxItems.filter((i) => !i.read).length;
+          const urgentCount = inboxItems.filter((i) => i.priority === 'urgent').length;
 
-          {/* Center: 5 Primary Workspace Links */}
-          <nav className="flex flex-1 min-w-0 items-center justify-start lg:justify-center gap-3.5 sm:gap-5 overflow-x-auto no-scrollbar h-full">
-            {[
-              {
-                id: 'overview' as const,
-                label: 'Atlas',
-                icon: Compass,
-                isActive: activeTab === 'overview',
-                onClick: () => setActiveTab('overview'),
-              },
-              {
-                id: 'governance' as const,
-                label: 'Governance',
-                icon: Castle,
-                isActive: activeTab === 'court' || activeTab === 'feudal' || activeTab === 'v17',
-                onClick: () => {
-                  if (activeTab !== 'court' && activeTab !== 'feudal' && activeTab !== 'v17') {
-                    setActiveTab('court');
-                  }
-                },
-              },
-              {
-                id: 'houses' as const,
-                label: 'Dynasties',
-                icon: Crown,
-                isActive: activeTab === 'houses',
-                onClick: () => setActiveTab('houses'),
-              },
-              {
-                id: 'economy' as const,
-                label: 'Economy',
-                icon: Coins,
-                isActive: activeTab === 'economy',
-                onClick: () => setActiveTab('economy'),
-              },
-              {
-                id: 'chronicles' as const,
-                label: 'Chronicles',
-                icon: History,
-                isActive: activeTab === 'chronicles' || activeTab === 'sagas',
-                onClick: () => {
-                  if (activeTab !== 'chronicles' && activeTab !== 'sagas') {
-                    setActiveTab('chronicles');
-                  }
-                },
-              },
-            ].map((tab) => {
-              const Icon = tab.icon;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={tab.onClick}
-                  className={`flex items-center gap-1.5 h-full px-1 border-b-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    tab.isActive
-                      ? 'border-amber-400 text-amber-200'
-                      : 'border-transparent text-stone-400 hover:text-stone-200'
-                  }`}
-                >
-                  <Icon className="h-3.5 w-3.5 shrink-0" />
-                  <span>{tab.label}</span>
-                </button>
-              );
-            })}
-          </nav>
+          const playerRealmBar = world.playerRealmId
+            ? world.realms?.find((r) => r.id === world.playerRealmId)
+            : undefined;
+          const playerRulerBar = playerRealmBar?.rulerId
+            ? world.characters?.find((c) => c.id === playerRealmBar.rulerId && c.isAlive !== false)
+            : undefined;
+          const playerRankBar = playerRealmBar
+            ? getRealmSovereignRank(playerRealmBar, playerRulerBar?.gender)
+            : undefined;
+          const pendingBarCount = playerRealmBar
+            ? (world.pendingWorldEvents || []).filter((ev) => ev.realmId === playerRealmBar.id).length
+            : 0;
+          const activeWarBarCount = playerRealmBar
+            ? (world.activeWars || []).filter(
+                (wr) =>
+                  wr.attackerRealmId === playerRealmBar.id ||
+                  wr.defenderRealmId === playerRealmBar.id ||
+                  (wr.attackerAlliedRealmIds || []).includes(playerRealmBar.id) ||
+                  (wr.defenderAlliedRealmIds || []).includes(playerRealmBar.id)
+              ).length
+            : 0;
+          const activeAutoPauseRules =
+            uxPrefs.preferredPlaystyle === 'observer' ? uxPrefs.autoPauseObserver : uxPrefs.autoPauseRuler;
 
-          {/* Right: Quiet Utilities + Primary Compendium CTA */}
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => setIsCommandPaletteOpen(true)}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs text-stone-300 hover:text-white hover:bg-white/[0.04] transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              title="Search world (Cmd+K or Ctrl+K)"
-            >
-              <Search className="w-3.5 h-3.5 text-stone-400 shrink-0" />
-              <span className="hidden md:inline">Search</span>
-              <kbd className="hidden lg:inline text-[10px] font-mono text-stone-500 ml-0.5">⌘K</kbd>
-            </button>
+          const handleInboxFocus = (item: InboxItem) => {
+            setReadInboxIds((prev) => new Set(prev).add(item.id));
+            if (!item.target) return;
+            setActiveTab('overview');
+            if (item.target.type === 'realm') {
+              const r = world.realms.find((x) => x.id === item.target!.id);
+              if (r) {
+                handleSelectRealm(r);
+                mapCanvasRef.current?.centerOnRealm(r);
+              }
+            } else if (item.target.type === 'burg') {
+              const b = resolveBurgForHoldingId(world, item.target.id) || world.burgs.find((x) => x.id === item.target!.id);
+              if (b) {
+                handleSelectBurg(b);
+                mapCanvasRef.current?.centerOnBurg(b);
+              }
+            } else if (item.target.type === 'character') {
+              const c = world.characters.find((x) => x.id === item.target!.id);
+              if (c) handleSelectCharacter(c);
+            } else if (item.target.type === 'army') {
+              const a = (world.armies || []).find((x) => x.id === item.target!.id);
+              if (a) {
+                handleSelectArmy(a);
+                const pos = getArmyPositionAtProgress(a);
+                if (pos) mapCanvasRef.current?.centerOnPoint(pos.x, pos.y, 1.8);
+              }
+            }
+          };
 
-            <button
-              type="button"
-              onClick={() => setIsLedgerOpen(true)}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs text-stone-300 hover:text-white hover:bg-white/[0.04] transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              title="Open Full World Ledger (Cmd+L or Ctrl+L)"
-            >
-              <Table2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span className="hidden sm:inline">Ledger</span>
-              <kbd className="hidden xl:inline text-[10px] font-mono text-stone-500 ml-0.5">⌘L</kbd>
-            </button>
+          const handleInboxAction = (item: InboxItem) => {
+            setReadInboxIds((prev) => new Set(prev).add(item.id));
+            if (item.actionKind === 'court_event') {
+              setIsInboxOpen(false);
+              setIsCourtEventModalOpen(true);
+            } else if (item.actionKind === 'budget') {
+              setIsInboxOpen(false);
+              setUxPrefs((p) => ({ ...p, firstSteps: { ...p.firstSteps, reviewedBudget: true } }));
+              setIsRoyalBudgetOpen(true);
+            } else if (item.actionKind === 'war_panel') {
+              setIsInboxOpen(false);
+              if (playerRealmBar) handleSelectRealm(playerRealmBar);
+              setActiveTab('v17');
+            } else if (item.actionKind === 'chronicles') {
+              setIsInboxOpen(false);
+              setActiveTab('chronicles');
+            } else {
+              handleInboxFocus(item);
+              setIsInboxOpen(false);
+            }
+          };
 
-            <button
-              type="button"
-              onClick={() => setIsSaveLoadOpen(true)}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs text-stone-300 hover:text-white hover:bg-white/[0.04] transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              title="Save or Load World"
-            >
-              <Save className="w-3.5 h-3.5 text-stone-400 shrink-0" />
-              <span className="hidden sm:inline">Save / Load</span>
-            </button>
+          const isRealmWorkspace =
+            activeTab === 'court' || activeTab === 'feudal' || activeTab === 'v17' || activeTab === 'houses';
+          const isWorldWorkspace = activeTab === 'economy' || activeTab === 'peoples';
+          const isChroniclesWorkspace = activeTab === 'chronicles' || activeTab === 'sagas' || activeTab === 'compendium';
 
-            {/* Seed & Utility Menu */}
-            <div className="relative shrink-0">
-              <button
-                type="button"
-                onClick={() => setIsToolsMenuOpen((v) => !v)}
-                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-white/[0.08] bg-stone-900/90 hover:bg-stone-800 text-xs text-stone-200 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                title="Seed, Map Export, Mod Manager & Creation Baseline"
-              >
-                <span>Tools</span>
-                <ChevronDown className="w-3.5 h-3.5 text-stone-400 shrink-0" />
-              </button>
+          return (
+            <>
+              <header className="z-30 flex h-13 shrink-0 items-center justify-between gap-4 border-b border-white/[0.08] bg-stone-950/95 px-3 sm:px-5 backdrop-blur-md">
+                {/* Zone 1: Brand Wordmark */}
+                <div className="flex items-center gap-2 shrink-0">
+                  <img
+                    src="/atlas-imperialis-logo.png"
+                    alt="Atlas Imperialis"
+                    className="h-7 w-7 object-contain shrink-0"
+                    draggable={false}
+                  />
+                  <span className="hidden sm:inline font-cinzel text-sm sm:text-base font-bold tracking-wide text-amber-200 whitespace-nowrap shrink-0">
+                    Atlas Imperialis
+                  </span>
+                </div>
 
-              {isToolsMenuOpen && (
-                <div className="fixed inset-x-3 top-14 sm:inset-auto sm:absolute sm:right-0 sm:top-full sm:mt-2 w-auto sm:w-72 rounded-xl border border-white/[0.08] bg-stone-950/95 p-3.5 shadow-2xl backdrop-blur-xl z-50 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-semibold text-amber-200">World Seed</span>
+                {/* Zone 2: 4 Primary Workspace Destinations */}
+                <nav className="flex flex-1 min-w-0 items-center justify-center gap-5 sm:gap-7 h-full">
+                  {[
+                    {
+                      id: 'atlas' as const,
+                      label: 'Atlas',
+                      isActive: activeTab === 'overview',
+                      onClick: () => setActiveTab('overview'),
+                    },
+                    {
+                      id: 'realm' as const,
+                      label: 'Realm',
+                      isActive: isRealmWorkspace,
+                      onClick: () => setActiveTab(lastRealmSubTabRef.current),
+                    },
+                    {
+                      id: 'world' as const,
+                      label: 'World',
+                      isActive: isWorldWorkspace,
+                      onClick: () => setActiveTab(lastWorldSubTabRef.current),
+                    },
+                    {
+                      id: 'chronicles' as const,
+                      label: 'Chronicles',
+                      isActive: isChroniclesWorkspace,
+                      onClick: () => {
+                        if (!isChroniclesWorkspace) setActiveTab('chronicles');
+                      },
+                    },
+                  ].map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={tab.onClick}
+                      className={`h-full px-1 border-b-2 text-xs sm:text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        tab.isActive
+                          ? 'border-amber-400 text-amber-200'
+                          : 'border-transparent text-stone-400 hover:text-stone-100'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </nav>
+
+                {/* Zone 3: Search, Unified Inbox & Menu */}
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setIsCommandPaletteOpen(true)}
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs text-stone-300 hover:text-white hover:bg-white/[0.04] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    title="Search world (Cmd+K / Ctrl+K)"
+                  >
+                    <Search className="w-3.5 h-3.5 text-stone-400 shrink-0" />
+                    <span className="hidden md:inline">Search</span>
+                    <kbd className="hidden lg:inline text-[10px] font-mono text-stone-500 ml-0.5">⌘K</kbd>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setIsInboxOpen((v) => !v)}
+                    className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                      isInboxOpen
+                        ? 'bg-stone-800 text-amber-200'
+                        : urgentCount > 0
+                        ? 'text-amber-200 hover:bg-white/[0.05]'
+                        : 'text-stone-300 hover:text-white hover:bg-white/[0.04]'
+                    }`}
+                    title="Open Event Inbox (I)"
+                  >
+                    <Inbox className={`w-3.5 h-3.5 shrink-0 ${urgentCount > 0 ? 'text-amber-400' : 'text-stone-400'}`} />
+                    <span className="hidden sm:inline">Inbox</span>
+                    {unreadCount > 0 && (
+                      <span
+                        className={`font-mono text-[11px] tabular-nums ${
+                          urgentCount > 0 ? 'text-rose-300 font-semibold' : 'text-stone-400'
+                        }`}
+                      >
+                        {unreadCount}
+                      </span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => openWiki(null)}
+                    className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs text-stone-300 hover:text-amber-200 hover:bg-white/[0.04] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    title="Atlas Wiki (F1)"
+                    aria-label="Atlas Wiki"
+                  >
+                    <BookOpen className="w-3.5 h-3.5 text-amber-400/85 shrink-0" />
+                    <span className="hidden lg:inline">Wiki</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => openSettings('gameplay')}
+                    className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs text-stone-300 hover:text-white hover:bg-white/[0.04] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    title="Settings"
+                    aria-label="Settings"
+                  >
+                    <Settings className="w-3.5 h-3.5 text-stone-400 shrink-0" />
+                    <span className="hidden lg:inline">Settings</span>
+                  </button>
+
+                  <div className="relative shrink-0">
                     <button
                       type="button"
-                      onClick={() => setIsToolsMenuOpen(false)}
-                      className="text-stone-400 hover:text-white text-xs cursor-pointer p-0.5"
-                      aria-label="Close tools menu"
+                      onClick={() => setIsToolsMenuOpen((v) => !v)}
+                      className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-white/[0.1] bg-stone-900/90 hover:bg-stone-800 text-xs text-stone-200 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      title="Menu, Save/Load, Ledger, Compendium & World Tools"
                     >
-                      <X className="w-3.5 h-3.5" />
+                      <span>Menu</span>
+                      <ChevronDown className="w-3.5 h-3.5 text-stone-400 shrink-0" />
                     </button>
+
+                    {isToolsMenuOpen && (
+                      <div className="fixed inset-x-3 top-14 sm:inset-auto sm:absolute sm:right-0 sm:top-full sm:mt-2 w-auto sm:w-72 rounded-xl border border-white/[0.1] bg-stone-950/98 p-3.5 shadow-2xl backdrop-blur-xl z-50 space-y-3">
+                        <div className="space-y-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsToolsMenuOpen(false);
+                              setCompendiumEntityId(null);
+                              setIsCompendiumOpen(true);
+                            }}
+                            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-amber-600/15 hover:bg-amber-600/25 text-amber-200 text-xs font-medium text-left transition-colors cursor-pointer"
+                          >
+                            <BookOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            <span>Open Compendium</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsToolsMenuOpen(false);
+                              setIsSaveLoadOpen(true);
+                            }}
+                            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-stone-900 text-stone-200 text-xs text-left transition-colors cursor-pointer"
+                          >
+                            <Save className="w-3.5 h-3.5 text-stone-400 shrink-0" />
+                            <span>Save / Load World</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsToolsMenuOpen(false);
+                              setIsLedgerOpen(true);
+                            }}
+                            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-stone-900 text-stone-200 text-xs text-left transition-colors cursor-pointer"
+                          >
+                            <Table2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            <span>Grand World Ledger (⌘L)</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsToolsMenuOpen(false);
+                              setUxPrefs((p) => ({ ...p, outlinerPinned: !p.outlinerPinned }));
+                            }}
+                            className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg hover:bg-stone-900 text-stone-200 text-xs text-left transition-colors cursor-pointer"
+                          >
+                            <span className="inline-flex items-center gap-2">
+                              <Pin className="w-3.5 h-3.5 text-stone-400 shrink-0" />
+                              <span>Map Outliner (O)</span>
+                            </span>
+                            <span className="font-mono text-[10px] text-amber-300">
+                              {uxPrefs.outlinerPinned ? 'On' : 'Off'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsToolsMenuOpen(false);
+                              openWiki(null);
+                            }}
+                            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-stone-900 text-stone-200 text-xs text-left transition-colors cursor-pointer"
+                          >
+                            <BookOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            <span>Atlas Wiki (F1)</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsToolsMenuOpen(false);
+                              openSettings('gameplay');
+                            }}
+                            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-stone-900 text-stone-200 text-xs text-left transition-colors cursor-pointer"
+                          >
+                            <Settings className="w-3.5 h-3.5 text-stone-400 shrink-0" />
+                            <span>Settings</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsToolsMenuOpen(false);
+                              setIsShortcutsOpen(true);
+                            }}
+                            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-stone-900 text-stone-200 text-xs text-left transition-colors cursor-pointer"
+                          >
+                            <Keyboard className="w-3.5 h-3.5 text-stone-400 shrink-0" />
+                            <span>Keyboard Shortcuts (?)</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsToolsMenuOpen(false);
+                              setIsPlaying(false);
+                              setShowLandingScreen(true);
+                            }}
+                            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-stone-900 text-stone-200 text-xs text-left transition-colors cursor-pointer"
+                          >
+                            <Home className="w-3.5 h-3.5 text-stone-400 shrink-0" />
+                            <span>Main Menu</span>
+                          </button>
+                        </div>
+
+                        <div className="pt-2.5 border-t border-white/[0.08] space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-semibold text-amber-200">World Seed</span>
+                            <button
+                              type="button"
+                              onClick={() => setIsToolsMenuOpen(false)}
+                              className="text-stone-400 hover:text-white text-xs cursor-pointer p-0.5"
+                              aria-label="Close menu"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                          <input
+                            type="text"
+                            value={seedInputDraft}
+                            onChange={(e) => setSeedInputDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                handleRegenerateFromSeed(seedInputDraft);
+                                setIsToolsMenuOpen(false);
+                              }
+                            }}
+                            placeholder="Enter world seed..."
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-stone-900 border border-white/[0.1] font-mono text-xs text-stone-100 focus:outline-none focus:border-amber-500"
+                          />
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                handleRegenerateFromSeed(seedInputDraft);
+                                setIsToolsMenuOpen(false);
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-semibold transition-colors cursor-pointer"
+                            >
+                              Load Seed
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                handleRegenerateWorld();
+                                setIsToolsMenuOpen(false);
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-stone-800 hover:bg-stone-700 text-stone-200 text-[11px] font-medium transition-colors cursor-pointer"
+                            >
+                              Random Seed
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <button
+                              type="button"
+                              onClick={handleCopySeedRaw}
+                              className="px-2 py-1 rounded bg-stone-900 hover:bg-stone-800 text-stone-300 text-[11px] font-mono transition-colors cursor-pointer"
+                            >
+                              Copy Seed
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleCopySeedLink}
+                              className="px-2 py-1 rounded bg-stone-900 hover:bg-stone-800 text-stone-300 text-[11px] font-mono transition-colors cursor-pointer"
+                            >
+                              Copy URL
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="pt-2.5 border-t border-white/[0.08] space-y-1">
+                          {world.appMode !== 'builder' && activeRealm && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsToolsMenuOpen(false);
+                                setUxPrefs((p) => ({ ...p, firstSteps: { ...p.firstSteps, reviewedBudget: true } }));
+                                setIsRoyalBudgetOpen(true);
+                              }}
+                              className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-stone-900 text-amber-200 text-xs text-left transition-colors cursor-pointer"
+                            >
+                              <Coins className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                              <span>Royal Budget &amp; Crown Fisc</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsToolsMenuOpen(false);
+                              setIsMapExportOpen(true);
+                            }}
+                            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-stone-900 text-stone-200 text-xs text-left transition-colors cursor-pointer"
+                          >
+                            <ImageIcon className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                            <span>Export Map (PNG / SVG)</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsToolsMenuOpen(false);
+                              setIsModManagerOpen(true);
+                            }}
+                            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-stone-900 text-stone-200 text-xs text-left transition-colors cursor-pointer"
+                          >
+                            <Package className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                            <span>Mod Manager</span>
+                          </button>
+                          {getInstalledOptionalPlugins().length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsToolsMenuOpen(false);
+                                setIsOptionalModulesOpen(true);
+                              }}
+                              className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-stone-900 text-stone-200 text-xs text-left transition-colors cursor-pointer"
+                            >
+                              <Sliders className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                              <span>Optional Modules</span>
+                            </button>
+                          )}
+                          {world.appMode === 'builder' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                handleSaveCreationBaseline();
+                                setIsToolsMenuOpen(false);
+                              }}
+                              className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-stone-900 text-amber-200 text-xs text-left transition-colors cursor-pointer"
+                            >
+                              <Save className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                              <span>Save Day-1 Baseline</span>
+                            </button>
+                          )}
+                          {hasBaseline && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                handleRewindToBaseline();
+                                setIsToolsMenuOpen(false);
+                              }}
+                              className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-stone-900 text-stone-300 text-xs text-left transition-colors cursor-pointer"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                              <span>Rewind to Baseline</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <div className="space-y-1.5">
-                    <input
-                      type="text"
-                      value={seedInputDraft}
-                      onChange={(e) => setSeedInputDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          handleRegenerateFromSeed(seedInputDraft);
-                          setIsToolsMenuOpen(false);
-                        }
-                      }}
-                      placeholder="Enter world seed..."
-                      className="w-full px-2.5 py-1.5 rounded-lg bg-stone-900 border border-white/[0.1] font-mono text-xs text-stone-100 focus:outline-none focus:border-amber-500"
-                    />
-                    <div className="grid grid-cols-2 gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          handleRegenerateFromSeed(seedInputDraft);
-                          setIsToolsMenuOpen(false);
-                        }}
-                        className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-semibold transition-colors cursor-pointer"
-                      >
-                        Load Seed
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          handleRegenerateWorld();
-                          setIsToolsMenuOpen(false);
-                        }}
-                        className="px-2.5 py-1.5 rounded-lg bg-stone-800 hover:bg-stone-700 text-stone-200 text-[11px] font-medium transition-colors cursor-pointer"
-                      >
-                        Random Seed
-                      </button>
-                    </div>
-                    <div className="grid grid-cols-2 gap-1.5">
-                      <button
-                        type="button"
-                        onClick={handleCopySeedRaw}
-                        className="px-2 py-1 rounded bg-stone-900 hover:bg-stone-800 text-stone-300 text-[11px] font-mono transition-colors cursor-pointer"
-                      >
-                        Copy Seed
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleCopySeedLink}
-                        className="px-2 py-1 rounded bg-stone-900 hover:bg-stone-800 text-stone-300 text-[11px] font-mono transition-colors cursor-pointer"
-                      >
-                        Copy URL
-                      </button>
-                    </div>
+                </div>
+              </header>
+
+              {/* Contextual Sovereign Ribbon (flat, unified, plain-English tooltips) */}
+              {activeTab === 'overview' && world.appMode !== 'builder' && playerRealmBar && (
+                <div className="z-20 flex h-9 shrink-0 items-center justify-between gap-3 border-b border-white/[0.06] bg-stone-950/90 px-3 sm:px-5 text-xs overflow-x-auto no-scrollbar">
+                  <div className="flex items-center gap-3 sm:gap-4 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setIsAssumeLeadershipOpen(true)}
+                      className="flex items-center gap-2 text-amber-100 hover:text-amber-200 font-medium whitespace-nowrap cursor-pointer"
+                      title="Switch realm or enter observer mode"
+                    >
+                      <HeraldryShield
+                        coatOfArms={playerRealmBar.heraldry}
+                        seed={`${playerRealmBar.id}_${playerRealmBar.name}`}
+                        size={16}
+                      />
+                      <span>{playerRealmBar.name}</span>
+                      <ChevronDown className="w-3 h-3 text-stone-500" />
+                    </button>
+
+                    <span className="text-stone-700" aria-hidden="true">|</span>
+
+                    {playerRulerBar && (
+                      <>
+                        <RichTooltip
+                          placement="bottom"
+                          content={{
+                            label: `${playerRankBar?.rankTitle || 'Ruler'} ${playerRulerBar.name}`,
+                            value: `Age ${playerRulerBar.age}`,
+                            summary: 'Your reigning sovereign. Prestige builds diplomatic authority; high stress risks poor judgment or mental breaks.',
+                            breakdown: [
+                              { label: 'Prestige', value: Math.round(playerRulerBar.prestige || 0).toLocaleString(), tone: 'positive' },
+                              {
+                                label: 'Stress',
+                                value: `${Math.round(playerRulerBar.stress || 0)} / 100`,
+                                tone: (playerRulerBar.stress || 0) >= 60 ? 'negative' : (playerRulerBar.stress || 0) >= 35 ? 'warning' : 'neutral',
+                              },
+                            ],
+                          }}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => handleSelectCharacter(playerRulerBar)}
+                            className="inline-flex items-center gap-2 text-stone-200 hover:text-amber-200 whitespace-nowrap cursor-pointer"
+                          >
+                            <span className="font-medium truncate max-w-[170px]">
+                              {playerRankBar?.rankTitle} {playerRulerBar.name}
+                            </span>
+                            <span className="hidden lg:inline text-[11px] font-mono tabular-nums text-stone-400">
+                              Prestige {Math.round(playerRulerBar.prestige || 0).toLocaleString()}
+                            </span>
+                            {(playerRulerBar.stress || 0) >= 40 && (
+                              <span
+                                className={`hidden md:inline text-[11px] font-mono tabular-nums ${
+                                  (playerRulerBar.stress || 0) >= 60 ? 'text-rose-400' : 'text-amber-300'
+                                }`}
+                              >
+                                Stress {Math.round(playerRulerBar.stress || 0)}
+                              </span>
+                            )}
+                          </button>
+                        </RichTooltip>
+                        <span className="text-stone-700 hidden sm:inline" aria-hidden="true">·</span>
+                      </>
+                    )}
+
+                    {(() => {
+                      const hudBankrupt = (playerRealmBar.budget?.bankruptcyUntilYear || 0) > world.currentYear;
+                      const rep = playerRealmBar.budget?.lastReport;
+                      const hudNet = rep?.netBalance;
+                      const taxRev = rep
+                        ? (rep.domainTax || 0) + (rep.vassalTax || 0) + (rep.scutageAndAidsIncome || 0)
+                        : 0;
+                      const tradeRev = rep
+                        ? (rep.customsTariffs || 0) + (rep.mintingIncome || 0) + (rep.tributeIncome || 0)
+                        : 0;
+                      const milExp = rep
+                        ? (rep.armyMaintenance || 0) + (rep.castleAndGarrisonUpkeep || 0) + (rep.armsAndSuppliesUpkeep || 0)
+                        : 0;
+                      return (
+                        <RichTooltip
+                          placement="bottom"
+                          content={{
+                            label: 'Crown Treasury',
+                            value: `${Math.round(playerRealmBar.treasury || 0).toLocaleString()}g`,
+                            summary: hudBankrupt
+                              ? `Defaulted until Year ${playerRealmBar.budget?.bankruptcyUntilYear}. Credit is suspended and morale ceilings are halved.`
+                              : 'Available coin for diplomacy, construction, army upkeep, and war logistics.',
+                            breakdown: rep
+                              ? [
+                                  { label: 'Taxes & Vassals', value: `+${Math.round(taxRev).toLocaleString()}g`, tone: 'positive' as const },
+                                  { label: 'Tariffs & Mint', value: `+${Math.round(tradeRev).toLocaleString()}g`, tone: 'positive' as const },
+                                  { label: 'Army & Garrisons', value: `-${Math.round(milExp).toLocaleString()}g`, tone: 'negative' as const },
+                                  { label: 'Monthly Net', value: `${hudNet! >= 0 ? '+' : ''}${Math.round(hudNet!).toLocaleString()}g/mo`, tone: hudNet! >= 0 ? 'positive' as const : 'negative' as const },
+                                ]
+                              : undefined,
+                          }}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setUxPrefs((p) => ({ ...p, firstSteps: { ...p.firstSteps, reviewedBudget: true } }));
+                              setIsRoyalBudgetOpen(true);
+                            }}
+                            className={`inline-flex items-center gap-1.5 font-mono tabular-nums whitespace-nowrap cursor-pointer ${
+                              hudBankrupt ? 'text-rose-300' : 'text-amber-200 hover:text-amber-100'
+                            }`}
+                          >
+                            <span className="font-sans text-stone-400">Treasury</span>
+                            <span>{Math.round(playerRealmBar.treasury || 0).toLocaleString()}g</span>
+                            {typeof hudNet === 'number' && (
+                              <span className={hudNet >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                                {hudNet >= 0 ? '+' : ''}{Math.round(hudNet)}/mo
+                              </span>
+                            )}
+                            {hudBankrupt && <AlertTriangle className="w-3 h-3 text-rose-400" />}
+                          </button>
+                        </RichTooltip>
+                      );
+                    })()}
                   </div>
 
-                  <div className="pt-2.5 border-t border-white/[0.08] space-y-1">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsToolsMenuOpen(false);
-                        setIsLedgerOpen(true);
-                      }}
-                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-stone-900 text-amber-200 text-xs text-left transition-colors cursor-pointer"
-                    >
-                      <Table2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                      <span>Grand World Ledger (⌘L)</span>
-                    </button>
-                    {world.appMode !== 'builder' && activeRealm && (
+                  <div className="flex items-center gap-3 shrink-0">
+                    {playerRulerBar && (
                       <button
                         type="button"
                         onClick={() => {
-                          setIsToolsMenuOpen(false);
-                          setIsRoyalBudgetOpen(true);
+                          setUxPrefs((p) => ({ ...p, firstSteps: { ...p.firstSteps, resolvedDecision: true } }));
+                          setIsCourtEventModalOpen(true);
                         }}
-                        className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-stone-900 text-amber-200 text-xs text-left transition-colors cursor-pointer"
+                        className={`inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
+                          pendingBarCount > 0 ? 'text-amber-300 font-semibold' : 'text-stone-400 hover:text-stone-200'
+                        }`}
                       >
-                        <Coins className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                        <span>Royal Budget &amp; Crown Fisc</span>
+                        <Feather className="w-3 h-3 text-amber-400" />
+                        <span>Decisions{pendingBarCount > 0 ? ` (${pendingBarCount})` : ''}</span>
                       </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsToolsMenuOpen(false);
-                        setIsMapExportOpen(true);
-                      }}
-                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-stone-900 text-stone-200 text-xs text-left transition-colors cursor-pointer"
-                    >
-                      <ImageIcon className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                      <span>Export Map (PNG / SVG)</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsToolsMenuOpen(false);
-                        setIsModManagerOpen(true);
-                      }}
-                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-stone-900 text-stone-200 text-xs text-left transition-colors cursor-pointer"
-                    >
-                      <Package className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                      <span>Mod Manager</span>
-                    </button>
-                    {getInstalledOptionalPlugins().length > 0 && (
+                    {activeWarBarCount > 0 && (
                       <button
                         type="button"
                         onClick={() => {
-                          setIsToolsMenuOpen(false);
-                          setIsOptionalModulesOpen(true);
+                          handleSelectRealm(playerRealmBar);
+                          setActiveTab('v17');
                         }}
-                        className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-stone-900 text-stone-200 text-xs text-left transition-colors cursor-pointer"
+                        className="inline-flex items-center gap-1.5 text-rose-300 hover:text-rose-200 font-semibold whitespace-nowrap cursor-pointer"
                       >
-                        <Sliders className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                        <span>Optional Modules</span>
-                      </button>
-                    )}
-                    {world.appMode === 'builder' && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          handleSaveCreationBaseline();
-                          setIsToolsMenuOpen(false);
-                        }}
-                        className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-stone-900 text-amber-200 text-xs text-left transition-colors cursor-pointer"
-                      >
-                        <Save className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                        <span>Save Day-1 Baseline</span>
-                      </button>
-                    )}
-                    {hasBaseline && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          handleRewindToBaseline();
-                          setIsToolsMenuOpen(false);
-                        }}
-                        className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-stone-900 text-stone-300 text-xs text-left transition-colors cursor-pointer"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                        <span>Rewind to Baseline</span>
+                        <Swords className="w-3 h-3 text-rose-400" />
+                        <span className="font-mono tabular-nums">
+                          {activeWarBarCount} {activeWarBarCount === 1 ? 'War' : 'Wars'}
+                        </span>
                       </button>
                     )}
                   </div>
                 </div>
               )}
-            </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                setCompendiumEntityId(null);
-                setIsCompendiumOpen(true);
-              }}
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-600 hover:bg-amber-500 text-white rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              title="Open Compendium"
-            >
-              <BookOpen className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden sm:inline">Compendium</span>
-            </button>
-          </div>
-        </header>
+              {/* World Sub-Navigation Bar (when viewing Economy or Peoples & Faiths) */}
+              {isWorldWorkspace && (
+                <div className="z-20 flex h-9 shrink-0 items-center justify-between border-b border-white/[0.08] bg-stone-950 px-5">
+                  <div className="flex items-center gap-5 h-full">
+                    {[
+                      { id: 'economy' as const, label: 'Trade & Economy' },
+                      { id: 'peoples' as const, label: 'Peoples & Faiths' },
+                    ].map((sub) => (
+                      <button
+                        key={sub.id}
+                        type="button"
+                        onClick={() => setActiveTab(sub.id)}
+                        className={`h-full border-b-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                          activeTab === sub.id
+                            ? 'border-amber-400 text-amber-200'
+                            : 'border-transparent text-stone-400 hover:text-stone-200'
+                        }`}
+                      >
+                        {sub.label}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="text-[11px] font-mono tabular-nums text-stone-500">
+                    Year {world.currentYear} AC
+                  </span>
+                </div>
+              )}
+
+              {/* Inbox Drawer */}
+              <InboxDrawer
+                isOpen={isInboxOpen}
+                onClose={() => setIsInboxOpen(false)}
+                items={inboxItems}
+                onFocusItem={handleInboxFocus}
+                onActionItem={handleInboxAction}
+                onDismissItem={(id) => setDismissedInboxIds((prev) => new Set(prev).add(id))}
+                onClearDigest={() => {
+                  setDismissedInboxIds((prev) => {
+                    const next = new Set(prev);
+                    for (const item of inboxItems) {
+                      if (item.priority === 'digest') next.add(item.id);
+                    }
+                    return next;
+                  });
+                }}
+                onMarkAllRead={() => {
+                  setReadInboxIds((prev) => {
+                    const next = new Set(prev);
+                    for (const item of inboxItems) next.add(item.id);
+                    return next;
+                  });
+                }}
+                isOutlinerPinned={uxPrefs.outlinerPinned}
+                onToggleOutlinerPin={() =>
+                  setUxPrefs((p) => ({ ...p, outlinerPinned: !p.outlinerPinned }))
+                }
+              />
+
+              {/* Keyboard Shortcuts Reference */}
+              <KeyboardShortcutsModal
+                isOpen={isShortcutsOpen}
+                onClose={() => setIsShortcutsOpen(false)}
+              />
+
+              {/* Non-Blocking Onboarding Prompt & First Steps Checklist */}
+              <OnboardingPrompt
+                visible={
+                  !uxPrefs.onboardingCompleted &&
+                  !showLandingScreen &&
+                  !showStartupSplash &&
+                  !warmupOverlay.active &&
+                  activeTab === 'overview'
+                }
+                onChooseRuler={() => {
+                  setUxPrefs((p) => ({
+                    ...p,
+                    preferredPlaystyle: 'ruler',
+                    onboardingCompleted: true,
+                  }));
+                  handleSwitchAppMode('game');
+                  if (!world.playerRealmId) setIsAssumeLeadershipOpen(true);
+                }}
+                onChooseObserver={() => {
+                  setUxPrefs((p) => ({
+                    ...p,
+                    preferredPlaystyle: 'observer',
+                    onboardingCompleted: true,
+                  }));
+                  handleSwitchAppMode('game');
+                  handleEnterObserverMode();
+                }}
+                onChooseBuilder={() => {
+                  setUxPrefs((p) => ({
+                    ...p,
+                    onboardingCompleted: true,
+                  }));
+                  handleSwitchAppMode('builder');
+                }}
+                onDismiss={() => setUxPrefs((p) => ({ ...p, onboardingCompleted: true }))}
+              />
+
+              <FirstStepsChecklist
+                visible={
+                  uxPrefs.onboardingCompleted &&
+                  !uxPrefs.checklistDismissed &&
+                  uxPrefs.preferredPlaystyle === 'ruler' &&
+                  Boolean(playerRealmBar) &&
+                  world.appMode === 'game' &&
+                  activeTab === 'overview' &&
+                  !(
+                    uxPrefs.firstSteps.reviewedBudget &&
+                    uxPrefs.firstSteps.inspectedCapital &&
+                    uxPrefs.firstSteps.resolvedDecision
+                  )
+                }
+                realmName={playerRealmBar?.name || 'Realm'}
+                progress={uxPrefs.firstSteps}
+                onOpenBudget={() => {
+                  setUxPrefs((p) => ({ ...p, firstSteps: { ...p.firstSteps, reviewedBudget: true } }));
+                  setIsRoyalBudgetOpen(true);
+                }}
+                onInspectCapital={() => {
+                  const cap = playerRealmBar
+                    ? world.burgs.find((b) => b.id === playerRealmBar.capitalBurgId)
+                    : undefined;
+                  if (cap) {
+                    handleSelectBurg(cap);
+                    mapCanvasRef.current?.centerOnBurg(cap);
+                    setIsInspectorOpen(true);
+                  }
+                  setUxPrefs((p) => ({ ...p, firstSteps: { ...p.firstSteps, inspectedCapital: true } }));
+                }}
+                onOpenDecision={() => {
+                  setUxPrefs((p) => ({ ...p, firstSteps: { ...p.firstSteps, resolvedDecision: true } }));
+                  setIsCourtEventModalOpen(true);
+                }}
+                onDismiss={() => setUxPrefs((p) => ({ ...p, checklistDismissed: true }))}
+              />
+            </>
+          );
+        })()}
 
         {/* ==================================================================== */}
         {/* MAIN VIEWPORT CANVAS                                                 */}
         {/* ==================================================================== */}
         <div className="relative flex flex-1 overflow-hidden no-print">
           
-          {/* CONSOLIDATED CHRONICLES & SAGA STUDIO WORKSPACE */}
-          {(activeTab === 'chronicles' || activeTab === 'sagas') && (
+          {/* CONSOLIDATED CHRONICLES, SAGA STUDIO & COMPENDIUM WORKSPACE */}
+          {(activeTab === 'chronicles' || activeTab === 'sagas' || activeTab === 'compendium') && (
             <div className="flex-1 flex flex-col overflow-hidden">
               <div className="flex h-10 shrink-0 items-center justify-between border-b border-white/[0.08] bg-stone-950 px-6">
                 <div className="flex items-center gap-5 h-full">
@@ -1701,6 +2805,21 @@ export default function App() {
                     <Feather className="w-3.5 h-3.5 shrink-0" />
                     <span>Saga Studio</span>
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCompendiumEntityId(null);
+                      setActiveTab('compendium');
+                    }}
+                    className={`flex items-center gap-1.5 h-full border-b-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      activeTab === 'compendium'
+                        ? 'border-amber-400 text-amber-200'
+                        : 'border-transparent text-stone-400 hover:text-stone-200'
+                    }`}
+                  >
+                    <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                    <span>Compendium</span>
+                  </button>
                 </div>
                 <span className="text-[11px] font-mono tabular-nums text-stone-500 hidden sm:inline">
                   Year {world.currentYear} AC
@@ -1710,9 +2829,33 @@ export default function App() {
               {activeTab === 'chronicles' ? (
                 <ChroniclesView
                   world={world}
+                  initialSearchQuery={chronicleDeepQuery}
+                  savedIds={uxPrefs.savedChronicleIds}
+                  onToggleSaveId={(id) => {
+                    setUxPrefs((p) => {
+                      const has = p.savedChronicleIds.includes(id);
+                      return {
+                        ...p,
+                        savedChronicleIds: has
+                          ? p.savedChronicleIds.filter((x) => x !== id)
+                          : [id, ...p.savedChronicleIds].slice(0, 200),
+                      };
+                    });
+                  }}
+                  readerMeasure={uxPrefs.readerMeasure}
+                  readerFontSize={uxPrefs.readerFontSize}
+                  onChangeReaderMeasure={(readerMeasure) =>
+                    setUxPrefs((p) => ({ ...p, readerMeasure }))
+                  }
+                  onChangeReaderFontSize={(readerFontSize) =>
+                    setUxPrefs((p) => ({ ...p, readerFontSize }))
+                  }
                   onSelectRealmById={(realmId) => {
                     const r = world.realms.find((realm) => realm.id === realmId);
-                    if (r) handleSelectRealm(r);
+                    if (r) {
+                      handleSelectRealm(r);
+                      mapCanvasRef.current?.centerOnRealm(r);
+                    }
                     setActiveTab('overview');
                   }}
                   onSelectCharacterById={(charId) => {
@@ -1723,13 +2866,14 @@ export default function App() {
                     }
                     setActiveTab('overview');
                   }}
+                  onOpenHouse={handleOpenHouse}
                   onTriggerCourtEvent={() => setIsCourtEventModalOpen(true)}
                   onOpenCompendiumForEntity={(entityId) => {
                     setCompendiumEntityId(entityId);
-                    setIsCompendiumOpen(true);
+                    setActiveTab('compendium');
                   }}
                 />
-              ) : (
+              ) : activeTab === 'sagas' ? (
                 <SagaWeaver
                   world={world}
                   onSagaCreated={handleSagaCreated}
@@ -1763,34 +2907,158 @@ export default function App() {
                   }}
                   onOpenCompendiumForEntity={(entityId) => {
                     setCompendiumEntityId(entityId);
-                    setIsCompendiumOpen(true);
+                    setActiveTab('compendium');
                   }}
                 />
+              ) : (
+                <Suspense
+                  fallback={
+                    <div className="flex-1 flex items-center justify-center bg-stone-950 text-xs text-stone-400">
+                      Loading Imperial Scriptorium...
+                    </div>
+                  }
+                >
+                  <CompendiumModal
+                    embedded
+                    isOpen={true}
+                    onClose={() => setActiveTab('chronicles')}
+                    world={world}
+                    entities={world.loreEntities || []}
+                    currentYear={world.currentYear}
+                    selectedEntityId={compendiumEntityId || undefined}
+                    isBuilderMode={world.appMode === 'builder'}
+                    onUpsertLore={(entity) => {
+                      setWorld((prev) => upsertLoreEntity(prev, entity));
+                      showStatusBanner(`Saved lore chapter "${entity.name}".`);
+                    }}
+                    onDeleteLore={(entityId) => {
+                      setWorld((prev) => deleteLoreEntity(prev, entityId));
+                      showStatusBanner('Deleted lore chapter from Compendium.');
+                    }}
+                    onUpdateCompendiumConfig={(compendiumConfig) => {
+                      setWorld((prev) => ({ ...prev, compendiumConfig }));
+                    }}
+                    onSelectCharacter={(char) => {
+                      handleSelectCharacter(char);
+                      setIsInspectorOpen(true);
+                    }}
+                    onSelectRealm={(realm) => {
+                      handleSelectRealm(realm);
+                      mapCanvasRef.current?.centerOnRealm(realm);
+                    }}
+                    onSelectBurg={(burg) => {
+                      handleSelectBurg(burg);
+                      mapCanvasRef.current?.centerOnBurg(burg);
+                    }}
+                    onOpenHouse={(houseName) => {
+                      handleOpenHouse(houseName);
+                    }}
+                    onNotify={showStatusBanner}
+                  />
+                </Suspense>
               )}
             </div>
           )}
 
           {/* TAB: NOBLE HOUSES & DYNASTY TREES (Full Canvas Directory & Lineage Explorer) */}
           {activeTab === 'houses' && (
-            <HouseDynastyModal
-              embedded
-              isOpen={true}
-              onClose={() => setActiveTab('overview')}
-              initialHouseName={selectedHouseModalName}
+            <div className="flex-1 flex flex-col overflow-hidden">
+              <div className="flex h-9 shrink-0 items-center justify-between border-b border-white/[0.08] bg-stone-950 px-5">
+                <div className="flex items-center gap-5 h-full">
+                  {[
+                    { id: 'court' as const, label: 'Court', icon: Users },
+                    { id: 'feudal' as const, label: 'Holdings', icon: Castle },
+                    { id: 'v17' as const, label: 'Council & Wars', icon: Swords },
+                    { id: 'houses' as const, label: 'Dynasties', icon: Crown },
+                  ].map((sub) => {
+                    const Icon = sub.icon;
+                    const isActive = activeTab === sub.id;
+                    return (
+                      <button
+                        key={sub.id}
+                        type="button"
+                        onClick={() => setActiveTab(sub.id)}
+                        className={`flex items-center gap-1.5 h-full border-b-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          isActive
+                            ? 'border-amber-400 text-amber-200'
+                            : 'border-transparent text-stone-400 hover:text-stone-200'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5 shrink-0" />
+                        <span>{sub.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <span className="text-[11px] font-mono tabular-nums text-stone-500">
+                  Year {world.currentYear} AC
+                </span>
+              </div>
+              <div className="flex-1 overflow-hidden flex">
+                <Suspense fallback={null}>
+                <HouseDynastyModal
+                  embedded
+                  isOpen={true}
+                  onClose={() => setActiveTab('overview')}
+                  initialHouseName={selectedHouseModalName}
+                  world={world}
+                  activeRealmId={activeRealm?.id}
+                  onSelectCharacter={(char) => {
+                    handleSelectCharacter(char);
+                    setIsInspectorOpen(true);
+                  }}
+                  onUpdateWorld={setWorld}
+                  onNotify={showStatusBanner}
+                  onOpenHeraldryStudio={world.appMode === 'builder' ? setHeraldryTarget : undefined}
+                  onOpenCompendiumForEntity={(entityId) => {
+                    setCompendiumEntityId(entityId);
+                    setIsCompendiumOpen(true);
+                  }}
+                />
+                </Suspense>
+              </div>
+            </div>
+          )}
+
+          {/* TAB: PEOPLES & FAITHS (Natural Cultural & Religious Monograph Directory) */}
+          {activeTab === 'peoples' && (
+            <CulturesAndReligionsView
               world={world}
-              activeRealmId={activeRealm?.id}
-              onSelectCharacter={(char) => {
-                handleSelectCharacter(char);
-                setIsInspectorOpen(true);
-              }}
               onUpdateWorld={setWorld}
               onNotify={showStatusBanner}
-              onOpenHeraldryStudio={world.appMode === 'builder' ? setHeraldryTarget : undefined}
+              onFocusMapMode={(mode) => {
+                setActiveTab('overview');
+                window.requestAnimationFrame(() => {
+                  mapCanvasRef.current?.setMapMode(mode);
+                });
+                showStatusBanner(
+                  mode === 'cultural'
+                    ? 'Switched Atlas view to Cultural Homelands.'
+                    : 'Switched Atlas view to Sacred Cartography.'
+                );
+              }}
+              onSelectRealm={(realm) => {
+                handleSelectRealm(realm);
+                mapCanvasRef.current?.centerOnRealm(realm);
+              }}
+              onSelectBurg={(burg) => {
+                handleSelectBurg(burg);
+                mapCanvasRef.current?.centerOnBurg(burg);
+              }}
+              onOpenCompendiumForEntity={handleOpenCompendiumForEntity}
+              onOpenReligionBuilder={
+                world.appMode === 'builder'
+                  ? (religionKey) => {
+                      setReligionBuilderTargetKey(religionKey || null);
+                      setIsReligionBuilderOpen(true);
+                    }
+                  : undefined
+              }
             />
           )}
 
           {/* MAP CANVAS VIEWPORT (Active for Map, Court, Feudal, Economy, and Stratagems) */}
-          {activeTab !== 'sagas' && activeTab !== 'chronicles' && activeTab !== 'houses' && (
+          {activeTab !== 'sagas' && activeTab !== 'chronicles' && activeTab !== 'compendium' && activeTab !== 'houses' && activeTab !== 'peoples' && (
             <>
               {world.appMode === 'builder' && (
                 <BuilderPalette
@@ -1887,6 +3155,7 @@ export default function App() {
               )}
 
               <div className="relative flex-1 bg-stone-950 overflow-hidden">
+                {hasCompletedInitialWarmup && !showLandingScreen && (
                 <MapCanvas
                   ref={mapCanvasRef}
                   world={world}
@@ -1976,7 +3245,79 @@ export default function App() {
                   onOpenNewWorldModal={
                     world.appMode === 'builder' ? () => setIsNewWorldModalOpen(true) : undefined
                   }
+                  topHudStartSlot={
+                    <>
+                      <div className="flex items-center bg-stone-950/90 backdrop-blur-md border border-white/[0.08] rounded-xl p-0.5 shadow-xl shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleSwitchAppMode('builder')}
+                          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                            world.appMode === 'builder'
+                              ? 'bg-amber-600/25 text-amber-200'
+                              : 'text-stone-400 hover:text-stone-200'
+                          }`}
+                          title="World Builder Mode"
+                        >
+                          <Hammer className="w-3.5 h-3.5 shrink-0" />
+                          <span className="hidden sm:inline">Builder</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSwitchAppMode('game')}
+                          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                            world.appMode !== 'builder'
+                              ? 'bg-emerald-600/25 text-emerald-200'
+                              : 'text-stone-400 hover:text-stone-200'
+                          }`}
+                          title="Simulator Mode"
+                        >
+                          <Swords className="w-3.5 h-3.5 shrink-0" />
+                          <span className="hidden sm:inline">Simulator</span>
+                        </button>
+                      </div>
+
+                      {world.appMode !== 'builder' && !world.playerRealmId && (
+                        <button
+                          type="button"
+                          onClick={() => setIsAssumeLeadershipOpen(true)}
+                          className="flex items-center gap-2 px-3 py-1.5 bg-amber-600 hover:bg-amber-500 border border-amber-400/50 rounded-xl shadow-xl text-xs font-semibold text-stone-950 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                          title="Choose a country to lead in first-person"
+                        >
+                          <Crown className="w-3.5 h-3.5 shrink-0" />
+                          <span>Choose Realm</span>
+                        </button>
+                      )}
+                    </>
+                  }
+                  leftHudSlot={
+                    <FloatingToolbar
+                      activeLayers={activeLayers}
+                      onToggleLayer={handleToggleLayer}
+                      mapStyle={mapStyle}
+                      onChangeMapStyle={setMapStyle}
+                      settings={world.settings}
+                      continents={world.continents}
+                      realms={world.realms}
+                      counties={world.counties}
+                      onUpdateSettings={(newSettings) => {
+                        runAsyncWorldGeneration({ ...world.settings, ...newSettings });
+                      }}
+                      onRegenerate={handleRegenerateWorld}
+                      onRegenerateFromSeed={handleRegenerateFromSeed}
+                      brushConfig={world.settings.terrainSim}
+                      onUpdateBrushConfig={handleUpdateBrushConfig}
+                      onUndoBrush={handleUndoBrush}
+                      onRedoBrush={handleRedoBrush}
+                      canUndoBrush={brushUndoStack.length > 0}
+                      canRedoBrush={brushRedoStack.length > 0}
+                      onResetBrushEdits={handleResetBrushEdits}
+                      onReseedFromTerrain={handleReseedFromTerrain}
+                      appMode={world.appMode || 'game'}
+                      onRegenerateRoutes={handleRegenerateRoutes}
+                    />
+                  }
                 />
+                )}
 
                 {selectedArmyId && (() => {
                   const selArmy = (world.armies || []).find((a) => a.id === selectedArmyId);
@@ -2005,140 +3346,52 @@ export default function App() {
                   );
                 })()}
 
-                {/* Top-Left Floating Map HUD: Mode Toggle, Active Sovereign & Crown Treasury */}
-                <div className="absolute top-3 left-3 z-20 flex flex-wrap items-center gap-2 max-w-[calc(100%-64px)]">
-                  <div className="flex items-center bg-stone-950/90 backdrop-blur-md border border-white/[0.08] rounded-xl p-0.5 shadow-xl shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => handleSwitchAppMode('builder')}
-                      className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                        world.appMode === 'builder'
-                          ? 'bg-amber-600/25 text-amber-200'
-                          : 'text-stone-400 hover:text-stone-200'
-                      }`}
-                      title="World Builder Mode"
-                    >
-                      <Hammer className="w-3.5 h-3.5 shrink-0" />
-                      <span className="hidden sm:inline">Builder</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleSwitchAppMode('game')}
-                      className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                        world.appMode !== 'builder'
-                          ? 'bg-emerald-600/25 text-emerald-200'
-                          : 'text-stone-400 hover:text-stone-200'
-                      }`}
-                      title="Simulator Mode"
-                    >
-                      <Swords className="w-3.5 h-3.5 shrink-0" />
-                      <span className="hidden sm:inline">Simulator</span>
-                    </button>
-                  </div>
+                {/* Contextual Bottom Map Quick-Action Bar */}
+                {activeTab === 'overview' && (() => {
+                  const activeArmyObj = selectedArmyId
+                    ? (world.armies || []).find((a) => a.id === selectedArmyId) || null
+                    : null;
+                  return (
+                    <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-3">
+                      <div className="pointer-events-auto">
+                        <MapQuickActionBar
+                          world={world}
+                          selectedRealm={activeRealm}
+                          selectedBurg={activeBurg}
+                          selectedArmy={activeArmyObj}
+                          selectionFocus={activeArmyObj ? 'army' : selectionFocus}
+                          onInspect={() => setIsInspectorOpen(true)}
+                          onZoomToSelection={() => {
+                            if (activeArmyObj) {
+                              const pos = getArmyPositionAtProgress(activeArmyObj);
+                              if (pos) mapCanvasRef.current?.centerOnPoint(pos.x, pos.y, 1.8);
+                            } else if (selectionFocus === 'burg' && activeBurg) {
+                              mapCanvasRef.current?.centerOnBurg(activeBurg);
+                            } else if (activeRealm) {
+                              mapCanvasRef.current?.centerOnRealm(activeRealm);
+                            }
+                          }}
+                          onOpenBudget={() => {
+                            setUxPrefs((p) => ({ ...p, firstSteps: { ...p.firstSteps, reviewedBudget: true } }));
+                            setIsRoyalBudgetOpen(true);
+                          }}
+                          onOpenWars={() => setActiveTab('v17')}
+                          onOpenChronicles={() => {
+                            const targetLabel =
+                              selectionFocus === 'burg' && activeBurg
+                                ? activeBurg.name
+                                : activeRealm?.name || '';
+                            setChronicleDeepQuery(targetLabel);
+                            setActiveTab('chronicles');
+                          }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })()}
 
-                  {world.appMode !== 'builder' && (
-                    <select
-                      aria-label="Playing As Sovereign or Observer"
-                      value={
-                        world.playerRealmId === null
-                          ? '__observer__'
-                          : world.playerRealmId || world.realms?.[0]?.id || '__observer__'
-                      }
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        if (val === '__observer__') {
-                          setWorld((prev) => ({ ...prev, playerRealmId: null }));
-                          showStatusBanner('Observer mode active — all realms act autonomously.');
-                        } else {
-                          const targetRealm = world.realms?.find((r) => r.id === val);
-                          setWorld((prev) => ({
-                            ...prev,
-                            playerRealmId: val,
-                            monarchId: targetRealm?.rulerId || prev.monarchId,
-                          }));
-                          if (targetRealm) {
-                            handleSelectRealm(targetRealm);
-                            mapCanvasRef.current?.centerOnRealm(targetRealm);
-                            showStatusBanner(`Now ruling ${targetRealm.name}.`);
-                          }
-                        }
-                      }}
-                      className="px-3 py-1.5 bg-stone-950/90 backdrop-blur-md border border-white/[0.08] rounded-xl shadow-xl text-xs font-medium text-amber-200 focus:outline-none focus:border-amber-500/60 cursor-pointer max-w-[180px] truncate"
-                      title="Choose which realm to rule or observe autonomously"
-                    >
-                      <option value="__observer__" className="bg-stone-950 text-stone-200">
-                        Observer Mode
-                      </option>
-                      {(world.realms || []).map((r) => (
-                        <option key={r.id} value={r.id} className="bg-stone-950 text-amber-200">
-                          {r.name}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-
-                  {world.appMode !== 'builder' && activeRealm && (() => {
-                    const hudRealm = resolvePlayerRealm(world) || activeRealm;
-                    const hudBankrupt = (hudRealm.budget?.bankruptcyUntilYear || 0) > world.currentYear;
-                    const hudNet = hudRealm.budget?.lastReport?.netBalance;
-                    return (
-                      <button
-                        type="button"
-                        onClick={() => setIsRoyalBudgetOpen(true)}
-                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border backdrop-blur-md shadow-xl text-xs font-mono tabular-nums transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                          hudBankrupt
-                            ? 'border-rose-700/80 bg-rose-950/90 text-rose-200 hover:bg-rose-900/90'
-                            : 'border-white/[0.08] bg-stone-950/90 hover:bg-stone-900 text-amber-300'
-                        }`}
-                        title={`Open Royal Budget & Crown Fisc for ${hudRealm.name}`}
-                      >
-                        <Coins className="w-3.5 h-3.5 shrink-0" />
-                        <span>{Math.round(hudRealm.treasury ?? 0).toLocaleString()}g</span>
-                        {typeof hudNet === 'number' && (
-                          <span className={`hidden md:inline text-[11px] ${hudNet >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                            ({hudNet >= 0 ? '+' : ''}{hudNet.toFixed(0)})
-                          </span>
-                        )}
-                        {hudBankrupt && <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />}
-                      </button>
-                    );
-                  })()}
-                </div>
-
-                {/* Floating Toolbar & Inspector Toggle (stacked cleanly in top-right column) */}
+                {/* Right-side Inspector Toggle & Pinned Outliner (cleanly separated from left Map Rail) */}
                 <div className="absolute top-3 right-3 z-20 flex flex-col items-end gap-2">
-                  <FloatingToolbar
-                    activeLayers={activeLayers}
-                    onToggleLayer={handleToggleLayer}
-                    mapStyle={mapStyle}
-                    onChangeMapStyle={setMapStyle}
-                    settings={world.settings}
-                    continents={world.continents}
-                    realms={world.realms}
-                    counties={world.counties}
-                    onUpdateSettings={(newSettings) => {
-                      const newWorld = generateWorld({ ...world.settings, ...newSettings });
-                      setWorld(newWorld);
-                      setSelectedBurgId(null);
-                      setSelectedCharacterId(null);
-                      setSelectedRealmId(null);
-                      setSelectedCountyId(null);
-                      setBrushUndoStack([]);
-                      setBrushRedoStack([]);
-                    }}
-                    onRegenerate={handleRegenerateWorld}
-                    onRegenerateFromSeed={handleRegenerateFromSeed}
-                    brushConfig={world.settings.terrainSim}
-                    onUpdateBrushConfig={handleUpdateBrushConfig}
-                    onUndoBrush={handleUndoBrush}
-                    onRedoBrush={handleRedoBrush}
-                    canUndoBrush={brushUndoStack.length > 0}
-                    canRedoBrush={brushRedoStack.length > 0}
-                    onResetBrushEdits={handleResetBrushEdits}
-                    onReseedFromTerrain={handleReseedFromTerrain}
-                    appMode={world.appMode || 'game'}
-                    onRegenerateRoutes={handleRegenerateRoutes}
-                  />
 
                   {activeTab === 'overview' && !isInspectorOpen && (
                     <button
@@ -2150,12 +3403,79 @@ export default function App() {
                       <Castle className="h-4 w-4 text-amber-400" />
                     </button>
                   )}
+
+                  {activeTab === 'overview' && uxPrefs.outlinerPinned && (
+                    <WorldOutliner
+                      world={world}
+                      isObserver={uxPrefs.preferredPlaystyle === 'observer' || !world.playerRealmId}
+                      onUnpin={() => setUxPrefs((p) => ({ ...p, outlinerPinned: false }))}
+                      onFocusBurgId={(burgId) => {
+                        const b = world.burgs.find((x) => x.id === burgId);
+                        if (b) {
+                          handleSelectBurg(b);
+                          mapCanvasRef.current?.centerOnBurg(b);
+                        }
+                      }}
+                      onFocusArmyId={(armyId) => {
+                        const a = (world.armies || []).find((x) => x.id === armyId);
+                        if (a) {
+                          handleSelectArmy(a);
+                          const pos = getArmyPositionAtProgress(a);
+                          if (pos) mapCanvasRef.current?.centerOnPoint(pos.x, pos.y, 1.8);
+                        }
+                      }}
+                      onFocusRealmId={(realmId) => {
+                        const r = world.realms.find((x) => x.id === realmId);
+                        if (r) {
+                          handleSelectRealm(r);
+                          mapCanvasRef.current?.centerOnRealm(r);
+                        }
+                      }}
+                      onOpenCourtEvent={() => setIsCourtEventModalOpen(true)}
+                    />
+                  )}
                 </div>
               </div>
 
               {/* RIGHT-HAND CONTEXTUAL PANELS */}
               {activeTab === 'overview' && isInspectorOpen && (
                 <div className="absolute inset-0 z-30 w-full lg:static lg:inset-auto lg:z-auto lg:w-[430px] xl:w-[470px] shrink-0 border-l border-white/[0.08] bg-stone-950 flex flex-col h-full shadow-2xl overflow-hidden transition-all duration-300">
+                  {(inspectorHistory.length > 0 || activeRealm || activeChar || activeBurg) && (
+                    <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-white/[0.07] bg-stone-950 px-3 text-[11px]">
+                      {inspectorHistory.length > 0 ? (
+                        <button
+                          type="button"
+                          onClick={handleInspectorBack}
+                          className="inline-flex items-center gap-1 text-stone-300 hover:text-amber-200 truncate max-w-[65%] cursor-pointer"
+                        >
+                          <ArrowLeft className="w-3 h-3 shrink-0" />
+                          <span className="truncate">
+                            Back to {inspectorHistory[inspectorHistory.length - 1].label}
+                          </span>
+                        </button>
+                      ) : (
+                        <span className="text-stone-500 truncate">Inspector</span>
+                      )}
+                      {(activeChar || activeBurg || activeRealm) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const query =
+                              selectionFocus === 'character' && activeChar
+                                ? activeChar.name
+                                : selectionFocus === 'burg' && activeBurg
+                                ? activeBurg.name
+                                : activeRealm?.name || '';
+                            setChronicleDeepQuery(query);
+                            setActiveTab('chronicles');
+                          }}
+                          className="inline-flex items-center gap-1 text-amber-300/90 hover:text-amber-200 whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <span>Chronicles →</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
                   <AdaptivePanel
                     world={world}
                     selectedBurg={activeBurg}
@@ -2175,6 +3495,7 @@ export default function App() {
                     onOpenCompendiumForEntity={handleOpenCompendiumForEntity}
                     onWeaveStoryForCharacter={handleWeaveStoryForCharacter}
                     onOpenHeraldryStudio={world.appMode === 'builder' ? setHeraldryTarget : undefined}
+                    onAssumeLeadership={handleAssumeRealmLeadership}
                     onOpenReligionBuilder={
                       world.appMode === 'builder'
                         ? (religionKey) => {
@@ -2195,6 +3516,7 @@ export default function App() {
                         { id: 'court' as const, label: 'Court', icon: Users },
                         { id: 'feudal' as const, label: 'Holdings', icon: Castle },
                         { id: 'v17' as const, label: 'Council & Wars', icon: Swords },
+                        { id: 'houses' as const, label: 'Dynasties', icon: Crown },
                       ].map((sub) => {
                         const Icon = sub.icon;
                         const isActive = activeTab === sub.id;
@@ -2324,13 +3646,47 @@ export default function App() {
             simSpeed={simSpeed}
             onChangeSimSpeed={setSimSpeed}
             isBuilderMode={world.appMode === 'builder'}
-            onTogglePlay={() => setIsPlaying((p) => !p)}
+            pauseReason={pauseReason}
+            playstyleMode={isObserverMode ? 'observer' : 'ruler'}
+            autoPauseRules={
+              isObserverMode
+                ? uxPrefs.autoPauseObserver
+                : uxPrefs.autoPauseRuler
+            }
+            onToggleAutoPauseRule={(key) => {
+              setUxPrefs((p) => {
+                const field =
+                  p.preferredPlaystyle === 'observer' || !world.playerRealmId
+                    ? 'autoPauseObserver'
+                    : 'autoPauseRuler';
+                return {
+                  ...p,
+                  [field]: {
+                    ...p[field],
+                    [key]: !p[field][key],
+                  },
+                };
+              });
+            }}
+            onApplyAutoPausePreset={(mode: PlaystyleMode) => {
+              if (mode === 'ruler' && !world.playerRealmId) {
+                showStatusBanner('Claim a realm first to enable Ruler auto-pause rules.');
+                return;
+              }
+              setUxPrefs((p) => ({ ...p, preferredPlaystyle: mode }));
+            }}
+            onTogglePlay={() => {
+              setPauseReason(null);
+              setIsPlaying((p) => !p);
+            }}
             onAdvanceMonths={(months) => {
+              setPauseReason(null);
               monthAccumRef.current = 0;
               setMonthProgress(0);
               setWorld((prev) => advanceTimelineMonths(prev, months || 1));
             }}
             onAdvanceYears={(years) => {
+              setPauseReason(null);
               monthAccumRef.current = 0;
               setMonthProgress(0);
               setWorld((prev) => advanceTimeline(prev, years || 1));
@@ -2399,6 +3755,8 @@ export default function App() {
           }}
         />
 
+        {isLedgerOpen && (
+          <Suspense fallback={null}>
         <WorldLedgerModal
           isOpen={isLedgerOpen}
           onClose={() => setIsLedgerOpen(false)}
@@ -2455,7 +3813,11 @@ export default function App() {
               : undefined
           }
         />
+          </Suspense>
+        )}
 
+        {isHouseModalOpen && (
+          <Suspense fallback={null}>
         <HouseDynastyModal
           isOpen={isHouseModalOpen}
           onClose={() => setIsHouseModalOpen(false)}
@@ -2469,7 +3831,14 @@ export default function App() {
           onUpdateWorld={setWorld}
           onNotify={showStatusBanner}
           onOpenHeraldryStudio={world.appMode === 'builder' ? setHeraldryTarget : undefined}
+          onOpenCompendiumForEntity={(entityId) => {
+            setIsHouseModalOpen(false);
+            setCompendiumEntityId(entityId);
+            setIsCompendiumOpen(true);
+          }}
         />
+          </Suspense>
+        )}
 
         <SaveLoadModal
           isOpen={isSaveLoadOpen}
@@ -2479,6 +3848,7 @@ export default function App() {
             setIsPlaying(false);
             monthAccumRef.current = 0;
             setMonthProgress(0);
+            ensureWorldUniqueIds(loadedWorld);
             setWorld(loadedWorld);
             setSelectedBurgId(null);
             setSelectedCharacterId(null);
@@ -2500,11 +3870,15 @@ export default function App() {
               loadedSeason === 'Autumn' ? 2.5 : 3.5;
             seasonPhaseRef.current = phase;
             setSeasonPhase(phase);
+            setShowLandingScreen(false);
+            setUxPrefs((p) => ({ ...p, onboardingCompleted: true }));
             mapCanvasRef.current?.resetView();
           }}
           onNotify={showStatusBanner}
         />
 
+        {isCompendiumOpen && (
+          <Suspense fallback={null}>
         <CompendiumModal
           isOpen={isCompendiumOpen}
           onClose={() => {
@@ -2527,9 +3901,32 @@ export default function App() {
           onUpdateCompendiumConfig={(compendiumConfig) => {
             setWorld((prev) => ({ ...prev, compendiumConfig }));
           }}
+          onSelectCharacter={(char) => {
+            setIsCompendiumOpen(false);
+            handleSelectCharacter(char);
+            setIsInspectorOpen(true);
+          }}
+          onSelectRealm={(realm) => {
+            setIsCompendiumOpen(false);
+            handleSelectRealm(realm);
+            mapCanvasRef.current?.centerOnRealm(realm);
+          }}
+          onSelectBurg={(burg) => {
+            setIsCompendiumOpen(false);
+            handleSelectBurg(burg);
+            mapCanvasRef.current?.centerOnBurg(burg);
+          }}
+          onOpenHouse={(houseName) => {
+            setIsCompendiumOpen(false);
+            handleOpenHouse(houseName);
+          }}
           onNotify={showStatusBanner}
         />
+          </Suspense>
+        )}
 
+        {isMapExportOpen && (
+          <Suspense fallback={null}>
         <MapExportModal
           isOpen={isMapExportOpen}
           onClose={() => setIsMapExportOpen(false)}
@@ -2537,7 +3934,11 @@ export default function App() {
           mapStyle={mapStyle}
           onNotify={showStatusBanner}
         />
+          </Suspense>
+        )}
 
+        {isModManagerOpen && (
+          <Suspense fallback={null}>
         <ModManagerModal
           isOpen={isModManagerOpen}
           onClose={() => setIsModManagerOpen(false)}
@@ -2551,7 +3952,11 @@ export default function App() {
             }
           }}
         />
+          </Suspense>
+        )}
 
+        {isOptionalModulesOpen && (
+          <Suspense fallback={null}>
         <OptionalModuleSettingsModal
           isOpen={isOptionalModulesOpen}
           onClose={() => setIsOptionalModulesOpen(false)}
@@ -2559,6 +3964,8 @@ export default function App() {
           onUpdateWorld={setWorld}
           onNotify={showStatusBanner}
         />
+          </Suspense>
+        )}
 
         <HeraldryStudioModal
           isOpen={world.appMode === 'builder' && Boolean(heraldryTarget)}
@@ -2635,6 +4042,8 @@ export default function App() {
             setDraftRiverPoints([]);
             setDraftRoutePoints([]);
             setDraftBorderPoints([]);
+            setShowLandingScreen(false);
+            setUxPrefs((p) => ({ ...p, onboardingCompleted: true }));
             mapCanvasRef.current?.resetView();
           }}
           onNotify={showStatusBanner}
@@ -2649,18 +4058,126 @@ export default function App() {
           onNotify={showStatusBanner}
         />
 
-        {activeChar && (
-          <ChronicleEventModal
-            isOpen={isCourtEventModalOpen}
-            onClose={() => setIsCourtEventModalOpen(false)}
-            character={activeChar}
-            world={world}
-            onApplyEventOutcome={(outcomeText, updatedWorld) => {
-              setWorld(updatedWorld);
-              showStatusBanner(outcomeText);
-            }}
-          />
+        {(() => {
+          const ruledRealm =
+            world.appMode === 'game' && world.playerRealmId
+              ? world.realms?.find((r) => r.id === world.playerRealmId)
+              : undefined;
+          const ruledRuler = ruledRealm?.rulerId
+            ? world.characters?.find((c) => c.id === ruledRealm.rulerId && c.isAlive !== false)
+            : undefined;
+          const eventChar = ruledRuler || activeChar;
+          if (!eventChar) return null;
+          return (
+            <ChronicleEventModal
+              isOpen={isCourtEventModalOpen}
+              onClose={() => setIsCourtEventModalOpen(false)}
+              character={eventChar}
+              world={world}
+              onApplyEventOutcome={(outcomeText, updatedWorld) => {
+                setWorld(updatedWorld);
+                showStatusBanner(outcomeText);
+              }}
+            />
+          );
+        })()}
+
+        <AssumeLeadershipModal
+          isOpen={isAssumeLeadershipOpen}
+          onClose={() => setIsAssumeLeadershipOpen(false)}
+          world={world}
+          currentPlayerRealmId={world.playerRealmId}
+          onAssumeRealm={handleAssumeRealmLeadership}
+          onEnterObserver={handleEnterObserverMode}
+        />
+
+        {successionNotice && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="succession-handoff-title"
+            className="fixed inset-0 z-[72] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          >
+            <div className="w-full max-w-md rounded-xl border border-amber-600/50 bg-stone-950 p-6 text-stone-100 shadow-2xl space-y-4">
+              <div className="space-y-1.5">
+                <p className="text-[11px] uppercase tracking-[0.2em] text-amber-400/90">
+                  {successionNotice.realmName} · {successionNotice.year} AC
+                </p>
+                <h3
+                  id="succession-handoff-title"
+                  className="font-cinzel text-xl font-semibold text-amber-100"
+                >
+                  The Crown Passes
+                </h3>
+                <p className="text-sm text-stone-300 leading-relaxed pt-1">
+                  The reign of <strong>{successionNotice.oldRulerName}</strong> has ended. You now rule{' '}
+                  <strong>{successionNotice.realmName}</strong> in first person as{' '}
+                  <strong>
+                    {successionNotice.newRulerTitle} {successionNotice.newRulerName}
+                  </strong>
+                  , age {successionNotice.newRulerAge}.
+                </p>
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-stone-800">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextRuler = world.characters?.find((c) => c.id === successionNotice.newRulerId);
+                    setSuccessionNotice(null);
+                    if (nextRuler) handleSelectCharacter(nextRuler);
+                  }}
+                  className="px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-stone-950 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  View New Ruler
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSuccessionNotice(null)}
+                  className="px-3.5 py-2 rounded-lg border border-stone-800 bg-stone-900 hover:bg-stone-800 text-stone-200 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Continue Reign
+                </button>
+              </div>
+            </div>
+          </div>
         )}
+
+        {(() => {
+          if (world.appMode !== 'game' || !world.playerRealmId) return null;
+          const activePlayerEvent =
+            (world.pendingWorldEvents || []).find((ev) => ev.realmId === world.playerRealmId) || null;
+          if (!activePlayerEvent) return null;
+          return (
+            <WorldEventModal
+              event={activePlayerEvent}
+              world={world}
+              onSelectChoice={(eventId, choiceId, preRolled) => {
+                let outcomeSummary = '';
+                setWorld((prev) => {
+                  const next = cloneWorldState(prev);
+                  outcomeSummary = resolveWorldEventChoice(next, eventId, choiceId, false, preRolled).summary;
+                  return next;
+                });
+                if (outcomeSummary) showStatusBanner(outcomeSummary);
+              }}
+              onDeferToCouncil={(eventId) => {
+                let outcomeSummary = '';
+                setWorld((prev) => {
+                  const next = cloneWorldState(prev);
+                  const ev = (next.pendingWorldEvents || []).find((x) => x.id === eventId);
+                  if (ev) {
+                    const realm = next.realms?.find((r) => r.id === ev.realmId);
+                    const monarch = next.characters?.find((c) => c.id === (ev.actorId || realm?.rulerId));
+                    const picked = pickAIStrategicEventChoice(ev, monarch, realm, next);
+                    outcomeSummary = resolveWorldEventChoice(next, eventId, picked.id, true).summary;
+                  }
+                  return next;
+                });
+                if (outcomeSummary) showStatusBanner(outcomeSummary);
+              }}
+            />
+          );
+        })()}
 
         {(() => {
           const subjectRealm = resolvePlayerRealm(world);
@@ -2668,6 +4185,11 @@ export default function App() {
           const untilYear = subjectRealm.budget?.bankruptcyUntilYear || 0;
           if (untilYear <= world.currentYear) return null;
           const bKey = `${subjectRealm.id}:${untilYear}`;
+          const activePauseRules =
+            uxPrefs.preferredPlaystyle === 'observer'
+              ? uxPrefs.autoPauseObserver
+              : uxPrefs.autoPauseRuler;
+          if (!activePauseRules.bankruptcy) return null;
           if (acknowledgedBankruptcyKey === bKey) return null;
           return (
             <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
@@ -2755,6 +4277,154 @@ export default function App() {
             </button>
           </div>
         )}
+
+        <LandingScreen
+          visible={showLandingScreen}
+          world={world}
+          mapStyle={mapStyle}
+          hasOptionalModules={getInstalledOptionalPlugins().length > 0}
+          onContinueLatestSave={async (slot: SaveSlotMeta) => {
+            const res = await loadFromSlotAsync(slot.slotId);
+            if (!res.ok || !res.world) {
+              showStatusBanner(res.error || 'Could not load the latest save.');
+              return;
+            }
+            const loadedWorld = res.world;
+            setIsPlaying(false);
+            monthAccumRef.current = 0;
+            setMonthProgress(0);
+            ensureWorldUniqueIds(loadedWorld);
+            setWorld(loadedWorld);
+            setSelectedBurgId(null);
+            setSelectedCharacterId(null);
+            setSelectedRealmId(null);
+            setSelectedCountyId(null);
+            setSelectedArmyId(null);
+            setBrushUndoStack([]);
+            setBrushRedoStack([]);
+            const loadedSeason = loadedWorld.currentSeason || 'Spring';
+            prevSeasonRef.current = loadedSeason;
+            const phase =
+              loadedSeason === 'Spring' ? 0.5 :
+              loadedSeason === 'Summer' ? 1.5 :
+              loadedSeason === 'Autumn' ? 2.5 : 3.5;
+            seasonPhaseRef.current = phase;
+            setSeasonPhase(phase);
+            setShowLandingScreen(false);
+            setUxPrefs((p) => ({ ...p, onboardingCompleted: true }));
+            mapCanvasRef.current?.resetView();
+            showStatusBanner(`Resumed ${slot.worldName} (Year ${loadedWorld.currentYear} AC).`);
+          }}
+          onPlayAsRuler={() => {
+            setUxPrefs((p) => ({
+              ...p,
+              preferredPlaystyle: 'ruler',
+              onboardingCompleted: true,
+            }));
+            setShowLandingScreen(false);
+            handleSwitchAppMode('game');
+            if (!world.playerRealmId) setIsAssumeLeadershipOpen(true);
+          }}
+          onObserveWorld={() => {
+            setUxPrefs((p) => ({
+              ...p,
+              preferredPlaystyle: 'observer',
+              onboardingCompleted: true,
+            }));
+            setShowLandingScreen(false);
+            handleSwitchAppMode('game');
+            handleEnterObserverMode();
+          }}
+          onOpenWorldBuilder={() => {
+            setUxPrefs((p) => ({ ...p, onboardingCompleted: true }));
+            setShowLandingScreen(false);
+            handleSwitchAppMode('builder');
+          }}
+          onOpenNewWorld={() => setIsNewWorldModalOpen(true)}
+          onOpenLoadGame={() => setIsSaveLoadOpen(true)}
+          onOpenSettings={(tab) => openSettings(tab || 'gameplay')}
+          onOpenMods={() => setIsModManagerOpen(true)}
+          onOpenShortcuts={() => setIsShortcutsOpen(true)}
+          onOpenWiki={() => openWiki(null)}
+          onRerollSeed={handleRegenerateWorld}
+          onCopySeed={handleCopySeedRaw}
+        />
+
+        <SettingsModal
+          isOpen={isSettingsOpen}
+          initialTab={settingsInitialTab}
+          onClose={() => setIsSettingsOpen(false)}
+          uxPrefs={uxPrefs}
+          onUpdateUxPrefs={setUxPrefs}
+          simSpeed={simSpeed}
+          onChangeSimSpeed={setSimSpeed}
+          mapStyle={mapStyle}
+          onChangeMapStyle={setMapStyle}
+          activeLayers={activeLayers}
+          onToggleLayer={handleToggleLayer}
+          hasOptionalModules={getInstalledOptionalPlugins().length > 0}
+          hasBaseline={hasBaseline}
+          showReturnToMenu={!showLandingScreen}
+          onOpenModManager={() => setIsModManagerOpen(true)}
+          onOpenOptionalModules={() => setIsOptionalModulesOpen(true)}
+          onOpenMapExport={() => setIsMapExportOpen(true)}
+          onOpenShortcuts={() => setIsShortcutsOpen(true)}
+          onOpenWiki={() => openWiki(null)}
+          onSaveBaseline={handleSaveCreationBaseline}
+          onRewindBaseline={handleRewindToBaseline}
+          onReturnToMenu={() => {
+            setIsPlaying(false);
+            setShowLandingScreen(true);
+          }}
+          onApplyPlaystyle={(mode) => {
+            if (mode === 'observer' && world.playerRealmId) {
+              handleEnterObserverMode();
+            } else if (mode === 'ruler' && !world.playerRealmId && !showLandingScreen) {
+              setIsAssumeLeadershipOpen(true);
+            }
+          }}
+        />
+
+        <WikiModal
+          isOpen={isWikiOpen}
+          initialArticleId={wikiInitialArticleId}
+          onClose={() => setIsWikiOpen(false)}
+          readerMeasure={uxPrefs.readerMeasure}
+          readerFontSize={uxPrefs.readerFontSize}
+          onAction={(action: WikiActionKind) => {
+            if (action === 'open_settings') openSettings('gameplay');
+            else if (action === 'open_shortcuts') setIsShortcutsOpen(true);
+            else if (action === 'open_ledger') {
+              setShowLandingScreen(false);
+              setIsLedgerOpen(true);
+            } else if (action === 'open_compendium') {
+              setShowLandingScreen(false);
+              setIsCompendiumOpen(true);
+            } else if (action === 'open_mods') setIsModManagerOpen(true);
+            else if (action === 'open_new_world') setIsNewWorldModalOpen(true);
+            else if (action === 'open_saves') setIsSaveLoadOpen(true);
+            else if (action === 'enter_builder') {
+              setUxPrefs((p) => ({ ...p, onboardingCompleted: true }));
+              setShowLandingScreen(false);
+              handleSwitchAppMode('builder');
+            } else if (action === 'open_chronicles') {
+              setShowLandingScreen(false);
+              setActiveTab('chronicles');
+            }
+          }}
+        />
+
+        <AtlasLoadingOverlay
+          visible={warmupOverlay.active}
+          fading={warmupOverlay.fading}
+          title={warmupOverlay.title}
+          subtitle={warmupOverlay.subtitle}
+          percent={warmupOverlay.percent}
+          currentYear={warmupOverlay.currentYear}
+          targetYear={warmupOverlay.targetYear}
+          completedYears={warmupOverlay.completedYears}
+          totalYears={warmupOverlay.totalYears}
+        />
 
       </div>
     </ErrorBoundary>

@@ -55,7 +55,7 @@ export const OptionalModuleSettingsModal: React.FC<OptionalModuleSettingsModalPr
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+    <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
       <div className="w-full max-w-lg rounded-lg border border-white/[0.1] bg-stone-950 text-stone-100 shadow-2xl overflow-hidden">
         <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.08] bg-stone-900/60">
           <div className="flex items-center gap-2">

@@ -1,3 +1,5 @@
+import { counterUnit } from './proceduralDepthCore';
+
 export type DiceOutcomeTier =
   | 'critical_success'
   | 'success'
@@ -50,10 +52,13 @@ function clamp(n: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, n));
 }
 
+let _fallbackDieSeq = 0;
 function rollDie(sides: number, rng?: () => number): number {
   const safeSides = Math.max(2, Math.floor(sides));
-  const raw = rng ? rng() : Math.random();
-  const safeR = Number.isFinite(raw) ? clamp(raw, 0, 0.999999999) : Math.random();
+  const raw = rng
+    ? rng()
+    : counterUnit('dice_fallback', 'roll_die', safeSides, _fallbackDieSeq++, 'd');
+  const safeR = Number.isFinite(raw) ? clamp(raw, 0, 0.999999999) : 0.5;
   return Math.floor(safeR * safeSides) + 1;
 }
 
@@ -88,6 +93,21 @@ export function getTierLabel(tier: DiceOutcomeTier): string {
       return 'Setback';
     case 'critical_failure':
       return 'Critical Blunder';
+  }
+}
+
+export function formatDiceOutcomeNarrative(tier: DiceOutcomeTier): string {
+  switch (tier) {
+    case 'critical_success':
+      return 'with extraordinary distinction';
+    case 'success':
+      return 'with steady competence';
+    case 'partial':
+      return 'by a narrow margin';
+    case 'failure':
+      return 'falling short of expectations';
+    case 'critical_failure':
+      return 'in a grave setback';
   }
 }
 
@@ -536,6 +556,159 @@ export function rollOpposedBattleDice2d10(
     defDamageMult,
     attCasualtyRatio,
     defCasualtyRatio,
+    summary,
+  };
+}
+
+/**
+ * Converts a standard character attribute (typically 1..25, average 10) into a balanced 2d10 modifier.
+ */
+export function statToDiceModifier(statValue: number | undefined, baseline = 10): number {
+  const safe = Number.isFinite(statValue) ? (statValue as number) : baseline;
+  return clamp(Math.round((safe - baseline) / 2), -6, 12);
+}
+
+export interface OpposedSkillCheckResult {
+  diceLabel: string;
+  sides: number;
+  actorRolls: number[];
+  actorDroppedRolls?: number[];
+  actorMode: DiceRollMode;
+  actorRawSum: number;
+  actorMod: number;
+  actorTotal: number;
+  actorStatName: string;
+  opponentRolls: number[];
+  opponentDroppedRolls?: number[];
+  opponentMode: DiceRollMode;
+  opponentRawSum: number;
+  opponentMod: number;
+  opponentTotal: number;
+  opponentStatName: string;
+  margin: number;
+  actorWon: boolean;
+  actorCrit: boolean;
+  opponentCrit: boolean;
+  actorFumble: boolean;
+  opponentFumble: boolean;
+  tier: DiceOutcomeTier;
+  tierLabel: string;
+  summary: string;
+}
+
+/**
+ * Contested 2d10 skill check between two actors (e.g. Intrigue vs Intrigue,
+ * Trial by Combat Prowess vs Champion, Admiral Seamanship vs Admiral, Fugitive vs Bailiff).
+ * Supports advantage/disadvantage on either side, bell-curve distribution, and symmetric nat crit/fumble shifts.
+ */
+export function rollOpposedSkillCheck(params: {
+  actorStatName: string;
+  actorMod: number;
+  actorMode?: DiceRollMode;
+  opponentStatName: string;
+  opponentMod: number;
+  opponentMode?: DiceRollMode;
+  sides?: number;
+  count?: number;
+  tieFavorsActor?: boolean;
+  rng?: () => number;
+}): OpposedSkillCheckResult {
+  const sides = Math.max(2, Math.floor(params.sides ?? 10));
+  const count = Math.max(1, Math.floor(params.count ?? 2));
+  const actorMode: DiceRollMode = params.actorMode ?? 'normal';
+  const opponentMode: DiceRollMode = params.opponentMode ?? 'normal';
+
+  const rollSide = (mode: DiceRollMode) => {
+    const totalToRoll = mode === 'normal' ? count : count + 1;
+    const all: number[] = [];
+    for (let i = 0; i < totalToRoll; i++) all.push(rollDie(sides, params.rng));
+    if (mode === 'normal') return { kept: all, dropped: undefined as number[] | undefined };
+    const indexed = all.map((v, idx) => ({ v, idx }));
+    indexed.sort((a, b) => (mode === 'advantage' ? a.v - b.v : b.v - a.v));
+    const dropIdx = indexed[0].idx;
+    return {
+      kept: all.filter((_, idx) => idx !== dropIdx),
+      dropped: [all[dropIdx]],
+    };
+  };
+
+  const act = rollSide(actorMode);
+  const opp = rollSide(opponentMode);
+  const minRaw = count;
+  const maxRaw = sides * count;
+
+  const actorRawSum = act.kept.reduce((a, b) => a + b, 0);
+  const opponentRawSum = opp.kept.reduce((a, b) => a + b, 0);
+  const actorCrit = actorRawSum >= maxRaw;
+  const opponentCrit = opponentRawSum >= maxRaw;
+  const actorFumble = actorRawSum <= minRaw;
+  const opponentFumble = opponentRawSum <= minRaw;
+
+  const actorMod = Math.round(params.actorMod);
+  const opponentMod = Math.round(params.opponentMod);
+  const actorTotal = actorRawSum + actorMod + (actorCrit ? 3 : 0) - (actorFumble ? 3 : 0);
+  const opponentTotal = opponentRawSum + opponentMod + (opponentCrit ? 3 : 0) - (opponentFumble ? 3 : 0);
+  const margin = actorTotal - opponentTotal;
+
+  const tieFavorsActor = params.tieFavorsActor ?? false;
+  let actorWon = margin > 0 || (margin === 0 && tieFavorsActor);
+
+  let tier: DiceOutcomeTier;
+  if (actorCrit && !opponentCrit) {
+    tier = margin >= -2 ? 'critical_success' : 'success';
+    actorWon = margin >= -2;
+  } else if (actorFumble && !opponentFumble) {
+    tier = margin <= 2 ? 'critical_failure' : 'failure';
+    actorWon = margin > 2;
+  } else if (opponentCrit && !actorCrit) {
+    tier = margin <= 2 ? 'critical_failure' : 'partial';
+    actorWon = margin > 2;
+  } else if (margin >= 6) {
+    tier = 'critical_success';
+  } else if (margin >= 1 || (margin === 0 && tieFavorsActor)) {
+    tier = 'success';
+  } else if (margin >= -2) {
+    tier = 'partial';
+  } else if (margin <= -7) {
+    tier = 'critical_failure';
+  } else {
+    tier = 'failure';
+  }
+
+  const diceLabel = `${count}d${sides}`;
+  const tierLabel = getTierLabel(tier);
+  const fmtMod = (m: number) => (m >= 0 ? `+${m}` : `${m}`);
+  const actTag = actorMode === 'advantage' ? ' Adv' : actorMode === 'disadvantage' ? ' Dis' : '';
+  const oppTag = opponentMode === 'advantage' ? ' Adv' : opponentMode === 'disadvantage' ? ' Dis' : '';
+  const actCritTag = actorCrit ? ' CRIT!' : actorFumble ? ' FUMBLE!' : '';
+  const oppCritTag = opponentCrit ? ' CRIT!' : opponentFumble ? ' FUMBLE!' : '';
+  const summary = `${diceLabel} Contested: [${act.kept.join('+')}${actTag}] ${fmtMod(actorMod)} (${params.actorStatName})${actCritTag} = ${actorTotal} vs [${opp.kept.join('+')}${oppTag}] ${fmtMod(opponentMod)} (${params.opponentStatName})${oppCritTag} = ${opponentTotal} · ${tierLabel}`;
+
+  return {
+    diceLabel,
+    sides,
+    actorRolls: act.kept,
+    ...(act.dropped ? { actorDroppedRolls: act.dropped } : {}),
+    actorMode,
+    actorRawSum,
+    actorMod,
+    actorTotal,
+    actorStatName: params.actorStatName,
+    opponentRolls: opp.kept,
+    ...(opp.dropped ? { opponentDroppedRolls: opp.dropped } : {}),
+    opponentMode,
+    opponentRawSum,
+    opponentMod,
+    opponentTotal,
+    opponentStatName: params.opponentStatName,
+    margin,
+    actorWon,
+    actorCrit,
+    opponentCrit,
+    actorFumble,
+    opponentFumble,
+    tier,
+    tierLabel,
     summary,
   };
 }

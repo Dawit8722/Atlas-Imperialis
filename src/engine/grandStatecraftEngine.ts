@@ -1,3 +1,4 @@
+import { counterUnit } from './proceduralDepthCore';
 import {
   WorldState,
   Character,
@@ -14,9 +15,20 @@ import { computeArmyMarchPath } from './armyPathfinding';
 import { buildArmyRegiments } from './warfareEngine';
 import { pickSmartBattleTactic } from './battleStrategy';
 import { ensureRealmBudget, recordRealmBudgetExtra } from './economyEngine';
+import {
+  ensureCharacterLifestyle,
+  getRealmEffectiveMasteries,
+  stepLifestyleAndScholarsMonthly,
+  unlockMasteryForCharacter,
+} from './lifestyleEngine';
 
+let _gsIdSeq = 0;
 function nextId(prefix: string): string {
-  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  _gsIdSeq = (_gsIdSeq + 1) % 1000000;
+  const suffix = Math.floor(counterUnit('statecraft_id', prefix, _gsIdSeq, 0, 's') * 1679616)
+    .toString(36)
+    .padStart(4, '0');
+  return `${prefix}_${_gsIdSeq}_${suffix}`;
 }
 
 function isPortBurg(b: { type?: string; settlementSite?: string }): boolean {
@@ -246,8 +258,11 @@ export class TradeNodeEngine {
         const perks = ruler?.lifestylePerks || [];
         const burgherPrivs = w.estatesByRealm?.[r.id]?.estates?.Burghers?.grantedPrivilegeIds || [];
         let mult = 1.0;
-        if (perks.includes('steward_trade_guild')) mult += 0.25;
-        if (perks.includes('diplo_free_ports')) mult += 0.2;
+        const rEff = getRealmEffectiveMasteries(r, w);
+        if (perks.includes('steward_trade_guild') || rEff.has('guild_factor')) mult += 0.25 * Math.max(1, rEff.strength('guild_factor'));
+        if (perks.includes('diplo_free_ports') || rEff.has('maritime_treaty_envoy')) mult += 0.2 * Math.max(1, rEff.strength('maritime_treaty_envoy'));
+        if (rEff.has('consul_of_free_leagues')) mult += 0.25 * rEff.strength('consul_of_free_leagues');
+        if (rEff.has('golden_age_treasurer')) mult += 0.18 * rEff.strength('golden_age_treasurer');
         if (burgherPrivs.includes('burghers_free_enterprise')) mult += 0.2;
 
         // Embargo penalty vs Spymaster smuggling bypass
@@ -340,14 +355,23 @@ export class TradeNodeEngine {
         const rep = budget.lastReport;
         rep.netBalance =
           Math.round(
-            (rep.domainTax +
-              rep.vassalTax +
-              rep.customsTariffs +
-              rep.mintingIncome -
-              rep.civilListStipend -
-              rep.armyMaintenance -
-              rep.buildingSubsidies -
-              rep.loanInterest) *
+            ((rep.domainTax || 0) +
+              (rep.vassalTax || 0) +
+              (rep.scutageAndAidsIncome || 0) +
+              (rep.customsTariffs || 0) +
+              (rep.mintingIncome || 0) +
+              (rep.tributeIncome || 0) -
+              (rep.civilListStipend || 0) -
+              (rep.armyMaintenance || 0) -
+              (rep.castleAndGarrisonUpkeep || 0) -
+              (rep.armsAndSuppliesUpkeep || 0) -
+              (rep.ransomsPaid || 0) -
+              (rep.administrationAndJustice || 0) -
+              (rep.diplomacyAndPatronage || 0) -
+              (rep.religiousPatronage || 0) -
+              (rep.buildingSubsidies || 0) -
+              (rep.loanInterest || 0) -
+              (rep.tributePaid || 0)) *
               10
           ) / 10;
       }
@@ -557,15 +581,16 @@ export class EstatesEngine {
     );
     if (!targetHolding) return false;
 
-    const rebelChar =
-      (w.characters || []).find(
-        (c) => c.isAlive !== false && c.realmId === realmId && c.id !== monarch.id
-      ) || monarch;
+    const rebelChar = (w.characters || []).find(
+      (c) => c.isAlive !== false && c.realmId === realmId && c.id !== monarch.id
+    );
+    if (!rebelChar) return false;
 
     const strength = Math.max(180, Math.round((targetBurg.garrisonCount || 500) * 0.9));
     const path = computeArmyMarchPath(originBurg.x, originBurg.y, targetBurg.x, targetBurg.y, w);
     const warId = nextId('war_estate_rebel');
 
+    const factionName = `${estate} League of ${realm.name}`;
     if (!w.activeWars) w.activeWars = [];
     w.activeWars.push({
       id: warId,
@@ -578,6 +603,8 @@ export class EstatesEngine {
       monthsActive: 0,
       targetHoldingIds: [targetHolding.id],
       battlesFought: 0,
+      warType: 'popular_revolt',
+      attackerFactionName: factionName,
     });
 
     if (!w.armies) w.armies = [];
@@ -605,7 +632,7 @@ export class EstatesEngine {
     });
 
     if (!w.history) w.history = [];
-    w.history.unshift({
+    w.history.push({
       id: nextId('hist_estate_rebel'),
       year: w.currentYear,
       title: `${estate} Uprising Against Crown Land Seizure`,
@@ -614,6 +641,29 @@ export class EstatesEngine {
       primaryActorId: rebelChar.id,
       secondaryActorId: monarch.id,
       realmId,
+      warRecord: {
+        warId,
+        warTitle: `${estate} Estate Uprising`,
+        casusBelli: `${estate} Estate Uprising`,
+        attackerRealmId: realmId,
+        attackerRealmName: factionName,
+        defenderRealmId: realmId,
+        defenderRealmName: realm.name,
+        attackerLeaderName: rebelChar.name,
+        defenderLeaderName: monarch.name,
+        startYear: w.currentYear,
+        status: 'Ongoing',
+        battlesFought: 0,
+        totalCasualties: 0,
+        isCivilConflict: true,
+        chapters: [
+          {
+            year: w.currentYear,
+            title: `Outbreak: ${estate} Estate Uprising`,
+            summary: `${factionName} under ${rebelChar.name} rose against ${monarch.name} following Crown Land seizure.`,
+          },
+        ],
+      },
     });
     return true;
   }
@@ -716,13 +766,23 @@ export class EstatesEngine {
           d.completed = true;
           rs.estates[d.estate].loyalty = Math.min(100, rs.estates[d.estate].loyalty + d.rewardLoyalty);
           ensureRealmBudget(realm, w);
-          realm.treasury = Math.round(((realm.treasury || 0) + d.rewardGold) * 10) / 10;
+          const prevT = realm.treasury || 0;
+          realm.treasury = Math.round((prevT + d.rewardGold) * 10) / 10;
+          const actualReward = Math.round((realm.treasury - prevT) * 10) / 10;
+          if (actualReward > 0) {
+            recordRealmBudgetExtra(realm, w, 'scutageAndAidsIncome', actualReward);
+          }
         }
       }
 
       if (rs.estates.Burghers.grantedPrivilegeIds.includes('burghers_indebted')) {
         ensureRealmBudget(realm, w);
-        realm.treasury = Math.round(((realm.treasury || 0) + 3 * monthsDelta) * 10) / 10;
+        const prevT = realm.treasury || 0;
+        realm.treasury = Math.round((prevT + 3 * monthsDelta) * 10) / 10;
+        const actualStimulus = Math.round((realm.treasury - prevT) * 10) / 10;
+        if (actualStimulus > 0) {
+          recordRealmBudgetExtra(realm, w, 'customsTariffs', actualStimulus);
+        }
       }
       if (monarch && rs.estates.Clergy.grantedPrivilegeIds.includes('clergy_church_sanctuary')) {
         monarch.piety = (monarch.piety || 0) + 1.5 * monthsDelta;
@@ -777,6 +837,7 @@ export class AggressiveExpansionEngine {
     const aeMap = AggressiveExpansionEngine.ensureAE(w);
 
     if (monthsDelta > 0) {
+      const realmById = new Map((w.realms || []).map((r) => [r.id, r]));
       for (const observerId of Object.keys(aeMap)) {
         const clergyRelax = w.estatesByRealm?.[observerId]?.estates?.Clergy?.grantedPrivilegeIds?.includes(
           'clergy_religious_diplomats'
@@ -784,23 +845,57 @@ export class AggressiveExpansionEngine {
           ? 0.14
           : 0;
         for (const aggId of Object.keys(aeMap[observerId])) {
-          const decay = (0.45 + clergyRelax) * monthsDelta;
+          const aggRealm = realmById.get(aggId);
+          const aggEff = aggRealm ? getRealmEffectiveMasteries(aggRealm, w) : null;
+          const dualCrownBonus =
+            (aggEff?.has('dual_crown_chancellor') ? 0.25 * aggEff.strength('dual_crown_chancellor') : 0) +
+            (aggEff?.has('arbiter_of_vassal_oaths') ? 0.18 * aggEff.strength('arbiter_of_vassal_oaths') : 0) +
+            (aggEff?.has('prince_of_perpetual_peace') ? 0.4 * aggEff.strength('prince_of_perpetual_peace') : 0);
+          const decay = (0.22 + clergyRelax * 0.5) * (1 + dualCrownBonus) * monthsDelta;
           aeMap[observerId][aggId] = Math.max(0, Math.round((aeMap[observerId][aggId] - decay) * 10) / 10);
         }
       }
     }
 
-    // Check formation or disbanding of Coalitions against each Realm
+    // Check formation or disbanding of Coalitions against each Realm (AE OR Hegemonic Concentration)
     const updatedCoalitions: CoalitionState[] = [];
-    const minCoalitionSize = (w.realms?.length || 0) <= 4 ? 2 : 3;
+    const minCoalitionSize = (w.realms?.length || 0) <= 6 ? 2 : 3;
+    const totalWorldCash = Math.max(1, (w.realms || []).reduce((s, r) => s + Math.max(0, r.treasury || 0), 0));
+    const totalWorldBurgs = Math.max(1, (w.burgs || []).length);
+    const curYear = w.currentYear || 1042;
+
+    const otherAssetValues = (w.realms || []).map((r) => Math.max(0, r.treasury || 0)).sort((a, b) => a - b);
+    const medianAssets = otherAssetValues.length > 0 ? otherAssetValues[Math.floor(otherAssetValues.length / 2)] : 0;
+
     for (const targetRealm of w.realms || []) {
+      const targetCash = Math.max(0, targetRealm.treasury || 0);
+      const cashShare = targetCash / totalWorldCash;
+      const burgShare = (w.burgs || []).filter((b) => b.stateId === targetRealm.id).length / totalWorldBurgs;
+      // Count OFFENSIVE conquests ONLY — never punish realms for winning defensive wars!
+      const recentOffensiveWins = (w.canonicalLedger || w.history || []).filter(
+        (ev) => {
+          const wr = ev.warRecord as { endYear?: number; attackerRealmId?: string; status?: string } | undefined;
+          return Boolean(
+            wr &&
+              curYear - (wr.endYear ?? curYear) <= 12 &&
+              wr.attackerRealmId === targetRealm.id &&
+              wr.status === 'Attacker Victory'
+          );
+        }
+      ).length;
+      const passesHegemonPowerGate = cashShare >= 0.12 || burgShare >= 0.22 || (medianAssets > 0 && targetCash >= medianAssets * 2.0);
+      const isHegemonicThreat = passesHegemonPowerGate && (cashShare >= 0.25 || burgShare >= 0.28 || recentOffensiveWins >= 2);
+
       const outragedIds: string[] = [];
       for (const observer of w.realms || []) {
         if (observer.id === targetRealm.id) continue;
         if ((observer.alliedRealmIds || []).includes(targetRealm.id)) continue;
-        if (observer.budget && observer.budget.bankruptcyUntilYear > w.currentYear) continue;
+        if (observer.budget && observer.budget.bankruptcyUntilYear > curYear) continue;
         const ae = aeMap[observer.id]?.[targetRealm.id] || 0;
-        if (ae >= 60) outragedIds.push(observer.id);
+        const rel = observer.diplomaticRelations?.[targetRealm.id] ?? 0;
+        if (passesHegemonPowerGate && (ae >= 28 || (isHegemonicThreat && (ae >= 12 || rel <= -15)))) {
+          outragedIds.push(observer.id);
+        }
       }
 
       const existing = (w.coalitions || []).find((c) => c.targetRealmId === targetRealm.id);
@@ -815,14 +910,17 @@ export class AggressiveExpansionEngine {
             };
         updatedCoalitions.push(coalition);
 
-        if (!existing && w.history) {
-          w.history.unshift({
+        if (!existing) {
+          if (!w.history) w.history = [];
+          w.history.push({
             id: nextId('hist_coalition'),
             year: w.currentYear,
-            title: `Coalition Formed Against ${targetRealm.name}`,
+            title: `Defensive Coalition Formed Against ${targetRealm.name}`,
             category: 'Diplomacy',
-            description: `Alarmed by aggressive conquest, ${outragedIds.length} realms united into a defensive Coalition against ${targetRealm.name}.`,
+            description: `Alarmed by ${isHegemonicThreat ? 'unchecked hegemonic expansion' : 'aggressive conquest'}, ${outragedIds.length} realms united into a defensive Coalition against ${targetRealm.name}.`,
             realmId: targetRealm.id,
+            rootCauseTag: 'diplomacy',
+            tags: ['coalition', 'diplomacy', 'hegemony'],
           });
         }
       }
@@ -882,10 +980,7 @@ export const LIFESTYLE_AMBITIONS: LifestyleAmbitionDef[] = [
 
 export class LifestylePerksEngine {
   static bindMonarchDefaults(char: Character | undefined): void {
-    if (!char) return;
-    if (!char.lifestylePerks) char.lifestylePerks = [];
-    if (char.lifestyleXp === undefined) char.lifestyleXp = 110;
-    if (!char.completedAmbitions) char.completedAmbitions = [];
+    ensureCharacterLifestyle(char);
   }
 
   static unlockPerkForMonarch(
@@ -893,80 +988,23 @@ export class LifestylePerksEngine {
     perkId: string,
     w: WorldState
   ): { success: boolean; summary: string } {
-    LifestylePerksEngine.bindMonarchDefaults(monarch);
-    const def = LIFESTYLE_PERKS.find((p) => p.id === perkId);
-    if (!def) return { success: false, summary: 'Perk definition not found.' };
-    if (monarch.lifestylePerks!.includes(def.id)) {
-      return { success: false, summary: `${def.name} is already unlocked by ${monarch.name}.` };
-    }
-    if (def.requiresId && !monarch.lifestylePerks!.includes(def.requiresId)) {
-      const req = LIFESTYLE_PERKS.find((p) => p.id === def.requiresId);
-      return { success: false, summary: `Requires prerequisite perk "${req?.name || def.requiresId}".` };
-    }
-    if ((monarch.lifestyleXp || 0) < def.xpCost) {
-      return { success: false, summary: `Requires ${def.xpCost} Lifestyle XP (Current: ${Math.round(monarch.lifestyleXp || 0)}).` };
-    }
-
-    monarch.lifestyleXp = Math.max(0, (monarch.lifestyleXp || 0) - def.xpCost);
-    monarch.lifestylePerks!.push(def.id);
-
-    if (def.id === 'martial_drill') {
-      monarch.baseMartial = (monarch.baseMartial || 10) + 2;
-      monarch.baseProwess = (monarch.baseProwess || 10) + 2;
-      monarch.menAtArms = (monarch.menAtArms || 100) + 60;
-    } else if (def.id === 'martial_siegecraft') {
-      monarch.baseMartial = (monarch.baseMartial || 10) + 2;
-    } else if (def.id === 'martial_exemplar') {
-      monarch.baseMartial = (monarch.baseMartial || 10) + 3;
-      monarch.prestige = (monarch.prestige || 100) + 150;
-    } else if (def.id === 'steward_taxation') {
-      monarch.baseStewardship = (monarch.baseStewardship || 10) + 2;
+    const res = unlockMasteryForCharacter(monarch, perkId, w);
+    if (res.success && (perkId === 'steward_taxation' || perkId === 'cadastral_auditor')) {
       const realm = monarch.realmId ? w.realms?.find((r) => r.id === monarch.realmId) : undefined;
       if (realm) {
         ensureRealmBudget(realm, w);
         realm.treasury = Math.round(((realm.treasury || 0) + 180) * 10) / 10;
-      } else {
-        monarch.treasury = (monarch.treasury || 0) + 180;
+        recordRealmBudgetExtra(realm, w, 'domainTax', 180);
       }
-    } else if (def.id === 'steward_trade_guild') {
-      monarch.baseStewardship = (monarch.baseStewardship || 10) + 2;
-    } else if (def.id === 'steward_architect') {
-      monarch.baseStewardship = (monarch.baseStewardship || 10) + 3;
-    } else if (def.id === 'intrigue_whispers') {
-      monarch.baseIntrigue = (monarch.baseIntrigue || 10) + 2;
-    } else if (def.id === 'intrigue_blackmail') {
-      monarch.baseIntrigue = (monarch.baseIntrigue || 10) + 2;
-      monarch.dread = Math.min(100, (monarch.dread || 0) + 20);
-    } else if (def.id === 'intrigue_shadow_crown') {
-      monarch.baseIntrigue = (monarch.baseIntrigue || 10) + 3;
-    } else if (def.id === 'diplo_envoys') {
-      monarch.baseDiplomacy = (monarch.baseDiplomacy || 10) + 2;
-      monarch.prestige = (monarch.prestige || 100) + 120;
-    } else if (def.id === 'diplo_free_ports') {
-      monarch.baseDiplomacy = (monarch.baseDiplomacy || 10) + 2;
-    } else if (def.id === 'diplo_peacemaker') {
-      monarch.baseDiplomacy = (monarch.baseDiplomacy || 10) + 3;
     }
-
-    if (!w.history) w.history = [];
-    w.history.unshift({
-      id: nextId('hist_perk'),
-      year: w.currentYear,
-      title: `Sovereign Mastery: ${def.name}`,
-      category: 'Dynastic Drama',
-      description: `${monarch.name} mastered "${def.name}" (${def.branch}), strengthening the realm's governance.`,
-      primaryActorId: monarch.id,
-      realmId: monarch.realmId,
-    });
-
-    return { success: true, summary: `${monarch.name} unlocked ${def.name} (${def.branch})!` };
+    return res;
   }
 
   static setMonarchAmbition(
     monarch: Character,
     ambitionId: string
   ): { success: boolean; summary: string } {
-    LifestylePerksEngine.bindMonarchDefaults(monarch);
+    ensureCharacterLifestyle(monarch);
     const amb = LIFESTYLE_AMBITIONS.find((a) => a.id === ambitionId);
     if (!amb) return { success: false, summary: 'Ambition not found.' };
     monarch.activeAmbition = amb.id;
@@ -975,36 +1013,36 @@ export class LifestylePerksEngine {
   }
 
   static stepMonarchLifestyleMonthly(w: WorldState, monthsDelta: number = 1): void {
-    const processedIds = new Set<string>();
+    stepLifestyleAndScholarsMonthly(w, monthsDelta);
     for (const r of w.realms || []) {
       const monarch = (w.characters || []).find((c) => c.id === r.rulerId && c.isAlive !== false);
-      if (!monarch || processedIds.has(monarch.id)) continue;
-      processedIds.add(monarch.id);
+      if (!monarch?.activeAmbition) continue;
+      const amb = LIFESTYLE_AMBITIONS.find((a) => a.id === monarch.activeAmbition);
+      if (amb && !(monarch.completedAmbitions || []).includes(amb.id)) {
+        let achieved = false;
+        const monarchRealm = monarch.realmId ? w.realms?.find((rm) => rm.id === monarch.realmId) : undefined;
+        if (amb.id === 'amb_accumulate_wealth' && ((monarchRealm?.treasury ?? monarch.treasury ?? 0) >= 800)) achieved = true;
+        if (amb.id === 'amb_forge_host' && (monarch.menAtArms || 0) >= 240) achieved = true;
+        if (amb.id === 'amb_master_of_court' && (monarch.prestige || 0) >= 600) achieved = true;
+        if (amb.id === 'amb_shadow_fear' && (monarch.dread || 0) >= 45) achieved = true;
 
-      LifestylePerksEngine.bindMonarchDefaults(monarch);
-      const gain =
-        (6 +
-          ((monarch.baseLearning || 10) * 0.35) +
-          ((monarch.baseStewardship || 10) + (monarch.baseMartial || 10)) * 0.12) *
-        monthsDelta;
-      monarch.lifestyleXp = Math.min(800, Math.round(((monarch.lifestyleXp || 0) + gain) * 10) / 10);
-
-      if (monarch.activeAmbition) {
-        const amb = LIFESTYLE_AMBITIONS.find((a) => a.id === monarch.activeAmbition);
-        if (amb && !(monarch.completedAmbitions || []).includes(amb.id)) {
-          let achieved = false;
-          const monarchRealm = monarch.realmId ? w.realms?.find((r) => r.id === monarch.realmId) : undefined;
-          if (amb.id === 'amb_accumulate_wealth' && ((monarchRealm?.treasury ?? monarch.treasury ?? 0) >= 800)) achieved = true;
-          if (amb.id === 'amb_forge_host' && (monarch.menAtArms || 0) >= 240) achieved = true;
-          if (amb.id === 'amb_master_of_court' && (monarch.prestige || 0) >= 600) achieved = true;
-          if (amb.id === 'amb_shadow_fear' && (monarch.dread || 0) >= 45) achieved = true;
-
-          if (achieved) {
-            monarch.completedAmbitions = [...(monarch.completedAmbitions || []), amb.id];
-            monarch.prestige = (monarch.prestige || 100) + amb.rewardPrestige;
-            monarch.lifestyleXp = Math.min(800, (monarch.lifestyleXp || 0) + amb.rewardXp);
-            monarch.activeAmbition = undefined;
+        if (achieved) {
+          monarch.completedAmbitions = [...(monarch.completedAmbitions || []), amb.id];
+          monarch.prestige = (monarch.prestige || 100) + amb.rewardPrestige;
+          monarch.lifestyleXp = Math.min(1200, (monarch.lifestyleXp || 0) + amb.rewardXp);
+          const ambSt = ensureCharacterLifestyle(monarch, w.currentYear);
+          if (ambSt) {
+            const targetDom = ambSt.activeDomain;
+            ambSt.domainXp[targetDom] = Math.min(900, (ambSt.domainXp[targetDom] || 0) + amb.rewardXp);
+            ambSt.deedsLog.unshift({
+              year: w.currentYear,
+              domain: targetDom,
+              deed: `Fulfilled ambition: ${amb.name}`,
+              xp: amb.rewardXp,
+            });
+            if (ambSt.deedsLog.length > 24) ambSt.deedsLog.length = 24;
           }
+          monarch.activeAmbition = undefined;
         }
       }
     }

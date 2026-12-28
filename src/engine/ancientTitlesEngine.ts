@@ -7,16 +7,26 @@ import {
   WorldState,
 } from '../types/world';
 import { PRNG } from '../utils/proceduralNoise';
-import { WorldNameRegistry, generateRegionName } from './namingEngine';
+import { WorldNameRegistry } from './namingEngine';
 
-const ANCIENT_ERA_LABELS = [
-  'First Dawn Empire',
-  'Elder Crown',
-  'Highland Covenant',
-  'Old Sovereign Realm',
-  'Imperial Hegemony',
-  'Primordial Kingdom',
-];
+const ANCIENT_ERA_ADJECTIVES = [
+  'Elder', 'Antiquarian', 'Gilded', 'Granite', 'Sovereign', 'Highland',
+  'Riverine', 'Boreal', 'Maritime', 'Amber', 'Oaken', 'Astral', 'Founding',
+] as const;
+
+const ANCIENT_ERA_NOUNS = [
+  'Crown', 'Covenant', 'Hegemony', 'Principality', 'Confederation',
+  'Dominion', 'Tetrarchy', 'Realm', 'Patrimony', 'League',
+] as const;
+
+function pickProceduralAncientEraLabel(prng: PRNG, terrainHint: string): string {
+  const adj = ANCIENT_ERA_ADJECTIVES[Math.floor(prng.next() * ANCIENT_ERA_ADJECTIVES.length)];
+  const noun = ANCIENT_ERA_NOUNS[Math.floor(prng.next() * ANCIENT_ERA_NOUNS.length)];
+  if (terrainHint === 'highland' && prng.next() < 0.35) return `Crag ${noun}`;
+  if (terrainHint === 'arid' && prng.next() < 0.35) return `Sunlit ${noun}`;
+  if (terrainHint === 'steppe' && prng.next() < 0.35) return `Steppe ${noun}`;
+  return `${adj} ${noun}`;
+}
 
 const ANCIENT_KINGDOM_COLORS = [
   '#b45309',
@@ -112,7 +122,6 @@ export function ensureAncientKingdomsInitialized(
   }
 
   const ancientKingdoms: AncientKingdomTitle[] = [];
-  const usedDuchyNames = new Set<string>();
   let akCounter = 1;
   let adCounter = 1;
 
@@ -126,10 +135,10 @@ export function ensureAncientKingdomsInitialized(
       return (capCell?.continentId ?? 0) === continentId;
     });
 
-    // Aim for slightly fewer ancient kingdoms than modern realms so historical crowns span split successor states
-    const targetByArea = Math.max(1, Math.round(contCells.length / 95));
-    const targetByRealms = realmsOnCont.length > 1 ? Math.max(1, Math.round(realmsOnCont.length * 0.65)) : 1;
-    const numAncientKingdoms = Math.max(1, Math.min(4, Math.min(contCells.length, Math.round((targetByArea + targetByRealms) / 2))));
+    // Aim for cohesive regional ancient kingdoms (slightly larger than modern successor states, never spanning an entire huge continent awkwardly)
+    const targetByArea = Math.max(1, Math.round(contCells.length / 82));
+    const targetByRealms = realmsOnCont.length > 1 ? Math.max(1, Math.round(realmsOnCont.length * 0.72)) : 1;
+    const numAncientKingdoms = Math.max(1, Math.min(6, Math.min(contCells.length, Math.round((targetByArea + targetByRealms) / 2))));
 
     // Seed capitals using existing realm capitals on the continent + farthest-point spread
     const seeds: WorldCell[] = [];
@@ -186,11 +195,13 @@ export function ensureAncientKingdomsInitialized(
         world.cultures?.[si % Math.max(1, world.cultures?.length || 1)]?.name ||
         'Valorian';
       const stem = reg.nextRealmName(culture);
-      const eraLabel = ANCIENT_ERA_LABELS[(akCounter - 1) % ANCIENT_ERA_LABELS.length];
+      const hint = inferTerrainHint([s]);
+      const eraLabel = pickProceduralAncientEraLabel(prng, hint);
+      const prefixRoll = prng.next();
       const prefix =
-        akCounter % 3 === 1
+        prefixRoll < 0.34
           ? `Old Kingdom of ${stem}`
-          : akCounter % 3 === 2
+          : prefixRoll < 0.68
           ? `Elder Crown of ${stem}`
           : `Ancient Realm of ${stem}`;
 
@@ -268,13 +279,14 @@ export function ensureAncientKingdomsInitialized(
         dSeedSet.add(bestCell.index);
       }
 
-      const duchies: AncientDuchyTitle[] = dSeeds.map((ds, di) => {
+      const duchies: AncientDuchyTitle[] = dSeeds.map((ds) => {
         const hint = inferTerrainHint([ds]);
-        let dName = generateRegionName(ak.culture, hint, `${world.settings?.seed || 'dj'}_${ak.id}_${di}`);
-        if (usedDuchyNames.has(dName.toLowerCase())) {
-          dName = `${reg.nextBurgName(ak.culture)} March`;
+        let dName = reg.nextFeatureName(ak.culture, 'region');
+        if (hint === 'highland' && prng.next() < 0.25 && !/\b(?:Highlands|Heights|March|Reach)\b/i.test(dName)) {
+          dName = `${dName} Heights`;
+        } else if (hint === 'marsh' && prng.next() < 0.25 && !/\b(?:Fen|Marshes|Mire)\b/i.test(dName)) {
+          dName = `${dName} Fen`;
         }
-        usedDuchyNames.add(dName.toLowerCase());
         return {
           id: `adj_${adCounter++}`,
           name: dName,
@@ -460,6 +472,11 @@ export function seedDeJureClaimsFromAncientKingdoms(world: WorldState): void {
     // Collect foreign counties inside an Ancient Kingdom or Duchy where this realm holds standing
     const candidateEntries: Array<{ county: County; ak: AncientKingdomTitle; score: number }> = [];
 
+    const realmCountySeats = (world.counties || [])
+      .filter((ct) => ct.realmId === realm.id)
+      .map((ct) => (world.burgs || []).find((b) => b.id === ct.capitalBurgId))
+      .filter((b): b is NonNullable<typeof b> => Boolean(b));
+
     for (const ak of ancientKingdoms) {
       const ownedInAk = ak.countyIds.filter((cid) => realmCountyIds.has(cid));
       if (ownedInAk.length === 0) continue;
@@ -471,16 +488,38 @@ export function seedDeJureClaimsFromAncientKingdoms(world: WorldState): void {
         if (realmCountyIds.has(cid)) continue;
         const ct = countyById.get(cid);
         if (!ct) continue;
+        const targetSeat = (world.burgs || []).find((b) => b.id === ct.capitalBurgId);
+        const targetRealmObj = ct.realmId ? (world.realms || []).find((r) => r.id === ct.realmId) : undefined;
+        const targetRealmBurgCount = ct.realmId
+          ? (world.burgs || []).filter((b) => b.stateId === ct.realmId).length
+          : 0;
+        const isForeignCapital = Boolean(
+          targetSeat?.isCapital ||
+            (targetRealmObj && targetSeat && targetRealmObj.capitalBurgId === targetSeat.id)
+        );
+        // Never seed easy starting claims directly on a foreign realm's royal capital while it still holds outer provinces
+        if (isForeignCapital && targetRealmBurgCount > 1) continue;
         const sameDuchy = ak.duchyTitles.some(
           (d) => d.countyIds.includes(cid) && d.countyIds.some((myCid) => realmCountyIds.has(myCid))
         );
         const isAdjacent = neighborCountyIds.has(cid);
-        if (!sameDuchy && !isAdjacent && !isHeirCrown) continue;
+        let minSeatDist = Infinity;
+        if (targetSeat && realmCountySeats.length > 0) {
+          for (const seat of realmCountySeats) {
+            const d = Math.hypot(targetSeat.x - seat.x, targetSeat.y - seat.y);
+            if (d < minSeatDist) minSeatDist = d;
+          }
+        }
+        // Only grant historical De Jure claims within plausible regional adjacency/reach (never across the continent)
+        if (!isAdjacent && minSeatDist > 230) continue;
+        if (!sameDuchy && !isAdjacent && (!isHeirCrown || minSeatDist > 180)) continue;
 
         let score = 0;
         if (sameDuchy) score += 50;
-        if (isAdjacent) score += 35;
-        if (isHeirCrown) score += 25;
+        if (isAdjacent) score += 40;
+        if (isHeirCrown) score += 20;
+        if (minSeatDist < 160) score += 15;
+        if (isForeignCapital) score -= 80;
         candidateEntries.push({ county: ct, ak, score });
       }
     }

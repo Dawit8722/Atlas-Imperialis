@@ -73,6 +73,7 @@ export const MapExportModal: React.FC<MapExportModalProps> = ({
   const [showReliefTrees, setShowReliefTrees] = useState(false);
   const [showReliefSwamps, setShowReliefSwamps] = useState(false);
   const [showRivers, setShowRivers] = useState(true);
+  const [showWaterNames, setShowWaterNames] = useState(false);
   const [showRoutes, setShowRoutes] = useState(true);
   const [showBurgs, setShowBurgs] = useState(true);
   const [exportStatus, setExportStatus] = useState<'idle' | 'png' | 'svg'>('idle');
@@ -113,6 +114,7 @@ export const MapExportModal: React.FC<MapExportModalProps> = ({
           wind: false,
           burgs: showBurgs,
           rivers: showRivers,
+          waterNames: showWaterNames,
           relief: anyRelief,
           reliefMountains: showRelief && showReliefMountains,
           reliefHills: showRelief && showReliefHills,
@@ -139,6 +141,7 @@ export const MapExportModal: React.FC<MapExportModalProps> = ({
         cultures: world.cultures,
         religions: world.religions,
         customRivers: world.customRivers,
+        waterBodies: world.waterBodies,
         customBorders: world.customBorders,
         borderKindOverrides: world.borderKindOverrides,
         mapPins: world.mapPins,
@@ -151,6 +154,7 @@ export const MapExportModal: React.FC<MapExportModalProps> = ({
       showPolitical,
       showBurgs,
       showRivers,
+      showWaterNames,
       showRelief,
       showReliefMountains,
       showReliefHills,
@@ -585,6 +589,36 @@ export const MapExportModal: React.FC<MapExportModalProps> = ({
             .join('')
         : '';
 
+      // Optional Water Body Names layer (off by default)
+      const waterNameEls = showWaterNames
+        ? (world.waterBodies || [])
+            .filter((wb) => wb.kind !== 'river' || showRivers)
+            .map((wb) => {
+              const isUpper = wb.kind === 'ocean' || wb.kind === 'sea';
+              const text = isUpper ? wb.name.toUpperCase() : wb.name;
+              const fontSize =
+                wb.kind === 'ocean'
+                  ? 13
+                  : wb.kind === 'sea'
+                  ? 10.5
+                  : wb.kind === 'bay' || wb.kind === 'strait'
+                  ? 8.8
+                  : wb.kind === 'lake'
+                  ? 8.5
+                  : 8.0;
+              const letterSpacing =
+                wb.kind === 'ocean' ? '0.2em' : wb.kind === 'sea' ? '0.14em' : '0.05em';
+              const fill =
+                wb.kind === 'ocean' || wb.kind === 'sea' || wb.kind === 'bay' || wb.kind === 'strait'
+                  ? '#1a3b52'
+                  : '#163a56';
+              const deg = wb.angle ? ((wb.angle * 180) / Math.PI).toFixed(1) : null;
+              const transform = deg ? ` transform="rotate(${deg} ${wb.x.toFixed(1)} ${wb.y.toFixed(1)})"` : '';
+              return `<text x="${wb.x.toFixed(1)}" y="${wb.y.toFixed(1)}" text-anchor="middle" dominant-baseline="middle" font-family="Cormorant Garamond, Cinzel, Georgia, serif" font-style="italic" font-weight="600" font-size="${fontSize}" letter-spacing="${letterSpacing}" fill="${fill}"${transform}>${escapeXml(text)}</text>`;
+            })
+            .join('')
+        : '';
+
       const svg = [
         `<?xml version="1.0" encoding="UTF-8"?>`,
         `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${BASE_W} ${BASE_H}" width="${BASE_W * scale}" height="${BASE_H * scale}">`,
@@ -598,6 +632,7 @@ export const MapExportModal: React.FC<MapExportModalProps> = ({
         `  <g id="lakes">${lakeEls}</g>`,
         `  <g id="trade-routes">${routeEls}</g>`,
         `  <g id="settlements">${burgEls}</g>`,
+        waterNameEls ? `  <g id="water-names">${waterNameEls}</g>` : '',
         pinEls ? `  <g id="map-pins">${pinEls}</g>` : '',
         gridEls ? `  <g id="vtt-grid" clip-path="url(#map-bounds)">${gridEls}</g>` : '',
         `</svg>`,
@@ -750,6 +785,7 @@ export const MapExportModal: React.FC<MapExportModalProps> = ({
                   },
                 },
                 { label: 'Rivers & Lakes', val: showRivers, set: setShowRivers },
+                { label: 'Water Body Names', val: showWaterNames, set: setShowWaterNames },
                 { label: 'Trade Roads & Sea Lanes', val: showRoutes, set: setShowRoutes },
                 { label: 'Settlements & Labels', val: showBurgs, set: setShowBurgs },
               ].map((item) => (

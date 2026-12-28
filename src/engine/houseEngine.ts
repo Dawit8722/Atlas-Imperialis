@@ -1,5 +1,7 @@
+import { nextDeterministicId } from './proceduralDepthCore';
 import type {
   AllianceType,
+  CadetHouse,
   Character,
   Claim,
   CoatOfArmsData,
@@ -11,10 +13,16 @@ import {
   checkMarriageLegality,
   evaluateMarriageHindrance,
   isLandedNobleCharacter,
+  type MarriageHindranceResult,
+  type MarriageLegalityCheck,
 } from './deathAndJusticeEngine';
 import type { WorldTickIndex } from '../utils/worldIndex';
-import { getPrestigeRank, computeCharacterInfluence } from './characterStandingEngine';
-import { sanitizeHouseName } from './namingEngine';
+import {
+  getPrestigeRank,
+  computeCharacterInfluence,
+  type CharacterInfluenceProfile,
+} from './characterStandingEngine';
+import { isValidNobleHouseName, sanitizeHouseName } from './namingEngine';
 
 export type HousePowerTier =
   | 'Paramount Dynasty'
@@ -42,7 +50,10 @@ export interface HouseProfile {
   ancestors: Character[];
   allMembers: Character[];
   cadetBranchNames: string[];
+  cadetRecord?: CadetHouse;
+  childCadetBranches: CadetHouse[];
   parentDynasty?: string;
+  connectedHouse?: string;
   heldRealmIds: string[];
   heldCountyIds: string[];
   heldBurgIds: string[];
@@ -115,10 +126,53 @@ function classifyHouseTier(influenceScore: number, holdsRealm: boolean): HousePo
   return 'Minor House';
 }
 
+type CadetHouseRecord = NonNullable<WorldState['cadetHouses']>[string];
+
+const cadetIndexCache = new WeakMap<
+  NonNullable<WorldState['cadetHouses']>,
+  {
+    keyCount: number;
+    byLowerName: Map<string, CadetHouseRecord>;
+    byParentLower: Map<string, CadetHouseRecord[]>;
+  }
+>();
+
+function getCadetIndex(cadetHouses?: WorldState['cadetHouses']) {
+  if (!cadetHouses) return undefined;
+  const keys = Object.keys(cadetHouses);
+  let cached = cadetIndexCache.get(cadetHouses);
+  if (!cached || cached.keyCount !== keys.length) {
+    const byLowerName = new Map<string, CadetHouseRecord>();
+    const byParentLower = new Map<string, CadetHouseRecord[]>();
+    for (let i = 0; i < keys.length; i++) {
+      const ch = cadetHouses[keys[i]];
+      if (!ch) continue;
+      const lowName = sanitizeHouseName(ch.name).toLowerCase();
+      if (lowName) byLowerName.set(lowName, ch);
+      const pLow = sanitizeHouseName(ch.parentDynasty).toLowerCase();
+      const cLow = sanitizeHouseName(ch.connectedHouse).toLowerCase();
+      if (pLow) {
+        let arr = byParentLower.get(pLow);
+        if (!arr) { arr = []; byParentLower.set(pLow, arr); }
+        arr.push(ch);
+      }
+      if (cLow && cLow !== pLow) {
+        let arr = byParentLower.get(cLow);
+        if (!arr) { arr = []; byParentLower.set(cLow, arr); }
+        if (!arr.includes(ch)) arr.push(ch);
+      }
+    }
+    cached = { keyCount: keys.length, byLowerName, byParentLower };
+    cadetIndexCache.set(cadetHouses, cached);
+  }
+  return cached;
+}
+
 export function computeHouseProfile(
   houseName: string,
   world: WorldState,
-  idx?: WorldTickIndex
+  idx?: WorldTickIndex,
+  options?: { lightweight?: boolean }
 ): HouseProfile {
   const normalized = sanitizeHouseName(houseName);
   const isUnlandedCommoner = !normalized || /^unknown$/i.test(normalized);
@@ -130,6 +184,7 @@ export function computeHouseProfile(
       ancestors: [],
       allMembers: [],
       cadetBranchNames: [],
+      childCadetBranches: [],
       heldRealmIds: [],
       heldCountyIds: [],
       heldBurgIds: [],
@@ -145,38 +200,59 @@ export function computeHouseProfile(
     };
   }
   const members = idx
-    ? (idx.charsByHouse.get(normalized) || []).slice()
+    ? idx.charsByHouse.get(normalized) || []
     : (world.characters || []).filter((c) => (c.houseName || '').trim() === normalized);
-  const livingMembers = members
-    .filter((c) => c.isAlive !== false)
-    .sort(
+  const livingMembers: Character[] = [];
+  const ancestors: Character[] = [];
+  for (let i = 0; i < members.length; i++) {
+    const m = members[i];
+    if (m.isAlive === false) {
+      ancestors.push(m);
+    } else {
+      livingMembers.push(m);
+    }
+  }
+  if (livingMembers.length > 1) {
+    livingMembers.sort(
       (a, b) =>
         tierRank(b) - tierRank(a) ||
         (b.prestige || 0) - (a.prestige || 0) ||
         (b.age || 0) - (a.age || 0)
     );
-  const ancestors = members
-    .filter((c) => c.isAlive === false)
-    .sort((a, b) => (a.birthYear ?? 900) - (b.birthYear ?? 900));
+  }
+  if (ancestors.length > 1) {
+    ancestors.sort((a, b) => (a.birthYear ?? 900) - (b.birthYear ?? 900));
+  }
 
   const head = livingMembers[0] || ancestors[ancestors.length - 1];
-  const memberIds = new Set(members.map((m) => m.id));
 
-  const heldRealmIds = (world.realms || [])
-    .filter((r) => r.rulerId && memberIds.has(r.rulerId))
-    .map((r) => r.id);
-  const heldCountyIds = (world.counties || [])
-    .filter((ct) => ct.rulerId && memberIds.has(ct.rulerId))
-    .map((ct) => ct.id);
+  let heldRealmIds: string[];
+  let heldCountyIds: string[];
   const heldBurgIds: string[] = [];
   if (idx) {
-    for (const m of members) {
+    heldRealmIds = [];
+    heldCountyIds = [];
+    for (let i = 0; i < members.length; i++) {
+      const m = members[i];
+      const mRealm = idx.realmByRulerId.get(m.id);
+      if (mRealm) heldRealmIds.push(mRealm.id);
+      const mCounties = idx.countiesByRulerId.get(m.id);
+      if (mCounties) {
+        for (let j = 0; j < mCounties.length; j++) heldCountyIds.push(mCounties[j].id);
+      }
       const mBurgs = idx.burgsByOwner.get(m.id);
       if (mBurgs) {
-        for (const b of mBurgs) heldBurgIds.push(b.id);
+        for (let j = 0; j < mBurgs.length; j++) heldBurgIds.push(mBurgs[j].id);
       }
     }
   } else {
+    const memberIds = new Set(members.map((m) => m.id));
+    heldRealmIds = (world.realms || [])
+      .filter((r) => r.rulerId && memberIds.has(r.rulerId))
+      .map((r) => r.id);
+    heldCountyIds = (world.counties || [])
+      .filter((ct) => ct.rulerId && memberIds.has(ct.rulerId))
+      .map((ct) => ct.id);
     for (const b of world.burgs || []) {
       if (b.ownerId && memberIds.has(b.ownerId)) heldBurgIds.push(b.id);
     }
@@ -189,14 +265,18 @@ export function computeHouseProfile(
       : undefined
     : (world.realms || []).find((r) => r.id === primaryRealmId);
 
-  const cadetRec = world.cadetHouses?.[normalized];
-  const cadetBranchNames = Object.values(world.cadetHouses || {})
-    .filter((ch) => ch.parentDynasty === normalized)
-    .map((ch) => ch.name);
+  const normLower = normalized.toLowerCase();
+  const cadetIdx = getCadetIndex(world.cadetHouses);
+  const cadetRec = world.cadetHouses?.[normalized] || cadetIdx?.byLowerName.get(normLower);
+  const childCadetBranches = cadetIdx?.byParentLower.get(normLower) || [];
+  const cadetBranchNames = childCadetBranches.map((ch) => sanitizeHouseName(ch.name)).filter(Boolean);
+
+  const lightweight = Boolean(options?.lightweight);
 
   // Ancestral Claims (active vs revoked by royal decree)
   const ancestralClaims: HouseAncestralClaimEntry[] = [];
   const revokedAncestralClaims: HouseAncestralClaimEntry[] = [];
+  let activeAncestralClaimCount = 0;
   const seenClaimKey = new Set<string>();
 
   for (const m of members) {
@@ -207,7 +287,16 @@ export function computeHouseProfile(
       if (seenClaimKey.has(key)) continue;
       seenClaimKey.add(key);
 
-      const holding = (world.holdings || []).find((h) => h.id === cl.holdingId);
+      if (lightweight) {
+        if (!cl.revokedByDecree && m.isAlive !== false) {
+          activeAncestralClaimCount++;
+        }
+        continue;
+      }
+
+      const holding = idx
+        ? idx.holdingById.get(cl.holdingId)
+        : (world.holdings || []).find((h) => h.id === cl.holdingId);
       const owner = holding
         ? idx
           ? idx.charById.get(holding.ownerId)
@@ -230,6 +319,7 @@ export function computeHouseProfile(
         revokedAncestralClaims.push(entry);
       } else if (m.isAlive !== false) {
         ancestralClaims.push(entry);
+        activeAncestralClaimCount++;
       }
     }
   }
@@ -245,9 +335,11 @@ export function computeHouseProfile(
       maritalHouseSet.add(sp.houseName);
     }
   }
-  const alliedRealmNames = (primaryRealm?.alliedRealmIds || [])
-    .map((id) => (idx ? idx.realmById.get(id)?.name : (world.realms || []).find((r) => r.id === id)?.name))
-    .filter(Boolean) as string[];
+  const alliedRealmNames = lightweight
+    ? []
+    : ((primaryRealm?.alliedRealmIds || [])
+        .map((id) => (idx ? idx.realmById.get(id)?.name : (world.realms || []).find((r) => r.id === id)?.name))
+        .filter(Boolean) as string[]);
 
   // Compute Canonical House Prestige
   const livingPrestige = livingMembers.reduce((sum, c) => sum + Math.max(0, c.prestige || 0), 0);
@@ -256,7 +348,7 @@ export function computeHouseProfile(
     heldRealmIds.length * 650 +
     heldCountyIds.length * 140 +
     heldBurgIds.length * 55 +
-    ancestralClaims.length * 45 +
+    activeAncestralClaimCount * 45 +
     maritalHouseSet.size * 65;
   const cadetBonus = (cadetRec?.prestige || 0) * 0.4 + cadetBranchNames.length * 120;
   const totalPrestige = Math.round(livingPrestige + ancestorLegacy + titlePrestige + cadetBonus);
@@ -280,12 +372,13 @@ export function computeHouseProfile(
   const negotiatingPower = Math.max(-8, Math.min(35, Math.round((rawInfluence - 32) * 0.52)));
   const marriageAppeal = Math.max(10, Math.min(100, Math.round(rawInfluence * 0.85 + Math.min(15, heldRealmIds.length * 12 + heldCountyIds.length * 2))));
 
-  const crestSource =
-    head?.coatOfArms ||
-    livingMembers.find((m) => m.coatOfArms?.config)?.coatOfArms ||
-    ancestors.find((m) => m.coatOfArms?.config)?.coatOfArms ||
-    cadetRec?.coatOfArms ||
-    (heldRealmIds.length > 0 ? primaryRealm?.heraldry : undefined);
+  const crestSource = lightweight
+    ? undefined
+    : head?.coatOfArms ||
+      livingMembers.find((m) => m.coatOfArms?.config)?.coatOfArms ||
+      ancestors.find((m) => m.coatOfArms?.config)?.coatOfArms ||
+      cadetRec?.coatOfArms ||
+      (heldRealmIds.length > 0 ? primaryRealm?.heraldry : undefined);
 
   return {
     houseName: normalized || 'Unknown House',
@@ -298,7 +391,10 @@ export function computeHouseProfile(
     ancestors,
     allMembers: members,
     cadetBranchNames,
+    cadetRecord: cadetRec,
+    childCadetBranches,
     parentDynasty: cadetRec?.parentDynasty || head?.cadetParentHouse,
+    connectedHouse: cadetRec?.connectedHouse,
     heldRealmIds,
     heldCountyIds,
     heldBurgIds,
@@ -314,12 +410,17 @@ export function computeHouseProfile(
   };
 }
 
+export function isNonNoblePlaceholderHouse(houseName?: string): boolean {
+  return !isValidNobleHouseName(houseName);
+}
+
 export function getAllHouseProfiles(world: WorldState): HouseProfile[] {
   const houseNames = new Set<string>();
   for (const ch of world.characters || []) {
     const h = (ch.houseName || '').trim();
-    if (!h) continue;
-    if (isNobleOrigin(ch) || ch.isAlive === false || ch.coatOfArms?.config) {
+    if (!h || isNonNoblePlaceholderHouse(h)) continue;
+    if (ch.isNobleHouse === false) continue;
+    if (isNobleOrigin(ch) || ch.hasPersonalBanner || ch.coatOfArms?.config) {
       houseNames.add(h);
     }
   }
@@ -418,13 +519,38 @@ export function buildHouseDynastyTree(houseName: string, world: WorldState): Hou
 export function evaluateMarriageProspect(
   suitor: Character,
   candidate: Character,
-  world: WorldState
+  world: WorldState,
+  options?: {
+    idx?: WorldTickIndex;
+    houseCache?: Map<string, HouseProfile>;
+    legality?: MarriageLegalityCheck;
+    suitorInfluence?: CharacterInfluenceProfile;
+    suitorLanded?: boolean;
+    candidateLanded?: boolean;
+    suitorMilPower?: number;
+    suitorHind?: MarriageHindranceResult;
+    suitorAliveChild?: boolean;
+    candidateAliveChild?: boolean;
+  }
 ): MarriageProspectEvaluation {
-  const suitorHouse = computeHouseProfile(suitor.houseName || '', world);
-  const candidateHouse = computeHouseProfile(candidate.houseName || '', world);
+  const idx = options?.idx;
+  const houseCache = options?.houseCache;
+  const getCachedHouseProfile = (rawName: string): HouseProfile => {
+    const key = sanitizeHouseName(rawName) || 'Commoners';
+    let cached = houseCache?.get(key);
+    if (!cached) {
+      cached = computeHouseProfile(rawName, world, idx);
+      houseCache?.set(key, cached);
+    }
+    return cached;
+  };
+  const suitorHouse = getCachedHouseProfile(suitor.houseName || '');
+  const candidateHouse = getCachedHouseProfile(candidate.houseName || '');
   const reasons: string[] = [];
 
-  const legality = checkMarriageLegality(suitor, candidate, world);
+  const legality =
+    options?.legality ||
+    checkMarriageLegality(suitor, candidate, world, idx?.charById, idx?.realmById);
   if (!legality.allowed) {
     return {
       accepted: false,
@@ -455,8 +581,12 @@ export function evaluateMarriageProspect(
   }
 
   const suitorPrestige = getPrestigeRank(suitor.prestige);
-  const suitorInf = computeCharacterInfluence(suitor, world);
-  const personalStandingDelta = Math.round(suitorPrestige.diplomaticBonus * 0.55 + suitorInf.diplomaticLeverage * 0.4);
+  const suitorInf = options?.suitorInfluence || computeCharacterInfluence(suitor, world, idx);
+  const personalStandingDelta = Math.round(
+    suitorPrestige.marriageAppealBonus * 0.45 +
+      suitorPrestige.diplomaticBonus * 0.25 +
+      suitorInf.diplomaticLeverage * 0.35
+  );
   if (personalStandingDelta !== 0) {
     score += personalStandingDelta;
     reasons.push(
@@ -495,10 +625,10 @@ export function evaluateMarriageProspect(
     reasons.push(`Personal Opinion (${opTerm >= 0 ? '+' : ''}${opTerm})`);
   }
 
+  const suitorRealm = idx ? idx.realmById.get(suitor.realmId) : (world.realms || []).find((r) => r.id === suitor.realmId);
   if (suitor.realmId !== candidate.realmId) {
-    const realmA = (world.realms || []).find((r) => r.id === suitor.realmId);
-    const isAllied = Boolean(realmA?.alliedRealmIds?.includes(candidate.realmId));
-    const isEnemy = Boolean(realmA?.enemyRealmIds?.includes(candidate.realmId));
+    const isAllied = Boolean(suitorRealm?.alliedRealmIds?.includes(candidate.realmId));
+    const isEnemy = Boolean(suitorRealm?.enemyRealmIds?.includes(candidate.realmId));
     if (isEnemy) {
       score = -100;
       reasons.push('Proclaimed Enemy States (-100)');
@@ -520,10 +650,11 @@ export function evaluateMarriageProspect(
   }
 
   // 5. Landed Fief Security, House Strength & Alliance Military Power
-  const suitorLanded = isLandedNobleCharacter(suitor, world);
-  const candidateLanded = isLandedNobleCharacter(candidate, world);
-  const suitorRealm = (world.realms || []).find((r) => r.id === suitor.realmId);
-  const suitorRealmBurgs = (world.burgs || []).filter((b) => b.stateId === suitor.realmId);
+  const suitorLanded = options?.suitorLanded !== undefined ? options.suitorLanded : isLandedNobleCharacter(suitor, world, idx);
+  const candidateLanded = options?.candidateLanded !== undefined ? options.candidateLanded : isLandedNobleCharacter(candidate, world, idx);
+  const suitorRealmBurgs = idx
+    ? (idx.burgsByRealm.get(suitor.realmId) || [])
+    : (world.burgs || []).filter((b) => b.stateId === suitor.realmId);
   const isSuitorRealmExiled = Boolean(suitorRealm && (world.burgs?.length || 0) > 0 && suitorRealmBurgs.length === 0);
 
   if (suitorLanded && !candidateLanded) {
@@ -560,11 +691,18 @@ export function evaluateMarriageProspect(
 
   // Alliance military levy power brought by the suitor's realm
   if (suitorRealm && !isSuitorRealmExiled) {
-    const levyPool = suitorRealmBurgs.reduce((acc, b) => acc + (b.levyPool || 0), 0);
-    const realmChars = (world.characters || []).filter((c) => c.isAlive !== false && c.realmId === suitorRealm.id);
-    const totalMaa = realmChars.reduce((acc, c) => acc + (c.menAtArms || 0), 0);
-    const allyCount = suitorRealm.alliedRealmIds?.length || 0;
-    const militaryPower = totalMaa + Math.round(levyPool * 0.45) + allyCount * 350;
+    let militaryPower = options?.suitorMilPower;
+    if (militaryPower === undefined) {
+      let levyPool = 0;
+      for (const b of suitorRealmBurgs) levyPool += b.levyPool || 0;
+      const realmChars = idx
+        ? (idx.livingByRealm.get(suitorRealm.id) || [])
+        : (world.characters || []).filter((c) => c.isAlive !== false && c.realmId === suitorRealm.id);
+      let totalMaa = 0;
+      for (const c of realmChars) totalMaa += c.menAtArms || 0;
+      const allyCount = suitorRealm.alliedRealmIds?.length || 0;
+      militaryPower = totalMaa + Math.round(levyPool * 0.45) + allyCount * 350;
+    }
     const powerBonus =
       militaryPower >= 3500 ? 18 : militaryPower >= 1800 ? 12 : militaryPower >= 800 ? 6 : 0;
     if (powerBonus > 0) {
@@ -574,7 +712,7 @@ export function evaluateMarriageProspect(
   }
 
   // 6. Hindering Trait Penalties & Oathbreaker Dishonor
-  const suitorHind = evaluateMarriageHindrance(suitor);
+  const suitorHind = options?.suitorHind || evaluateMarriageHindrance(suitor);
   if (suitorHind.prospectPenalty < 0) {
     score += suitorHind.prospectPenalty;
     reasons.push(`Suitor Hindering Traits (${suitorHind.hinderingTraits.slice(0, 2).join(', ')}, ${suitorHind.prospectPenalty})`);
@@ -591,19 +729,21 @@ export function evaluateMarriageProspect(
 
   // 7. Strict Fertility, Reproductive Window & Age Compatibility
   const femalePartner = suitor.gender === 'female' ? suitor : candidate.gender === 'female' ? candidate : undefined;
-  const suitorHasLivingHeir = Boolean(
-    suitor.heirId ||
-      (suitor.children || []).some((cid) =>
-        (world.characters || []).some((c) => c.id === cid && c.isAlive !== false)
-      )
-  );
-  const candidateHasLivingHeir = Boolean(
-    candidate.heirId ||
-      (candidate.children || []).some((cid) =>
-        (world.characters || []).some((c) => c.id === cid && c.isAlive !== false)
-      )
-  );
-  const needsHeir = !suitorHasLivingHeir || !candidateHasLivingHeir;
+  const hasAliveChild = (ch: Character): boolean => {
+    if (ch.heirId) return true;
+    const children = ch.children;
+    if (!children || children.length === 0) return false;
+    if (idx) {
+      return children.some((cid) => {
+        const kid = idx.charById.get(cid);
+        return Boolean(kid && kid.isAlive !== false);
+      });
+    }
+    return children.some((cid) => (world.characters || []).some((c) => c.id === cid && c.isAlive !== false));
+  };
+  const suitorHasChild = options?.suitorAliveChild !== undefined ? options.suitorAliveChild : hasAliveChild(suitor);
+  const candidateHasChild = options?.candidateAliveChild !== undefined ? options.candidateAliveChild : hasAliveChild(candidate);
+  const needsHeir = !suitorHasChild || !candidateHasChild;
 
   if (femalePartner) {
     const fAge = femalePartner.age || 22;
@@ -630,12 +770,37 @@ export function evaluateMarriageProspect(
     );
   }
 
+  // Dynastic Survival Imperative & Unwed Heir Urgency (breaks the extinction death spiral)
+  const suitorLiving = suitorHouse.livingMembers.length;
+  const candidateLiving = candidateHouse.livingMembers.length;
+  const isSuitorEndangered = suitorLiving <= 3 && suitorHouse.houseName !== 'Commoners';
+  const isCandidateEndangered = candidateLiving <= 3 && candidateHouse.houseName !== 'Commoners';
+
+  if (isSuitorEndangered || isCandidateEndangered) {
+    const survivalBoost = 35;
+    score += survivalBoost;
+    reasons.push(`Dynastic Survival Imperative (Endangered Lineage: +${survivalBoost})`);
+  }
+
+  const suitorUrgent = (suitor.age || 22) >= 28 && !suitorHasChild;
+  const candidateUrgent = (candidate.age || 22) >= 28 && !candidateHasChild;
+  if (suitorUrgent || candidateUrgent) {
+    const urgencyBoost = 22;
+    score += urgencyBoost;
+    reasons.push(`Unwed Heir Urgency (Age 28+ without issue: +${urgencyBoost})`);
+  }
+
   const ageGap = Math.abs((suitor.age || 22) - (candidate.age || 22));
   const minAge = Math.min(suitor.age || 22, candidate.age || 22);
   const maxAge = Math.max(suitor.age || 22, candidate.age || 22);
   if (minAge <= 25 && maxAge >= 42) {
-    score -= 105;
-    reasons.push(`Incompatible Youth-Elder Match (${minAge} vs ${maxAge}, -105)`);
+    const isElderManWithYoungWoman =
+      (suitor.gender === 'male' && suitor.age >= 42 && candidate.gender === 'female' && candidate.age <= 25) ||
+      (candidate.gender === 'male' && candidate.age >= 42 && suitor.gender === 'female' && suitor.age <= 25);
+    const isDynasticPreservation = isSuitorEndangered || isCandidateEndangered || needsHeir;
+    const youthElderPen = isDynasticPreservation && isElderManWithYoungWoman ? -25 : -105;
+    score += youthElderPen;
+    reasons.push(`Incompatible Youth-Elder Match (${minAge} vs ${maxAge}, ${youthElderPen})`);
   } else if (ageGap > 18) {
     const gapPen = -Math.min(110, 35 + (ageGap - 18) * 6);
     score += gapPen;
@@ -1004,8 +1169,8 @@ export function revokeAncestralClaimByDecree(
   }
 
   if (!world.history) world.history = [];
-  world.history.unshift({
-    id: `hist_decree_revoke_${Date.now()}_${Math.floor(Math.random() * 9999)}`,
+  world.history.push({
+    id: nextDeterministicId(world, 'hist_decree_revoke'),
     year: world.currentYear,
     title: `Royal Decree: House ${claimant.houseName}'s Ancestral Claim Revoked`,
     category: 'Dynastic Drama',
@@ -1033,6 +1198,33 @@ export function seedBeginningHouseAncestralClaims(world: WorldState): void {
     .filter((c) => c.isAlive !== false && c.houseName && tierRank(c) >= 3)
     .sort((a, b) => tierRank(b) - tierRank(a) || (b.prestige || 0) - (a.prestige || 0));
 
+  const charById = new Map((world.characters || []).map((c) => [c.id, c]));
+  const countyById = new Map((world.counties || []).map((ct) => [ct.id, ct]));
+  const provById = new Map((world.provinces || []).map((p) => [p.id, p]));
+  const burgByHoldingId = new Map<string, (typeof world.burgs)[number]>();
+  for (const b of world.burgs || []) {
+    burgByHoldingId.set(`holding_${b.id}`, b);
+    burgByHoldingId.set(b.id, b);
+  }
+
+  const realmNeighborProvIds = new Map<string, Set<string>>();
+  for (const p of world.provinces || []) {
+    if (!p.realmId) continue;
+    let set = realmNeighborProvIds.get(p.realmId);
+    if (!set) {
+      set = new Set<string>();
+      realmNeighborProvIds.set(p.realmId, set);
+    }
+    for (const nid of p.neighbors || []) set.add(nid);
+  }
+
+  const holdingClaimCounts = new Map<string, number>();
+  for (const ch of world.characters || []) {
+    for (const cl of ch.claims || []) {
+      holdingClaimCounts.set(cl.holdingId, (holdingClaimCounts.get(cl.holdingId) || 0) + 1);
+    }
+  }
+
   for (const head of nobleHeads) {
     if (seenHouse.has(head.houseName)) continue;
     seenHouse.add(head.houseName);
@@ -1041,19 +1233,67 @@ export function seedBeginningHouseAncestralClaims(world: WorldState): void {
     const alreadyHasAncestral = head.claims.some((cl) => cl.isAncestral);
     if (alreadyHasAncestral) continue;
 
-    // Pick a historic/neighboring holding not currently owned by this house head
-    const foreignTarget = holdings.find((h) => {
-      if (h.ownerId === head.id) return false;
-      const owner = world.characters.find((x) => x.id === h.ownerId);
-      if (!owner || owner.houseName === head.houseName) return false;
-      return head.role === 'Monarch'
-        ? owner.realmId !== head.realmId
-        : owner.realmId === head.realmId || owner.realmId !== head.realmId;
-    });
+    const headSeatCounty = head.countyId ? countyById.get(head.countyId) : undefined;
+    const headSeatBurg =
+      burgByHoldingId.get(head.heldHoldingIds?.[0] || '') ||
+      (headSeatCounty?.capitalBurgId ? burgByHoldingId.get(headSeatCounty.capitalBurgId) : undefined);
+    const headNeighbors = head.realmId ? realmNeighborProvIds.get(head.realmId) : undefined;
+    const headProvNeighbors = new Set<string>(
+      head.provinceId ? provById.get(head.provinceId)?.neighbors || [] : []
+    );
 
-    const fallbackTarget = holdings.find((h) => h.ownerId !== head.id);
-    const target = foreignTarget || fallbackTarget;
-    if (!target) continue;
+    const candidates: Array<{ holding: (typeof holdings)[number]; score: number }> = [];
+    for (const h of holdings) {
+      if (h.ownerId === head.id) continue;
+      if (head.claims.some((cl) => cl.holdingId === h.id)) continue;
+      const owner = h.ownerId ? charById.get(h.ownerId) : undefined;
+      if (!owner || owner.houseName === head.houseName) continue;
+      if (head.role === 'Monarch' && owner.realmId === head.realmId) continue;
+
+      const existingClaims = holdingClaimCounts.get(h.id) || 0;
+      if (existingClaims >= 2) continue;
+
+      const tgtCounty = countyById.get(h.provinceId);
+      const tgtBurg = burgByHoldingId.get(h.id);
+      const sameDuchy = Boolean(
+        headSeatCounty?.deJureDuchyId && tgtCounty?.deJureDuchyId === headSeatCounty.deJureDuchyId
+      );
+      const sameAncient = Boolean(
+        headSeatCounty?.ancientKingdomId && tgtCounty?.ancientKingdomId === headSeatCounty.ancientKingdomId
+      );
+      const isNeighboringProv = Boolean(
+        headProvNeighbors.has(h.provinceId) || headNeighbors?.has(h.provinceId)
+      );
+      const dist =
+        headSeatBurg && tgtBurg
+          ? Math.hypot(headSeatBurg.x - tgtBurg.x, headSeatBurg.y - tgtBurg.y)
+          : Infinity;
+      const sameContinent =
+        (headSeatCounty as any)?.continentId === undefined ||
+        (tgtCounty as any)?.continentId === undefined ||
+        (headSeatCounty as any).continentId === (tgtCounty as any).continentId;
+
+      if (!sameDuchy && !sameAncient && !isNeighboringProv && !(sameContinent && dist <= 240)) {
+        continue;
+      }
+
+      let score = 0;
+      if (existingClaims === 0) score += 60;
+      if (sameDuchy) score += 45;
+      if (isNeighboringProv) score += 35;
+      if (sameAncient) score += 20;
+      if (Number.isFinite(dist)) score += Math.max(0, Math.round(25 - dist * 0.08));
+      // Deterministic diversity offset per house so houses don't converge on the exact same county
+      const tieKey = `${head.houseName}:${h.id}`;
+      let hash = 0;
+      for (let ti = 0; ti < tieKey.length; ti++) hash = (hash * 31 + tieKey.charCodeAt(ti)) | 0;
+      score += (Math.abs(hash) % 17) - 8;
+      candidates.push({ holding: h, score });
+    }
+
+    if (candidates.length === 0) continue;
+    candidates.sort((a, b) => b.score - a.score);
+    const target = candidates[0].holding;
 
     const existing = head.claims.find((cl) => cl.holdingId === target.id);
     if (existing) {
@@ -1072,6 +1312,7 @@ export function seedBeginningHouseAncestralClaims(world: WorldState): void {
         originHouse: head.houseName,
         grantedYear: foundingYear - 40,
       });
+      holdingClaimCounts.set(target.id, (holdingClaimCounts.get(target.id) || 0) + 1);
     }
   }
 }

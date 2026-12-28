@@ -3,6 +3,7 @@ import { Realm, Character, Burg, County, WorldState, HistoricalEvent } from '../
 import { cloneWorldState } from '../utils/cloneWorldState';
 import { HeraldryShield } from './HeraldryShield';
 import { RoyalCouncilAdvisor } from './RoyalCouncilAdvisor';
+import { isCouncilOffice } from '../engine/childhoodAndCouncilEngine';
 import {
   BookOpen,
   Feather,
@@ -205,9 +206,7 @@ export const CourtDossier: React.FC<CourtDossierProps> = React.memo(({
     return directAndDynasty;
   }, [world.characters, ruler, realm?.id]);
 
-  const councilMembers = useMemo(() => realmChars.filter((c) =>
-    ['Chancellor', 'Marshal', 'Steward', 'Spymaster', 'Court Chaplain'].includes(c.role)
-  ), [realmChars]);
+  const councilMembers = useMemo(() => realmChars.filter((c) => isCouncilOffice(c.role)), [realmChars]);
 
   const dignitaries = useMemo(() => realmChars.filter((c) =>
     ['Court Champion', 'Court Physician', 'Court Antiquarian', 'Grand Equerry', 'Royal Cupbearer', 'High Inquisitor', 'Court Jester'].includes(c.role)
@@ -943,29 +942,69 @@ export const CourtDossier: React.FC<CourtDossierProps> = React.memo(({
 
                   {subTab === 'banks' && economy && (
                     <div className="space-y-2">
-                      {economy.bankInstitutions.map((bank) => (
-                        <div key={bank.id} className="p-3 rounded-lg border border-white/[0.08] bg-stone-900/50 space-y-2">
-                          <div className="flex justify-between items-center">
-                            <span className="font-semibold text-stone-200">{bank.name}</span>
-                            <span className="text-amber-300 font-mono tabular-nums text-[11px]">{Math.round(bank.baseInterestRate * 100)}% rate</span>
+                      {economy.bankInstitutions.map((bank) => {
+                        const isFrozen = Boolean(bank.creditFreezeUntilYear && bank.creditFreezeUntilYear >= (world.currentYear || 1042));
+                        const isHostile = Boolean(bank.hostileRealmIds?.includes(realm.id));
+                        const canBorrow = bank.isSolvent && bank.treasury >= 150 && !isFrozen && !isHostile;
+                        const specLabel =
+                          bank.specialty === 'military_order' || bank.isMilitaryOrder
+                            ? 'Sacred Order'
+                            : bank.specialty === 'mining_consortium'
+                            ? 'Mining Syndicate'
+                            : bank.specialty === 'maritime_exchange'
+                            ? 'Maritime Exchange'
+                            : bank.specialty === 'merchant_bourse'
+                            ? 'Merchant Bourse'
+                            : bank.specialty === 'lombard_broker'
+                            ? 'Lombard Broker'
+                            : bank.specialty === 'regional_clearinghouse'
+                            ? 'Regional House'
+                            : 'Banking House';
+                        const liqPct = bank.liquidityRatio !== undefined ? Math.round(bank.liquidityRatio * 100) : null;
+
+                        return (
+                          <div key={bank.id} className="p-3 rounded-lg border border-white/[0.08] bg-stone-900/50 space-y-2">
+                            <div className="flex justify-between items-center gap-2">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="font-semibold text-stone-200 truncate">{bank.name}</span>
+                                <span className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-600/30 text-[9px] font-mono text-amber-300 shrink-0">
+                                  {specLabel}
+                                </span>
+                              </div>
+                              <span className="text-amber-300 font-mono tabular-nums text-[11px] shrink-0">
+                                {Math.round(bank.baseInterestRate * 100)}% rate{liqPct !== null ? ` · ${liqPct}% liq` : ''}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-stone-400">
+                              {bank.patricianName} ({bank.houseName}) · Reserves {Math.round(bank.treasury).toLocaleString()}g
+                            </div>
+                            <div className="flex gap-2">
+                              <button
+                                onClick={() => {
+                                  const updated = cloneWorldState(world);
+                                  const res = takeBankLoan(updated, bank.id, activeChar.id, 150);
+                                  if (res.success && res.loan) {
+                                    onUpdateWorld?.(updated);
+                                    setNotificationMsg(`Secured 150g loan from ${bank.name} at ${Math.round(res.loan.annualInterestRate * 100)}% annual interest.`);
+                                  } else {
+                                    setNotificationMsg(res.message);
+                                  }
+                                }}
+                                disabled={!canBorrow}
+                                className="flex-1 py-1.5 bg-amber-600 hover:bg-amber-500 disabled:bg-stone-800 disabled:text-stone-500 rounded-md text-[11px] font-semibold text-white cursor-pointer disabled:cursor-not-allowed"
+                              >
+                                {isHostile
+                                  ? 'Sanctioned Realm'
+                                  : isFrozen
+                                  ? `Frozen (${bank.creditFreezeUntilYear} AC)`
+                                  : bank.isSolvent && bank.treasury >= 150
+                                  ? 'Borrow 150g'
+                                  : 'Vault Exhausted'}
+                              </button>
+                            </div>
                           </div>
-                          <div className="flex gap-2">
-                            <button
-                              onClick={() => {
-                                const updated = cloneWorldState(world);
-                                const res = takeBankLoan(updated, bank.id, activeChar.id, 150);
-                                if (res.success && res.loan) {
-                                  onUpdateWorld?.(updated);
-                                  setNotificationMsg(`Secured 150g loan from ${bank.name} at ${Math.round(bank.baseInterestRate * 100)}% annual interest.`);
-                                }
-                              }}
-                              className="flex-1 py-1.5 bg-amber-600 hover:bg-amber-500 rounded-md text-[11px] font-semibold text-white cursor-pointer"
-                            >
-                              Borrow 150g
-                            </button>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
 
@@ -1018,7 +1057,22 @@ export const CourtDossier: React.FC<CourtDossierProps> = React.memo(({
                     <div className="p-3.5 glass-card rounded-xl space-y-2">
                       <div className="font-bold font-serif text-sm text-stone-100">{county.name}</div>
                       <div className="text-stone-400 text-[11px]">Development Index: <strong className="text-amber-300 font-mono">{county.development}/100</strong></div>
-                      {countyRuler && <div className="text-stone-300 text-[10px]">Ruler: <strong>{countyRuler.name}</strong></div>}
+                      {countyRuler && (
+                        <div className="text-stone-300 text-[10px]">
+                          Ruler:{' '}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setInspectedCharId(countyRuler.id);
+                              onSelectCharacter(countyRuler);
+                              setMasterDomain('court');
+                            }}
+                            className="font-bold text-amber-300 hover:text-amber-200 hover:underline cursor-pointer"
+                          >
+                            {countyRuler.name}
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -1066,6 +1120,10 @@ export const CourtDossier: React.FC<CourtDossierProps> = React.memo(({
                   isMonarch={activeChar.id === ruler.id}
                   onUpdateWorld={onUpdateWorld}
                   onOpenHeraldryStudio={onOpenHeraldryStudio}
+                  onOpenGovernanceDomain={(domain, sub) => {
+                    setMasterDomain(domain);
+                    setSubTab(sub);
+                  }}
                 />
               )}
             </div>
@@ -1104,6 +1162,7 @@ const CharacterDetailCard: React.FC<{
   isMonarch: boolean;
   onUpdateWorld?: (w: WorldState) => void;
   onOpenHeraldryStudio?: (target: { kind: 'realm' | 'county' | 'burg' | 'character' | 'house'; id: string; label: string }) => void;
+  onOpenGovernanceDomain?: (domain: MasterDomain, subTab: string) => void;
 }> = ({
   char,
   world,
@@ -1118,6 +1177,7 @@ const CharacterDetailCard: React.FC<{
   isMonarch,
   onUpdateWorld,
   onOpenHeraldryStudio,
+  onOpenGovernanceDomain,
 }) => {
   const isBuilderMode = world.appMode === 'builder';
   const [isEditingIdentity, setIsEditingIdentity] = useState(false);
@@ -1313,7 +1373,7 @@ const CharacterDetailCard: React.FC<{
                 ) : (
                   <span className="text-stone-300">{formatHouseDisplayName(char.houseName, char.isNobleHouse)}</span>
                 )}{' '}
-                · Age <span className="font-mono tabular-nums">{char.age}</span> · Gravitas <strong className="text-amber-200 font-mono tabular-nums">{gravitas}</strong>
+                · {char.gender === 'female' ? 'Female' : 'Male'} · Age <span className="font-mono tabular-nums">{char.age}</span> · Gravitas <strong className="text-amber-200 font-mono tabular-nums">{gravitas}</strong>
                 {opinionOfMonarch !== null && (
                   <span className="font-mono tabular-nums"> · Opinion {opinionOfMonarch >= 0 ? `+${opinionOfMonarch}` : opinionOfMonarch}</span>
                 )}
@@ -1323,10 +1383,11 @@ const CharacterDetailCard: React.FC<{
                 const inf = computeCharacterInfluence(char, world);
                 const stMech = getStatusTraitMechanics(char.statusTrait);
                 const arch = getArchetypeBehavioralProfile(char.aiArchetype);
+                const fmtS = (v: number, s = '') => `${v >= 0 ? '+' : ''}${v}${s}`;
                 return (
                   <div className="text-[10px] text-stone-300/90 mt-0.5 space-y-0.5">
-                    <div className="font-mono tabular-nums text-sky-300/90 truncate" title={`${pRank.summary} | ${inf.summary}`}>
-                      Prestige: {pRank.rank} ({Math.round(char.prestige ?? 0)}) · Influence: {inf.score}/100 ({inf.rank} · {inf.councilVoteWeight}× Vote)
+                    <div className="font-mono tabular-nums truncate" title={`${pRank.summary} | ${inf.summary}`}>
+                      <span className={pRank.tierAccentClass}>{pRank.rank}</span> ({Math.round(char.prestige ?? 0)}) · Levies {fmtS(pRank.levySizeBonusPct, '%')} · Loyalty {fmtS(pRank.vassalLoyaltyBonus)} · Influence {inf.score}/100 ({inf.councilVoteWeight}× Vote)
                     </div>
                     <div className="text-stone-400 truncate" title={stMech.traitName ? `${stMech.mechanicsSummary} · ${arch.mechanicsSummary}` : arch.mechanicsSummary}>
                       {stMech.traitName ? `${stMech.traitName}: ${stMech.mechanicsSummary}` : `${arch.archetype}: ${arch.mechanicsSummary}`}
@@ -1370,6 +1431,87 @@ const CharacterDetailCard: React.FC<{
           <div className="font-bold text-stone-200 text-xs">{stats.learning}</div>
         </div>
       </div>
+
+      {/* Governance, Council & Legislative Links */}
+      {(() => {
+        const cRealm = world.realms.find((r) => r.id === char.realmId);
+        const isCouncilor = isCouncilOffice(char.role);
+        const charRegent = char.regentId ? world.characters.find((c) => c.id === char.regentId) : undefined;
+        const wards = world.characters.filter((c) => c.isAlive !== false && c.regentId === char.id);
+        const charVotes = (world.pendingBills || []).filter(
+          (b) => b.proposerId === char.id || b.votes.some((v) => v.voterId === char.id)
+        );
+        if (!cRealm && !isCouncilor && !charRegent && wards.length === 0 && charVotes.length === 0) return null;
+        return (
+          <div className="p-2.5 rounded-md bg-stone-950/55 border border-white/[0.07] space-y-1.5 text-[10px]">
+            <div className="flex items-center justify-between">
+              <span className="uppercase font-semibold tracking-wider text-amber-400/90 flex items-center gap-1">
+                <Landmark className="w-3 h-3" />
+                <span>Council &amp; Governance</span>
+              </span>
+              {onOpenGovernanceDomain && (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onOpenGovernanceDomain('court', 'council')}
+                    className="text-amber-300 hover:underline cursor-pointer"
+                  >
+                    Council
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenGovernanceDomain('laws', 'laws')}
+                    className="text-sky-300 hover:underline cursor-pointer"
+                  >
+                    Laws &amp; Bills
+                  </button>
+                </div>
+              )}
+            </div>
+            {isCouncilor && (
+              <div className="text-stone-200">
+                Holds Council Seat: <strong className="text-amber-200">{formatCharacterRoleLabel(char, world)}</strong>
+              </div>
+            )}
+            {charRegent && (
+              <div className="text-stone-300">
+                Regent:{' '}
+                <button
+                  type="button"
+                  onClick={() => onSelectCharacter(charRegent)}
+                  className="text-amber-300 hover:underline font-semibold cursor-pointer"
+                >
+                  {charRegent.name}
+                </button>
+              </div>
+            )}
+            {wards.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1 text-stone-300">
+                <span>Regent for:</span>
+                {wards.map((w) => (
+                  <button
+                    key={w.id}
+                    type="button"
+                    onClick={() => onSelectCharacter(w)}
+                    className="text-amber-300 hover:underline font-semibold cursor-pointer"
+                  >
+                    {w.name}
+                  </button>
+                ))}
+              </div>
+            )}
+            {charVotes.length > 0 && onOpenGovernanceDomain && (
+              <button
+                type="button"
+                onClick={() => onOpenGovernanceDomain('laws', 'laws')}
+                className="text-sky-300 hover:underline cursor-pointer block"
+              >
+                Active on {charVotes.length} Council Bill{charVotes.length === 1 ? '' : 's'} →
+              </button>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Synchronized V17 Traits, Passions, Grudges & Memories */}
       {(() => {
@@ -1541,7 +1683,7 @@ const CharacterListItem: React.FC<{ char: Character; world: WorldState; isSelect
         <div className="text-[10px] text-amber-400/80 truncate">{formatCharacterRoleLabel(char, world)}</div>
       </div>
     </div>
-    <span className="text-[11px] text-stone-400 font-mono tabular-nums">Age {char.age}</span>
+    <span className="text-[11px] text-stone-400 font-mono tabular-nums shrink-0">{char.gender === 'female' ? 'F' : 'M'} · Age {char.age}</span>
   </div>
 );
 

@@ -344,13 +344,78 @@ export const SCALE_BRUSH = 'Scale.png';
 
 const imageCache = new Map<string, HTMLImageElement>();
 const failedImages = new Set<string>(); // Tracks 404s so we don't spam requests
+const pendingBrushQueue: string[] = [];
+const queuedBrushPaths = new Set<string>();
+let activeBrushLoads = 0;
+const MAX_CONCURRENT_BRUSH_LOADS = 1;
+const BRUSH_DISPATCH_INTERVAL_MS = 500;
+const MAX_CONSECUTIVE_BRUSH_ERRORS = 3;
+const CIRCUIT_BREAKER_COOLDOWN_MS = 15_000;
+const MAX_CIRCUIT_BREAKER_TRIPS = 2;
+let consecutiveBrushErrors = 0;
+let circuitBreakerTrips = 0;
+let brushCircuitPausedUntil = 0;
+let pumpTimer: ReturnType<typeof setTimeout> | null = null;
+let lastBrushDispatchAt = 0;
 let isAtlasReady = false;
 let loadedBrushesCount = 0;
 const loadListeners: (() => void)[] = [];
 
+type BundleLoadState = 'idle' | 'loading' | 'loaded' | 'failed';
+let bundleState: BundleLoadState = 'idle';
+
+function canUseBrushBundle(): boolean {
+  if (typeof window === 'undefined' || typeof fetch === 'undefined') return false;
+  const protocol = window.location?.protocol || '';
+  if (protocol === 'file:' || protocol === 'app:') return false;
+  return true;
+}
+
+function ensureBrushBundleLoaded(): void {
+  if (bundleState !== 'idle' || !canUseBrushBundle()) return;
+  bundleState = 'loading';
+  void fetch('/api/atlas-brushes-bundle', { credentials: 'same-origin' })
+    .then((resp) => {
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      return resp.json() as Promise<Record<string, string>>;
+    })
+    .then((map) => {
+      const entries = Object.entries(map || {});
+      if (entries.length === 0) {
+        bundleState = 'failed';
+        schedulePump(BRUSH_DISPATCH_INTERVAL_MS);
+        return;
+      }
+      for (const [key, dataUrl] of entries) {
+        const fullPath = resolveBrushUrl(key);
+        if (imageCache.has(fullPath) || !dataUrl) continue;
+        const img = new Image();
+        img.decoding = 'async';
+        img.onload = () => {
+          loadedBrushesCount++;
+          notifyLoaded();
+        };
+        img.onerror = () => {
+          failedImages.add(fullPath);
+          imageCache.delete(fullPath);
+        };
+        img.src = dataUrl;
+        imageCache.set(fullPath, img);
+      }
+      bundleState = 'loaded';
+      pendingBrushQueue.length = 0;
+      queuedBrushPaths.clear();
+    })
+    .catch(() => {
+      bundleState = 'failed';
+      schedulePump(BRUSH_DISPATCH_INTERVAL_MS);
+    });
+}
+
 let loadTriggerTimeout: ReturnType<typeof setTimeout> | null = null;
 function notifyLoaded() {
   if (loadTriggerTimeout) return;
+  // Batch notifications so the static canvas re-rasterizes rarely during loading
   loadTriggerTimeout = setTimeout(() => {
     loadTriggerTimeout = null;
     isAtlasReady = true;
@@ -361,7 +426,89 @@ function notifyLoaded() {
         console.error('Atlas listener error:', err);
       }
     }
-  }, 25);
+  }, 350);
+}
+
+function schedulePump(delayMs: number): void {
+  if (pumpTimer || pendingBrushQueue.length === 0) return;
+  if (bundleState === 'loading') return;
+  pumpTimer = setTimeout(() => {
+    pumpTimer = null;
+    pumpBrushQueue();
+  }, Math.max(0, delayMs));
+}
+
+function pumpBrushQueue(): void {
+  if (typeof Image === 'undefined') return;
+  if (pendingBrushQueue.length === 0) return;
+  if (bundleState === 'loading' || bundleState === 'loaded') return;
+
+  // Halt further requests if the preview proxy repeatedly rate-limited us
+  if (circuitBreakerTrips >= MAX_CIRCUIT_BREAKER_TRIPS) {
+    pendingBrushQueue.length = 0;
+    queuedBrushPaths.clear();
+    return;
+  }
+
+  const now = Date.now();
+  if (now < brushCircuitPausedUntil) {
+    schedulePump(brushCircuitPausedUntil - now);
+    return;
+  }
+
+  if (activeBrushLoads >= MAX_CONCURRENT_BRUSH_LOADS) {
+    return;
+  }
+
+  const elapsed = now - lastBrushDispatchAt;
+  if (elapsed < BRUSH_DISPATCH_INTERVAL_MS) {
+    schedulePump(BRUSH_DISPATCH_INTERVAL_MS - elapsed);
+    return;
+  }
+
+  while (pendingBrushQueue.length > 0) {
+    const fullPath = pendingBrushQueue.shift()!;
+    queuedBrushPaths.delete(fullPath);
+    if (failedImages.has(fullPath) || imageCache.has(fullPath)) continue;
+
+    lastBrushDispatchAt = Date.now();
+    activeBrushLoads++;
+    const img = new Image();
+    img.decoding = 'async';
+    img.onload = () => {
+      activeBrushLoads = Math.max(0, activeBrushLoads - 1);
+      consecutiveBrushErrors = 0;
+      loadedBrushesCount++;
+      notifyLoaded();
+      schedulePump(BRUSH_DISPATCH_INTERVAL_MS);
+    };
+    img.onerror = () => {
+      activeBrushLoads = Math.max(0, activeBrushLoads - 1);
+      failedImages.add(fullPath);
+      imageCache.delete(fullPath);
+      consecutiveBrushErrors++;
+      if (consecutiveBrushErrors >= MAX_CONSECUTIVE_BRUSH_ERRORS) {
+        consecutiveBrushErrors = 0;
+        circuitBreakerTrips++;
+        if (circuitBreakerTrips >= MAX_CIRCUIT_BREAKER_TRIPS) {
+          pendingBrushQueue.length = 0;
+          queuedBrushPaths.clear();
+          return;
+        }
+        brushCircuitPausedUntil = Date.now() + CIRCUIT_BREAKER_COOLDOWN_MS;
+        schedulePump(CIRCUIT_BREAKER_COOLDOWN_MS);
+        return;
+      }
+      schedulePump(BRUSH_DISPATCH_INTERVAL_MS * 2);
+    };
+    img.src = encodeURI(fullPath);
+    imageCache.set(fullPath, img);
+    break;
+  }
+
+  if (activeBrushLoads < MAX_CONCURRENT_BRUSH_LOADS && pendingBrushQueue.length > 0) {
+    schedulePump(BRUSH_DISPATCH_INTERVAL_MS);
+  }
 }
 
 export function isReliefAtlasReady(): boolean {
@@ -384,20 +531,27 @@ export function getBrushImage(filename: string): HTMLImageElement | null {
     return null;
   }
 
-  // Initiate async fetch with clean relative path (no crossOrigin to avoid CORS blocks on runner domain)
-  if (typeof Image !== 'undefined') {
-    const img = new Image();
-    img.onload = () => {
-      loadedBrushesCount++;
-      notifyLoaded();
-    };
-    img.onerror = () => {
-      console.warn('Failed to load brush image:', fullPath);
-      failedImages.add(fullPath);
-      imageCache.delete(fullPath);
-    };
-    img.src = encodeURI(fullPath);
-    imageCache.set(fullPath, img);
+  // On web preview, fetch all built-in brushes in ONE cached gzipped bundle request
+  // instead of firing 217 individual PNG requests through the rate-limited proxy.
+  if (canUseBrushBundle() && !/^(data:|blob:|https?:|file:)/i.test(filename)) {
+    if (bundleState === 'idle') {
+      ensureBrushBundleLoaded();
+      return null;
+    }
+    if (bundleState === 'loading' || bundleState === 'loaded') {
+      return null;
+    }
+  }
+
+  if (circuitBreakerTrips >= MAX_CIRCUIT_BREAKER_TRIPS) {
+    return null;
+  }
+
+  // Enqueue through the paced, circuit-broken fallback loader
+  if (typeof Image !== 'undefined' && !queuedBrushPaths.has(fullPath)) {
+    queuedBrushPaths.add(fullPath);
+    pendingBrushQueue.push(fullPath);
+    schedulePump(BRUSH_DISPATCH_INTERVAL_MS);
   }
   return null;
 }
@@ -418,7 +572,7 @@ export function onAtlasLoaded(callback: () => void): () => void {
   };
 }
 
-// Preload the complete brush catalog immediately on startup
+// Explicit preloader (now concurrency-limited; brushes normally load lazily on demand)
 export function preloadAllAtlasBrushes(): void {
   if (typeof Image === 'undefined') return;
 

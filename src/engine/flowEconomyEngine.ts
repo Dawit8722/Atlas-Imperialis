@@ -15,6 +15,9 @@ import {
 } from './economyEngine';
 import { generateUniqueId } from './v17GrandStrategyEngine';
 import { getArmyPositionAtProgress } from './armyPathfinding';
+import { computeSettlementEconomicProfile } from './settlementDevelopmentEngine';
+import { ReligionEngine } from './religion/religionEngine';
+import { worldRand } from './proceduralDepthCore';
 
 // Zero-leak caches for O(1) per-frame lookups
 const routeLengthCache = new WeakMap<TradeRoute, number>();
@@ -120,7 +123,7 @@ static deliverCaravanArrival(w: WorldState, c: TraderCaravan): void {
       }
 
       const destCash = Math.max(0, destMarket.treasury ?? destBurg?.treasury ?? 0);
-      const settledGold = Math.min(destCash, Math.max(0, tradeValue));
+      const settledGold = Math.min(Math.round(destCash * 0.35 * 10) / 10, Math.max(0, tradeValue));
 
       if (settledGold > 0) {
         const tariffRate = destMarket.tariffRate || 0.05;
@@ -163,12 +166,17 @@ static deliverCaravanArrival(w: WorldState, c: TraderCaravan): void {
     if (!w.burgs || w.burgs.length === 0) return;
 
     const caravanList = targetCaravans || w.tradeNetwork.caravans;
-    const GLOBAL_CAP = 65;
+    const GLOBAL_CAP = 85;
     if (caravanList.length >= GLOBAL_CAP) return;
 
     const economy = ensureEconomy(w);
     const burgMap = getBurgMap(w.burgs);
     const lockedSet = new Set(w.lockedDownProvinces || []);
+    const blockadedPorts = new Set<string>();
+    for (const war of w.activeWars || []) {
+      for (const bid of war.blockadedBurgIds || []) blockadedPorts.add(bid);
+    }
+    const curMonth = (w.currentYear || 1042) * 12 + (w.month || 1);
     const routes = w.tradeNetwork.routes;
     const now = Date.now();
 
@@ -226,8 +234,14 @@ static deliverCaravanArrival(w: WorldState, c: TraderCaravan): void {
         // ~45% of candidate checks specifically sample routes touching Capitals / Cities so traffic flows both ways
         const pickHub = capitalOrHubRoutes.length > 0 && t < Math.floor(candidateTrials * 0.45);
         const pool = pickHub ? capitalOrHubRoutes : routes;
-        const route = pool[Math.floor(Math.random() * pool.length)];
+        const route =
+          pool[
+            Math.floor(
+              worldRand(w, 'flow_spawn', `a:${attempt}:t:${t}`, caravanList.length) * pool.length
+            )
+          ];
         if (!route || !route.pathPoints || route.pathPoints.length < 2) continue;
+        if ((route.blockedMonthsRemaining || 0) > 0) continue;
 
         // Prevent a newly arrived ship/caravan from immediately bouncing back on the exact same route
         if (excludeRouteIds?.has(route.id)) continue;
@@ -235,8 +249,20 @@ static deliverCaravanArrival(w: WorldState, c: TraderCaravan): void {
         if (lastArrivalAt !== undefined && now - lastArrivalAt < 4500) continue;
 
         // Balance maritime vs overland traffic when one side already met target
-        if (route.isMaritime && !needMaritime && needOverland && Math.random() < 0.78) continue;
-        if (!route.isMaritime && !needOverland && needMaritime && Math.random() < 0.78) continue;
+        if (
+          route.isMaritime &&
+          !needMaritime &&
+          needOverland &&
+          worldRand(w, 'flow_spawn', route.id, `mar:${attempt}:${t}`) < 0.78
+        )
+          continue;
+        if (
+          !route.isMaritime &&
+          !needOverland &&
+          needMaritime &&
+          worldRand(w, 'flow_spawn', route.id, `ovl:${attempt}:${t}`) < 0.78
+        )
+          continue;
 
         // Prevent crowding a single route or stacking departures at origin
         let onRoute = 0;
@@ -257,6 +283,7 @@ static deliverCaravanArrival(w: WorldState, c: TraderCaravan): void {
         const fromBurg = burgMap.get(route.fromBurgId);
         const toBurg = burgMap.get(route.toBurgId);
         if (!fromBurg || !toBurg) continue;
+        if (route.isMaritime && (blockadedPorts.has(fromBurg.id) || blockadedPorts.has(toBurg.id))) continue;
 
         // Condition: Neither connected settlement's province may be under plague lockdown
         if (
@@ -298,8 +325,12 @@ static deliverCaravanArrival(w: WorldState, c: TraderCaravan): void {
                 realmB?.enemyRealmIds?.includes(fromBurg.stateId)
             ));
 
-        // Enemy embargoes, formal trade embargoes & active wars severely curtail cross-border merchant traffic
-        if (isEnemy && Math.random() < (isAtWar ? 0.92 : isEmbargoed ? 0.88 : 0.78)) {
+        // Enemy embargoes, formal trade embargoes & active wars curtail cross-border merchant traffic without totally freezing neutral supply
+        if (
+          isEnemy &&
+          worldRand(w, 'flow_spawn', route.id, `enemy:${attempt}:${t}`) <
+            (isAtWar ? 0.85 : isEmbargoed ? 0.60 : 0.55)
+        ) {
           continue;
         }
 
@@ -357,8 +388,17 @@ static deliverCaravanArrival(w: WorldState, c: TraderCaravan): void {
             ])
           );
 
+          const originProf = computeSettlementEconomicProfile(originBurg);
+          const destProf = computeSettlementEconomicProfile(destBurg);
+          const corridorTradeMult = Math.max(
+            0.55,
+            Math.min(1.85, Math.sqrt(originProf.tradeVolumeMult * destProf.tradeVolumeMult))
+          );
+
+          const destRel = ReligionEngine.getCompiledReligion(w, destBurg.religionId || destBurg.stateId);
           for (const comm of candidateGoods) {
             if (!COMMODITIES[comm]) continue;
+            if (destRel?.tabooGoods?.includes(comm)) continue;
             const oMarket = originMarket.markets[comm];
             const dMarket = destMarket.markets[comm];
             if (!oMarket || !dMarket) continue;
@@ -373,13 +413,16 @@ static deliverCaravanArrival(w: WorldState, c: TraderCaravan): void {
               ? (destMarket.tariffRate || 0.05) + 0.35
               : destMarket.tariffRate || 0.05;
             const tariffFriction = 1.0 + effectiveTariff;
-            const transportCost = COMMODITIES[comm].basePrice * (route.isMaritime ? 0.05 : 0.12);
+            const infraTransportEff = Math.max(0.72, Math.min(1.35, 1 / Math.sqrt(corridorTradeMult)));
+            const transportCost =
+              COMMODITIES[comm].basePrice * (route.isMaritime ? 0.05 : 0.12) * infraTransportEff;
             const breakEvenPrice = oMarket.currentPrice * tariffFriction + transportCost;
             const profitPerUnit = dMarket.currentPrice - breakEvenPrice;
 
             if (profitPerUnit > 0) {
               const meta = COMMODITIES[comm];
-              const caravanCap = Math.max(4, Math.round(50 / Math.max(0.2, meta.transportWeight)));
+              const baseCaravanCap = Math.max(4, Math.round(50 / Math.max(0.2, meta.transportWeight)));
+              const caravanCap = Math.max(3, Math.round(baseCaravanCap * corridorTradeMult));
               const rawMoved = Math.min(caravanCap, originStock * 0.25);
               const cargoUnits = Math.max(
                 1,
@@ -387,7 +430,7 @@ static deliverCaravanArrival(w: WorldState, c: TraderCaravan): void {
               );
 
               if (cargoUnits >= 1 && originStock >= cargoUnits) {
-                let score = profitPerUnit * cargoUnits;
+                let score = profitPerUnit * cargoUnits * Math.min(1.45, corridorTradeMult);
                 if (isAllied) score *= 1.38;
                 else if (isEnemy) score *= 0.48;
                 // Balance inbound and outbound traffic for capitals & major cities
@@ -431,6 +474,15 @@ static deliverCaravanArrival(w: WorldState, c: TraderCaravan): void {
         ? route.pathPoints[route.pathPoints.length - 1]
         : route.pathPoints[0];
 
+      const hasCarvel = Boolean(
+        route.isMaritime &&
+          (originBurg.adoptedTechIds?.includes('carvel_rigged_hulls') || destBurg.adoptedTechIds?.includes('carvel_rigged_hulls'))
+      );
+      const hasClockwork = Boolean(
+        originBurg.adoptedTechIds?.includes('precision_clockwork') || destBurg.adoptedTechIds?.includes('precision_clockwork')
+      );
+      const techSpeedMult = (hasCarvel ? 1.2 : 1.0) * (hasClockwork ? 1.1 : 1.0);
+
       const caravan: TraderCaravan = {
         id: generateUniqueId('caravan'),
         routeId: route.id,
@@ -440,7 +492,7 @@ static deliverCaravanArrival(w: WorldState, c: TraderCaravan): void {
         toBurgName: destBurg.name,
         commodity: comm,
         progress: 0.0,
-        speed: route.isMaritime ? 0.08 : 0.055,
+        speed: (route.isMaritime ? 0.08 : 0.055) * techSpeedMult,
         isMaritime: route.isMaritime,
         heraldryColor: originBurg.isCapital ? '#dc2626' : route.isMaritime ? '#0284c7' : '#d97706',
         direction,
@@ -553,10 +605,24 @@ static deliverCaravanArrival(w: WorldState, c: TraderCaravan): void {
         ? new Map((w.characters || []).map((ch) => [ch.id, ch]))
         : undefined);
 
+    const curMonth = (w.currentYear || 1042) * 12 + (w.month || 1);
+    const blockadedPorts = new Set<string>();
+    for (const war of w.activeWars || []) {
+      for (const bid of war.blockadedBurgIds || []) blockadedPorts.add(bid);
+    }
+
     for (let i = w.tradeNetwork.caravans.length - 1; i >= 0; i--) {
       const c = w.tradeNetwork.caravans[i];
       const route = routeMap.get(c.routeId);
       if (!route || !route.pathPoints || route.pathPoints.length < 2) {
+        w.tradeNetwork.caravans.splice(i, 1);
+        continue;
+      }
+      if ((route.blockedMonthsRemaining || 0) > 0) {
+        w.tradeNetwork.caravans.splice(i, 1);
+        continue;
+      }
+      if (c.isMaritime && ((c.toBurgId && blockadedPorts.has(c.toBurgId)) || (c.fromBurgId && blockadedPorts.has(c.fromBurgId)))) {
         w.tradeNetwork.caravans.splice(i, 1);
         continue;
       }
@@ -570,17 +636,38 @@ static deliverCaravanArrival(w: WorldState, c: TraderCaravan): void {
       }
 
       // ----------------------------------------------------------------------
-      // HAZARD 1: WARZONE AMBUSH & CARAVAN PLUNDERING
+      // HAZARD 1: WARZONE AMBUSH & CARAVAN PLUNDERING (Hostile Armies Only, Max 1/Army/Tick)
       // ----------------------------------------------------------------------
-      // Only overland caravans near marching armies face ambush
+      const originBurg = w.burgs?.find((b) => b.id === c.fromBurgId);
+      const destBurg = w.burgs?.find((b) => b.id === c.toBurgId);
       if (!c.isLooted && !c.isMaritime && w.armies && w.armies.length > 0) {
         for (const army of w.armies) {
+          if (army.isReturning || army.isGarrison || (army as any)._lootedThisTick) continue;
+          const armyRealmId = army.realmId;
+          const isHostileToRoute = Boolean(
+            armyRealmId &&
+              (w.activeWars || []).some((war) => {
+                const atkSide = new Set([war.attackerRealmId, ...(war.attackerAlliedRealmIds || [])]);
+                const defSide = new Set([war.defenderRealmId, ...(war.defenderAlliedRealmIds || [])]);
+                const armyOnAtk = atkSide.has(armyRealmId);
+                const armyOnDef = defSide.has(armyRealmId);
+                if (!armyOnAtk && !armyOnDef) return false;
+                const enemySet = armyOnAtk ? defSide : atkSide;
+                return (
+                  (originBurg?.stateId && enemySet.has(originBurg.stateId)) ||
+                  (destBurg?.stateId && enemySet.has(destBurg.stateId))
+                );
+              })
+          );
+          if (!isHostileToRoute) continue;
+
           const armyPos = getArmyPositionAtProgress(army);
           const dist = Math.hypot((c.currentX || 0) - armyPos.x, (c.currentY || 0) - armyPos.y);
 
-          // Within interception radius (40 map units)
-          if (dist < 40 && Math.random() < 0.22) {
+          // Within interception radius (36 map units, throttled to prevent wiping all trade)
+          if (dist < 36 && worldRand(w, 'flow_raid', c.id, army.id) < 0.08) {
             c.isLooted = true;
+            (army as any)._lootedThisTick = true;
             if (w.economy) {
               w.economy.lootedCaravansCount = (w.economy.lootedCaravansCount || 0) + 1;
             }
@@ -590,14 +677,19 @@ static deliverCaravanArrival(w: WorldState, c: TraderCaravan): void {
                 charById.get(army.attackerId)
               : w.characters?.find((ch) => ch.id === army.commanderId || ch.id === army.attackerId);
             const booty = Math.round((c.cargoValue || 50) * 0.75);
+            const armyRealm = armyRealmId ? w.realms?.find((r) => r.id === armyRealmId) : undefined;
 
-            if (commander) {
-              commander.treasury = (commander.treasury || 0) + booty;
+            if (armyRealm && commander && armyRealm.rulerId === commander.id && armyRealm.treasury !== undefined) {
+              armyRealm.treasury = Math.round((armyRealm.treasury + booty) * 10) / 10;
+              recordRealmBudgetExtra(armyRealm, w, 'plunderAndIndemnityIncome', booty);
+              commander.dread = Math.min(100, (commander.dread || 0) + 3);
+            } else if (commander) {
+              commander.treasury = Math.round(((commander.treasury || 0) + booty) * 10) / 10;
               commander.dread = Math.min(100, (commander.dread || 0) + 3);
             }
 
             if (!w.history) w.history = [];
-            w.history.unshift({
+            w.history.push({
               id: generateUniqueId('hist_looted_caravan'),
               year: w.currentYear,
               title: `Trade Caravan Plundered!`,
@@ -620,9 +712,10 @@ static deliverCaravanArrival(w: WorldState, c: TraderCaravan): void {
       // ARRIVAL AT DESTINATION: DELIVER GOODS & DISAPPEAR
       // ----------------------------------------------------------------------
       if (skipProgressAdvance) {
-        // Settle proportional monthly trade throughput on live 1-year ticks without jumping visual positions
-        if (Math.random() < c.speed) {
+        // Settle proportional monthly trade throughput once and remove the caravan so it never double-delivers
+        if (worldRand(w, 'flow_arrive', c.id, i) < c.speed) {
           FlowEconomyEngine.deliverCaravanArrival(w, c);
+          w.tradeNetwork.caravans.splice(i, 1);
         }
       } else if (c.progress >= 1.0) {
         FlowEconomyEngine.deliverCaravanArrival(w, c);

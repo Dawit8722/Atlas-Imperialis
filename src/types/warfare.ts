@@ -73,7 +73,13 @@ export type BattleTacticKey =
   | 'caracole_and_skirmish'
   | 'ambush_skirmish'
   | 'wagenburg_tabor'
-  | 'fabian_attrition';
+  | 'fabian_attrition'
+  | 'pincer_envelopment'
+  | 'night_escalade_assault'
+  | 'shock_breakthrough'
+  | 'bastion_entrenchment'
+  | 'hold_the_bridge_anchor'
+  | 'defense_in_depth';
 
 export type BattleTactic =
   | 'Standard Line'
@@ -92,7 +98,15 @@ export type BattleTactic =
   | 'Caracole & Skirmish'
   | 'Ambush & Skirmish'
   | 'Wagenburg Tabor'
-  | 'Fabian Attrition';
+  | 'Fabian Attrition'
+  | 'Pincer Envelopment'
+  | 'Night Escalade Assault'
+  | 'Armored Shock Breakthrough'
+  | 'Bastion Entrenchment'
+  | 'Hold-the-Bridge Anchor'
+  | 'Defense in Depth & Counter-Strike';
+
+export type TacticPosture = 'offensive' | 'defensive' | 'balanced';
 
 export type FormationCategory = 'Infantry' | 'Cavalry' | 'Missile' | 'Asymmetric';
 
@@ -134,7 +148,9 @@ export interface FormationDoctrine {
   label: string;
   glyph: string;
   category: FormationCategory;
+  posture: TacticPosture;
   shortDesc: string;
+  tacticalExecutionProse?: string;
   prerequisiteLabel: string;
   favoredTerrains: BattleTerrainKey[];
   forbiddenTerrains: BattleTerrainKey[];
@@ -145,6 +161,9 @@ export interface FormationDoctrine {
   pursuitDiceMod: number;
   atkMult: number;
   defMult: number;
+  offensivePowerMod?: number;
+  defensiveAnchorMod?: number;
+  fortificationBonus?: number;
   casualtyDealtMod: number;
   casualtyTakenMod: number;
   retreatRetention: number;
@@ -154,6 +173,8 @@ export interface FormationDoctrine {
   immuneToCavalry?: boolean;
   immuneToHeadwind?: boolean;
   halvesRainPenalty?: boolean;
+  breachesEarthworks?: boolean;
+  entrenchedDefense?: boolean;
   minMartial?: number;
   minIntrigue?: number;
   minRatio?: {
@@ -253,12 +274,16 @@ export interface CommanderDuelReport {
 export interface BattleRoundReport {
   roundNumber: number;
   environment: BattlefieldEnvironment;
+  attackerPosture?: TacticPosture;
+  defenderPosture?: TacticPosture;
   attackerTotalDiceMod: number;
   defenderTotalDiceMod: number;
   skirmishPhaseSummary: string;
+  phase1Narrative?: string;
   attackerSkirmishLosses: number;
   defenderSkirmishLosses: number;
   shockRollSummary: string;
+  phase2Narrative?: string;
   shockAttackerRoll: [number, number];
   shockDefenderRoll: [number, number];
   shockAttackerTotal: number;
@@ -267,6 +292,11 @@ export interface BattleRoundReport {
   shockTierLabel: string;
   duelReport?: CommanderDuelReport;
   pursuitPhaseSummary: string;
+  phase3Narrative?: string;
+  turningPointSummary?: string;
+  tacticalNarrative?: string;
+  heroicDeeds?: string[];
+  strategicImpactNote?: string;
   attackerMoraleDelta: number;
   defenderMoraleDelta: number;
   attackerRetreatRetention: number;
@@ -348,6 +378,7 @@ export interface Army {
   awaitingShipFunds?: boolean;
   shipsChartered?: number;
   seaDistanceKm?: number;
+  lastNavalInterceptMonthAbs?: number;
 
   // Army Discipline & Wartime Conduct
   discipline?: number; // 0 to 100
@@ -367,6 +398,15 @@ export interface Army {
   splitReason?: string;
   stagedAtPortBurgId?: string;
   consolidationMonths?: number;
+
+  // Supply Corridors, Persistent Mercenaries & Naval Escorts
+  rationsMonths?: number;
+  hasSupplyCorridor?: boolean;
+  logisticsStrain?: number;
+  mercenaryCompanyId?: string;
+  isMercenary?: boolean;
+  isMutinous?: boolean;
+  navalEscortStrength?: number;
 }
 
 export interface WarPeaceTerms {
@@ -376,6 +416,8 @@ export interface WarPeaceTerms {
   cededCountyIds?: string[];
   reparationsGold: number;
   vassalizeLoser: boolean;
+  demandTribute?: boolean;
+  tributaryRatePct?: number;
   isWhitePeace?: boolean;
   totalDemandCost: number;
 }
@@ -413,6 +455,8 @@ export interface TacticalBattleReport {
   windDirection?: BattleWindDirection;
   frontageCap?: number;
   tacticalSummary?: string;
+  tacticalNarrative?: string;
+  turningPoint?: string;
   diceSwingPct?: number;
   civilianCasualties?: number;
   levyPopulationLoss?: number;
@@ -489,9 +533,12 @@ export interface WarBattleRecord {
   attackerCasualties: number;
   defenderCasualties: number;
   tacticalSummary: string;
+  tacticalNarrative?: string;
+  turningPoint?: string;
   duelSummary?: string;
   traitNotes?: string[];
   roundReport?: BattleRoundReport;
+  navalReport?: NavalBattleRoundReport;
   isNavalBattle?: boolean;
   isLastStand?: boolean;
   garrisonSallied?: boolean;
@@ -546,4 +593,61 @@ export interface ActiveWar {
   defenderWavesSpawned?: number;
   battleLog?: WarBattleRecord[];
   lastTacticByRealm?: Record<string, BattleTactic>;
+  warType?: 'claim' | 'subjugate' | 'tributary' | 'liberation' | 'deposition' | 'holy_league' | 'popular_revolt' | 'republic_charter';
+  attackerFactionName?: string;
+  causeEventId?: string;
+  blockadedBurgIds?: string[];
+  capturedLeaderSide?: 'attacker' | 'defender';
+}
+
+// ============================================================================
+// 6. PERSISTENT NAVIES, SHIP CLASSES & TACTICAL NAVAL BATTLES
+// ============================================================================
+
+export type ShipClass = 'galley' | 'cog' | 'carrack' | 'fireship';
+
+export type FleetStatus =
+  | 'docked'
+  | 'patrolling'
+  | 'blockading'
+  | 'escorting'
+  | 'engaged'
+  | 'repairing';
+
+export interface NavalFleet {
+  id: string;
+  name: string;
+  realmId: string;
+  commanderId?: string;
+  commanderName?: string;
+  homeBurgId: string;
+  x: number;
+  y: number;
+  ships: Record<ShipClass, number>;
+  totalShips: number;
+  morale: number; // 0 to 100
+  hullIntegrity: number; // 0 to 100
+  status: FleetStatus;
+  targetBurgId?: string;
+  targetX?: number;
+  targetY?: number;
+  warId?: string;
+  monthlyUpkeep: number;
+  battlesWon: number;
+  shipsSunk: number;
+  createdYear: number;
+}
+
+export interface NavalBattleRoundReport {
+  windAdvantage: 'attacker' | 'defender' | 'none';
+  weatherCondition: string;
+  openingVolleySummary: string;
+  boardingActionSummary: string;
+  decisiveTurnSummary: string;
+  shipsLostAttacker: number;
+  shipsLostDefender: number;
+  fireshipImpact?: string;
+  flagshipEvent?: string;
+  attackerComposition: string;
+  defenderComposition: string;
 }

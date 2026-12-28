@@ -54,33 +54,33 @@ function getClimateProfile(template: ClimateTemplate = 'Temperate Hearth'): Clim
     case 'Whole World':
       return {
         tempNorth: -0.12,
-        tempEquator: 0.98,
+        tempEquator: 0.96,
         tempSouth: -0.12,
         equatorNy: 0.50,
-        subtropicalDryBand: 0.88,
-        moistureBias: 1.08,
+        subtropicalDryBand: 0.80,
+        moistureBias: 1.15,
         planetaryWinds: true,
         snowlineOffset: 0.0,
       };
     case 'Northern Hemisphere':
       return {
         tempNorth: -0.10,
-        tempEquator: 0.96,
-        tempSouth: 0.94,
+        tempEquator: 0.95,
+        tempSouth: 0.93,
         equatorNy: 0.96,
-        subtropicalDryBand: 0.78,
-        moistureBias: 1.06,
+        subtropicalDryBand: 0.60,
+        moistureBias: 1.20,
         planetaryWinds: true,
         snowlineOffset: 0.0,
       };
     case 'Southern Hemisphere':
       return {
-        tempNorth: 0.94,
-        tempEquator: 0.96,
+        tempNorth: 0.93,
+        tempEquator: 0.95,
         tempSouth: -0.10,
         equatorNy: 0.04,
-        subtropicalDryBand: 0.78,
-        moistureBias: 1.06,
+        subtropicalDryBand: 0.60,
+        moistureBias: 1.20,
         planetaryWinds: true,
         snowlineOffset: 0.0,
       };
@@ -108,12 +108,12 @@ function getClimateProfile(template: ClimateTemplate = 'Temperate Hearth'): Clim
       };
     case 'Arid Steppe':
       return {
-        tempNorth: 0.36,
-        tempEquator: 0.94,
-        tempSouth: 0.76,
+        tempNorth: 0.28,
+        tempEquator: 0.86,
+        tempSouth: 0.66,
         equatorNy: 0.85,
-        subtropicalDryBand: 0.85,
-        moistureBias: 0.46,
+        subtropicalDryBand: 0.58,
+        moistureBias: 0.72,
         planetaryWinds: false,
         snowlineOffset: 0.08,
       };
@@ -131,10 +131,10 @@ function getClimateProfile(template: ClimateTemplate = 'Temperate Hearth'): Clim
     case 'Temperate Hearth':
     default:
       return {
-        tempNorth: 0.24,
-        tempEquator: 0.76,
-        tempSouth: 0.76,
-        equatorNy: 1.14,
+        tempNorth: 0.34,
+        tempEquator: 0.78,
+        tempSouth: 0.78,
+        equatorNy: 1.05,
         subtropicalDryBand: 0.22,
         moistureBias: 1.14,
         planetaryWinds: false,
@@ -228,7 +228,7 @@ export function runTerrainSimulation(
     const nx = r_x[r] / width;
     let baseTemp: number;
 
-    const poleCurve = climate.planetaryWinds ? 1.15 : 0.95;
+    const poleCurve = climate.planetaryWinds ? 0.68 : 0.74;
     if (ny <= climate.equatorNy) {
       const span = Math.max(0.05, climate.equatorNy);
       const t = Math.max(0, Math.min(1, ny / span));
@@ -242,9 +242,9 @@ export function runTerrainSimulation(
     // Subtle continental thermal noise
     const thermalNoise = (noise.fBm(nx * 3.4 + 2.1, ny * 3.4 + 6.7, 3) - 0.5) * 0.06;
     // Coastal maritime buffering moderates extreme temperatures slightly
-    const maritimeMod = isCoast[r] ? (0.44 - baseTemp) * 0.08 : 0;
-    // Altitude lapse rate (~6.5°C per km above sea level)
-    const lapse = Math.max(0, elevation[r] - params.seaLevel) * 0.68;
+    const maritimeMod = isCoast[r] ? (0.48 - baseTemp) * 0.08 : 0;
+    // Calibrated altitude lapse rate (~6.5°C per km above sea level)
+    const lapse = Math.max(0, elevation[r] - params.seaLevel) * 0.42;
 
     const tempVal = Math.max(0, Math.min(1, baseTemp + thermalNoise + maritimeMod - lapse));
     const tOverride = params.tempOverrides ? params.tempOverrides[r] : NaN;
@@ -287,18 +287,18 @@ export function runTerrainSimulation(
       // Entire map sits inside the humid tropical convergence zone
       cellLatWetness[r] = 1.28 - latFrac * 0.12;
     } else if (climateTemplate === 'Arid Steppe') {
-      cellLatWetness[r] = 0.68 - climate.subtropicalDryBand * Math.exp(-Math.pow((latFrac - 0.32) / 0.22, 2)) * 0.28;
+      cellLatWetness[r] = 0.78 - climate.subtropicalDryBand * Math.exp(-Math.pow((latFrac - 0.32) / 0.22, 2)) * 0.22;
     } else if (climateTemplate === 'Nordic Boreal' || climateTemplate === 'Glacial Age') {
       cellLatWetness[r] = 1.06 + Math.exp(-Math.pow((latFrac - 0.55) / 0.30, 2)) * 0.14;
     } else {
       // Latitude atmospheric moisture convergence (ITCZ rainforest -> Hadley desert belt -> Temperate storm track)
-      const itczPeak = Math.exp(-Math.pow(latFrac / 0.20, 2)) * 0.62;
+      const itczPeak = Math.exp(-Math.pow(latFrac / 0.25, 2)) * 0.74;
       const hadleyTrough =
         climate.subtropicalDryBand *
-        Math.exp(-Math.pow((latFrac - 0.27) / 0.11, 2)) *
-        0.72;
-      const stormTrack = Math.exp(-Math.pow((latFrac - 0.54) / 0.18, 2)) * 0.30;
-      cellLatWetness[r] = Math.max(0.24, Math.min(1.65, 0.98 + itczPeak - hadleyTrough + stormTrack));
+        Math.exp(-Math.pow((latFrac - 0.31) / 0.11, 2)) *
+        0.65;
+      const stormTrack = Math.exp(-Math.pow((latFrac - 0.54) / 0.19, 2)) * 0.32;
+      cellLatWetness[r] = Math.max(0.28, Math.min(1.68, 0.98 + itczPeak - hadleyTrough + stormTrack));
     }
   }
 
@@ -361,8 +361,8 @@ export function runTerrainSimulation(
       } else {
         const elevGain = Math.max(0, e - maxUpwindElev);
         const altitudeFactor = Math.max(0, e - params.seaLevel - 0.12);
-        const orographicCondense = elevGain * 4.2 + altitudeFactor * 0.44;
-        const baseCondense = 0.62 + Math.min(0.36, orographicCondense);
+        const orographicCondense = elevGain * 4.8 + altitudeFactor * 0.48;
+        const baseCondense = 0.48 + Math.min(0.48, orographicCondense);
 
         // Local storm/rainfall variation so plains & forests form organic patches
         const nx = r_x[r] / width;
@@ -375,18 +375,20 @@ export function runTerrainSimulation(
         );
         rainfall[r] = rain;
 
-        // Lowlands recycle most moisture; mountain ranges trigger heavy rain & moderate leeward rain shadows
+        // Lowlands recycle most moisture; major mountain ranges trigger orographic rain & leeward shadows
         const depletion =
-          elevGain > 0.025 || e > params.seaLevel + 0.26
-            ? 0.032 + rain * 0.18
-            : 0.008 + rain * 0.038;
+          elevGain > 0.028 || e > params.seaLevel + 0.28
+            ? 0.055 + rain * 0.16
+            : 0.010 + rain * 0.032;
         const moistureFloor =
           climateTemplate === 'Equatorial'
             ? 0.44
-            : climateTemplate === 'Temperate Hearth' || climateTemplate === 'Nordic Boreal'
+            : climateTemplate === 'Nordic Boreal'
             ? 0.28
-            : 0.12;
-        moisture[r] = Math.max(moistureFloor, Math.min(0.98, incoming * 0.988 - depletion));
+            : climateTemplate === 'Temperate Hearth'
+            ? 0.20
+            : 0.10;
+        moisture[r] = Math.max(moistureFloor, Math.min(0.98, incoming * 0.992 - depletion));
       }
     }
   }
@@ -781,6 +783,16 @@ export function runTerrainSimulation(
     }
   }
 
+  // Clear-sky aridity heating: dry warm lowlands heat up without cloud/evaporative cooling
+  for (let r = 0; r < numRegions; r++) {
+    if (elevation[r] < params.seaLevel || isLake[r]) continue;
+    if (params.tempOverrides && !Number.isNaN(params.tempOverrides[r])) continue;
+    if (rainfall[r] < 0.26 && temperature[r] > 0.42) {
+      const dryFrac = (0.26 - rainfall[r]) / 0.26;
+      temperature[r] = Math.min(1, temperature[r] + dryFrac * 0.075);
+    }
+  }
+
   // 5. Assign Whittaker Biomes & Direct Relief Asset Categories
   for (let r = 0; r < numRegions; r++) {
     const manualBiome = params.biomeOverrides?.[r];
@@ -790,14 +802,18 @@ export function runTerrainSimulation(
       temperature[r],
       rainfall[r],
       params.seaLevel,
-      isRiver[r]
+      isRiver[r],
+      climate.snowlineOffset,
+      isLake[r]
     );
-    if (elevation[r] >= params.seaLevel && manualBiome) {
+    if (elevation[r] >= params.seaLevel && !isLake[r] && manualBiome) {
       biome = manualBiome;
     }
     biomes[r] = biome;
 
-    if (elevation[r] >= params.seaLevel && manualRelief) {
+    if (isLake[r]) {
+      reliefType[r] = null;
+    } else if (elevation[r] >= params.seaLevel && manualRelief) {
       if (manualRelief === 'clear_all') {
         reliefType[r] = null;
       } else if (manualRelief === 'clear') {
@@ -957,13 +973,15 @@ function classifyWhittakerBiome(
   temp: number,
   rain: number,
   seaLevel: number,
-  isRiverCell = false
+  isRiverCell = false,
+  snowlineOffset = 0,
+  isLakeCell = false
 ): BiomeType {
   if (elev < seaLevel - 0.08) return 'Deep Ocean';
-  if (elev < seaLevel) return 'Shallow Sea';
+  if (elev < seaLevel || isLakeCell) return 'Shallow Sea';
 
   // High alpine peaks in cold air or extreme altitude -> Glacial Tundra
-  if (temp < 0.19 || elev > 0.82 || (elev > 0.70 && temp < 0.28)) {
+  if (temp < 0.19 || elev > 0.82 + snowlineOffset || (elev > 0.70 + snowlineOffset && temp < 0.28)) {
     return 'Glacial Tundra';
   }
   // Subarctic / Boreal zone
@@ -977,14 +995,14 @@ function classifyWhittakerBiome(
     if (rain >= 0.72 && elev < seaLevel + 0.13) return 'Misty Wetland';
     if (isRiverCell && rain >= 0.62 && elev < seaLevel + 0.09) return 'Misty Wetland';
     if (rain >= 0.34) return 'Temperate Forest';
-    if (rain >= 0.17) return 'Steppe Grassland';
-    return temp > 0.52 ? 'Arid Savanna' : 'Steppe Grassland';
+    if (rain >= 0.19) return 'Steppe Grassland';
+    return temp > 0.50 ? 'Arid Savanna' : 'Steppe Grassland';
   }
   // Subtropical / Tropical zone
-  if (rain >= 0.68 && elev < seaLevel + 0.10) return 'Misty Wetland';
-  if (rain >= 0.50) return 'Tropical Rainforest';
-  if (rain >= 0.36 && temp < 0.74) return 'Temperate Forest';
-  if (rain >= 0.19) return 'Arid Savanna';
+  if (rain >= 0.74 && elev < seaLevel + 0.10) return 'Misty Wetland';
+  if (rain >= 0.46) return 'Tropical Rainforest';
+  if (rain >= 0.35 && temp < 0.74) return 'Temperate Forest';
+  if (rain >= 0.24 || temp < 0.68) return 'Arid Savanna';
   return 'Scorched Desert';
 }
 

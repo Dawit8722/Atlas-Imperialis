@@ -3,13 +3,14 @@ import { createPortal } from 'react-dom';
 import { Character, WorldState } from '../types/world';
 import { HeraldryShield } from './HeraldryShield';
 import { computeCharacterStats } from '../engine/fantasyTables';
-import { rollDiceCheck, DiceRollResult } from '../engine/diceEngine';
+import { rollDiceCheck, getDiceCheckProbabilities, DiceRollResult } from '../engine/diceEngine';
 import {
   ChronicleEvent,
   EventOption,
   EventDiceCheck,
   generateChronicleEvent,
   evaluateOptionTraitAlignment,
+  computeChronicleOptionRollMode,
   canAffordEventOption,
   getCharacterAvailableGold,
 } from '../engine/chronicleEventsEngine';
@@ -210,6 +211,15 @@ export const ChronicleEventModal: React.FC<ChronicleEventModalProps> = ({
                         {face}
                       </div>
                     ))}
+                    {resolvedOutcome.roll.droppedRolls?.map((face, i) => (
+                      <div
+                        key={`drop_${i}`}
+                        title={resolvedOutcome.roll.rollMode === 'advantage' ? 'Dropped (Advantage)' : 'Dropped (Disadvantage)'}
+                        className="w-9 h-9 rounded-lg bg-stone-950 border border-stone-700/70 flex items-center justify-center text-sm font-mono tabular-nums text-stone-500 line-through opacity-75"
+                      >
+                        {face}
+                      </div>
+                    ))}
                   </div>
                   <div className="text-sm font-mono tabular-nums text-stone-300">
                     <span className="text-stone-400">
@@ -244,6 +254,14 @@ export const ChronicleEventModal: React.FC<ChronicleEventModalProps> = ({
                   const canChoose = alignment.isUnlocked && affordable;
                   const availGold = getCharacterAvailableGold(character, world);
                   const totalModifier = option.diceCheck.modifier + alignment.synergyBonus;
+                  const rollMode = computeChronicleOptionRollMode(alignment);
+                  const odds = getDiceCheckProbabilities({
+                    sides: 10,
+                    count: 2,
+                    modifier: totalModifier,
+                    dc: option.diceCheck.dc,
+                    rollMode,
+                  });
                   const modSign = totalModifier >= 0 ? `+${totalModifier}` : `${totalModifier}`;
                   const positiveTraits = Array.from(
                     new Set([...alignment.matchedSynergy, ...alignment.matchedRelief])
@@ -274,7 +292,8 @@ export const ChronicleEventModal: React.FC<ChronicleEventModalProps> = ({
                         <div className="flex items-center gap-1.5 shrink-0 font-sans flex-wrap">
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 bg-amber-950/80 border border-amber-600/60 rounded text-[10px] font-mono tabular-nums text-amber-300">
                             <Dices className="w-3 h-3" />
-                            2d10 {modSign} {option.diceCheck.statName} · DC {option.diceCheck.dc}
+                            2d10 {modSign} {option.diceCheck.statName} · DC {option.diceCheck.dc} · {Math.round(odds.successPct)}%
+                            {rollMode === 'advantage' ? ' · Adv' : rollMode === 'disadvantage' ? ' · Dis' : ''}
                           </span>
                           {option.requiredAnyTrait && option.requiredAnyTrait.length > 0 && (
                             <span
@@ -388,14 +407,26 @@ export const ChronicleEventModal: React.FC<ChronicleEventModalProps> = ({
                         alignment.synergyBonus > 0
                           ? `${opt.diceCheck.statName} + Trait`
                           : opt.diceCheck.statName;
+                      const rollMode = computeChronicleOptionRollMode(alignment);
                       const roll = rollDiceCheck({
                         sides: 10,
                         count: 2,
                         modifier: opt.diceCheck.modifier + alignment.synergyBonus,
                         statName: statLabel,
                         dc: opt.diceCheck.dc,
+                        rollMode,
                       });
+                      const prevTopId = world.history?.[0]?.id;
                       const res = opt.execute(character, world, roll);
+                      const topEntry = res.updatedWorld.history?.[0];
+                      if (topEntry && topEntry.id !== prevTopId) {
+                        topEntry.meta = {
+                          ...(topEntry.meta || {}),
+                          rollSummary: roll.summary,
+                          tier: roll.tier,
+                          houseName: topEntry.meta?.houseName || character.houseName,
+                        };
+                      }
                       setResolvedOutcome({
                         roll,
                         outcomeText: res.outcomeText,

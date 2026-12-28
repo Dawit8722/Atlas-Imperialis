@@ -1,6 +1,9 @@
 import React, { useState, useMemo } from 'react';
 import {
   WorldState,
+  Character,
+  Realm,
+  County,
   SuccessionLaw,
   GenderLaw,
   CrownAuthority,
@@ -22,6 +25,7 @@ import {
 import { cloneWorldState } from '../utils/cloneWorldState';
 import { getActiveOptionalPlugins } from '../engine/optionalModules/pluginHost';
 import { collectAllCharacterTraits } from '../engine/v17TraitDB';
+import { isCouncilOffice } from '../engine/childhoodAndCouncilEngine';
 import {
   Scale,
   CheckCircle2,
@@ -39,28 +43,45 @@ import {
 interface CouncilConsensusPanelProps {
   world: WorldState;
   proposerId?: string;
+  realmId?: string;
   onUpdateWorld: (w: WorldState) => void;
   onNotify: (msg: string) => void;
+  onSelectCharacter?: (char: Character) => void;
+  onSelectRealm?: (realm: Realm) => void;
+  onSelectCounty?: (county: County) => void;
 }
 
 const PILLARS: ReformMetadata['pillar'][] = [
-  '1. Electoral & Representation',
-  '2. Money & Lobbying',
-  '3. Checks & Balances',
-  '4. Citizen Participation',
-  '5. Inclusivity & Minorities',
-  '6. Info & Civic Education',
-  '7. E-Governance',
+  '1. Estates & Representation',
+  '2. Patronage & Exchequer',
+  '3. Courts & Chancery',
+  '4. Civic Assemblies',
+  '5. Estates & Minorities',
+  '6. Heralds & Learning',
+  '7. Chancery Records',
 ];
 
 export const CouncilConsensusPanel: React.FC<CouncilConsensusPanelProps> = ({
   world,
   proposerId,
+  realmId,
   onUpdateWorld,
   onNotify,
+  onSelectCharacter,
+  onSelectRealm,
+  onSelectCounty,
 }) => {
   const [selectedPillar, setSelectedPillar] = useState<'ALL' | ReformMetadata['pillar']>('ALL');
   const [pilotCountyId, setPilotCountyId] = useState<string>(world.counties?.[0]?.id || '');
+
+  const charById = useMemo(
+    () => new Map((world.characters || []).map((c) => [c.id, c])),
+    [world.characters]
+  );
+  const countyById = useMemo(
+    () => new Map((world.counties || []).map((c) => [c.id, c])),
+    [world.counties]
+  );
 
   const health = useMemo(() => world.governanceHealth || computeGovernanceHealth(world), [world]);
   const ps = world.politicalSystem || createDefaultPoliticalSystem();
@@ -222,9 +243,30 @@ export const CouncilConsensusPanel: React.FC<CouncilConsensusPanelProps> = ({
                   className="p-3 rounded-xl bg-black/50 border border-stone-800 space-y-2.5"
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div>
+                    <div className="min-w-0">
                       <div className="font-semibold text-amber-100 text-xs">{bill.title}</div>
                       <div className="text-[10px] text-stone-400 mt-0.5">{bill.summary}</div>
+                      {(() => {
+                        const sponsor = bill.proposerId ? charById.get(bill.proposerId) : undefined;
+                        if (!sponsor) return null;
+                        return (
+                          <div className="text-[10px] text-stone-400 mt-1 flex items-center gap-1 flex-wrap">
+                            <span>Sponsored by</span>
+                            {onSelectCharacter ? (
+                              <button
+                                type="button"
+                                onClick={() => onSelectCharacter(sponsor)}
+                                className="text-amber-300 hover:text-amber-200 hover:underline font-medium cursor-pointer"
+                              >
+                                {sponsor.name}
+                              </button>
+                            ) : (
+                              <span className="text-stone-200 font-medium">{sponsor.name}</span>
+                            )}
+                            <span className="text-stone-500">({sponsor.role})</span>
+                          </div>
+                        );
+                      })()}
                     </div>
                     <span
                       className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold shrink-0 border ${
@@ -256,7 +298,21 @@ export const CouncilConsensusPanel: React.FC<CouncilConsensusPanelProps> = ({
                       <span>{ayeCount} Aye · {nayCount} Nay · {bill.votes.length - ayeCount - nayCount} Abstain</span>
                       <span className="flex items-center gap-2 text-stone-300">
                         {bill.coalitionBuilt ? <span>Coalition Pact</span> : null}
-                        {bill.localPilotCountyId ? <span>Pilot Proven</span> : null}
+                        {bill.localPilotCountyId ? (() => {
+                          const pilotCounty = countyById.get(bill.localPilotCountyId);
+                          if (pilotCounty && onSelectCounty) {
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => onSelectCounty(pilotCounty)}
+                                className="text-teal-300 hover:text-teal-200 hover:underline cursor-pointer"
+                              >
+                                Pilot: {pilotCounty.name}
+                              </button>
+                            );
+                          }
+                          return <span>Pilot Proven</span>;
+                        })() : null}
                         {bill.crisisCatalystApplied ? <span className="text-amber-300">Crisis Pressure</span> : null}
                       </span>
                     </div>
@@ -264,54 +320,68 @@ export const CouncilConsensusPanel: React.FC<CouncilConsensusPanelProps> = ({
 
                   {/* Individual Councilor Votes */}
                   <div className="divide-y divide-white/[0.06] rounded-lg bg-stone-950/60 border border-white/[0.07] max-h-40 overflow-y-auto">
-                    {bill.votes.map((v) => (
-                      <div
-                        key={v.voterId}
-                        className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              className={`font-semibold uppercase text-[10px] font-mono ${
-                                v.vote === 'Aye'
-                                  ? 'text-emerald-300'
-                                  : v.vote === 'Nay'
-                                  ? 'text-rose-300'
-                                  : 'text-stone-400'
-                              }`}
-                            >
-                              {v.vote} (×{v.weight})
-                            </span>
-                            <span className="font-semibold text-stone-200 truncate">{v.voterName}</span>
-                            <span className="text-stone-500 shrink-0 text-[10px]">· {v.role}</span>
+                    {bill.votes.map((v) => {
+                      const voterChar = charById.get(v.voterId);
+                      return (
+                        <div
+                          key={v.voterId}
+                          className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`font-semibold uppercase text-[10px] font-mono ${
+                                  v.vote === 'Aye'
+                                    ? 'text-emerald-300'
+                                    : v.vote === 'Nay'
+                                    ? 'text-rose-300'
+                                    : 'text-stone-400'
+                                }`}
+                              >
+                                {v.vote} (×{v.weight})
+                              </span>
+                              {voterChar && onSelectCharacter ? (
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectCharacter(voterChar)}
+                                  className="font-semibold text-amber-200 hover:text-amber-100 hover:underline truncate cursor-pointer text-left"
+                                  title={`Inspect ${voterChar.name}'s noble dossier`}
+                                >
+                                  {v.voterName}
+                                </button>
+                              ) : (
+                                <span className="font-semibold text-stone-200 truncate">{v.voterName}</span>
+                              )}
+                              <span className="text-stone-500 shrink-0 text-[10px]">· {v.role}</span>
+                            </div>
+                            <div className="text-[10px] text-stone-400 truncate mt-0.5">{v.reason}</div>
                           </div>
-                          <div className="text-[10px] text-stone-400 truncate mt-0.5">{v.reason}</div>
-                        </div>
 
-                        {v.vote !== 'Aye' && (v.canFlipWithDiplomacy || v.canFlipWithFavor) && (
-                          <div className="flex items-center gap-1 shrink-0">
-                            {v.canFlipWithFavor && (
-                              <button
-                                onClick={() => handlePersuade(bill.id, v.voterId, 'favor')}
-                                className="px-2 py-0.5 rounded bg-purple-900/70 hover:bg-purple-800 text-purple-200 text-[10px] font-semibold cursor-pointer"
-                                title="Call in owed Favor or Strong Hook"
-                              >
-                                Favor
-                              </button>
-                            )}
-                            {v.canFlipWithDiplomacy && (
-                              <button
-                                onClick={() => handlePersuade(bill.id, v.voterId, 'diplomacy')}
-                                className="px-2 py-0.5 rounded bg-amber-900/70 hover:bg-amber-800 text-amber-200 text-[10px] font-semibold cursor-pointer"
-                                title="Negotiate concession (15g)"
-                              >
-                                Persuade (15g)
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    ))}
+                          {v.vote !== 'Aye' && (v.canFlipWithDiplomacy || v.canFlipWithFavor) && (
+                            <div className="flex items-center gap-1 shrink-0">
+                              {v.canFlipWithFavor && (
+                                <button
+                                  onClick={() => handlePersuade(bill.id, v.voterId, 'favor')}
+                                  className="px-2 py-0.5 rounded bg-purple-900/70 hover:bg-purple-800 text-purple-200 text-[10px] font-semibold cursor-pointer"
+                                  title="Call in owed Favor or Strong Hook"
+                                >
+                                  Favor
+                                </button>
+                              )}
+                              {v.canFlipWithDiplomacy && (
+                                <button
+                                  onClick={() => handlePersuade(bill.id, v.voterId, 'diplomacy')}
+                                  className="px-2 py-0.5 rounded bg-amber-900/70 hover:bg-amber-800 text-amber-200 text-[10px] font-semibold cursor-pointer"
+                                  title="Negotiate concession (15g)"
+                                >
+                                  Persuade (15g)
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
 
                   {/* Consensus-Building & Enactment Controls */}
@@ -657,21 +727,42 @@ export const CouncilConsensusPanel: React.FC<CouncilConsensusPanelProps> = ({
             <Users className="w-3 h-3" />
             <span>Recent Council Statutes ({enactedHistory.length})</span>
           </div>
-          {enactedHistory.slice(0, 4).map((b) => (
-            <div key={b.id} className="text-[10px] text-stone-400 flex justify-between">
-              <span className="truncate text-stone-300">
-                {b.status === 'Enacted' ? '✓' : '✕'} {b.title}
-              </span>
-              <span className="font-mono shrink-0 ml-2">Yr {b.proposedYear} · {Math.round(b.ayePct * 100)}%</span>
-            </div>
-          ))}
+          {enactedHistory.slice(0, 6).map((b) => {
+            const sponsor = b.proposerId ? charById.get(b.proposerId) : undefined;
+            return (
+              <div key={b.id} className="text-[10px] text-stone-400 flex items-center justify-between gap-2">
+                <div className="min-w-0 truncate text-stone-300 flex items-center gap-1">
+                  <span>{b.status === 'Enacted' ? '✓' : '✕'}</span>
+                  <span className="truncate">{b.title}</span>
+                  {sponsor && (
+                    <span className="text-stone-500 shrink-0">
+                      ·{' '}
+                      {onSelectCharacter ? (
+                        <button
+                          type="button"
+                          onClick={() => onSelectCharacter(sponsor)}
+                          className="text-amber-300/90 hover:text-amber-200 hover:underline cursor-pointer"
+                        >
+                          {sponsor.name}
+                        </button>
+                      ) : (
+                        sponsor.name
+                      )}
+                    </span>
+                  )}
+                </div>
+                <span className="font-mono shrink-0 ml-2">Yr {b.proposedYear} · {Math.round(b.ayePct * 100)}%</span>
+              </div>
+            );
+          })}
         </div>
       )}
 
       {/* 6. Active Optional Module Council Edicts */}
       {(() => {
+        const targetRealmId = realmId || world.playerRealmId || world.realms[0]?.id;
         const activeRealm =
-          world.realms.find((r) => r.id === (world.playerRealmId || world.realms[0]?.id)) ||
+          world.realms.find((r) => r.id === targetRealmId) ||
           world.realms[0];
         if (!activeRealm) return null;
         const pluginProposals = getActiveOptionalPlugins(world).flatMap(
@@ -682,7 +773,7 @@ export const CouncilConsensusPanel: React.FC<CouncilConsensusPanelProps> = ({
           (c) =>
             c.isAlive !== false &&
             c.realmId === activeRealm.id &&
-            ['Chancellor', 'Marshal', 'Steward', 'Spymaster', 'High Priest', 'Court Chaplain'].includes(c.role)
+            isCouncilOffice(c.role)
         );
         return (
           <div className="p-3.5 rounded-lg bg-stone-900/60 border border-white/[0.08] space-y-2.5">
@@ -690,11 +781,43 @@ export const CouncilConsensusPanel: React.FC<CouncilConsensusPanelProps> = ({
               <span className="text-[11px] uppercase font-semibold tracking-wider text-amber-400 flex items-center gap-1.5">
                 <Gavel className="w-3.5 h-3.5" />
                 <span>Special Council Edicts</span>
+                {onSelectRealm && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectRealm(activeRealm)}
+                    className="normal-case font-medium text-stone-300 hover:text-amber-200 hover:underline cursor-pointer"
+                  >
+                    ({activeRealm.name})
+                  </button>
+                )}
               </span>
               <span className="text-[10px] font-mono tabular-nums text-stone-400">
                 {councilors.length} Councilors Seated
               </span>
             </div>
+            {councilors.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {councilors.map((co) =>
+                  onSelectCharacter ? (
+                    <button
+                      key={co.id}
+                      type="button"
+                      onClick={() => onSelectCharacter(co)}
+                      className="px-2 py-0.5 rounded bg-stone-950/75 hover:bg-stone-800 border border-white/[0.08] text-[10px] text-amber-200 hover:text-amber-100 hover:underline cursor-pointer"
+                    >
+                      <span className="text-stone-400">{co.role}:</span> {co.name}
+                    </button>
+                  ) : (
+                    <span
+                      key={co.id}
+                      className="px-2 py-0.5 rounded bg-stone-950/75 border border-white/[0.08] text-[10px] text-stone-300"
+                    >
+                      <span className="text-stone-400">{co.role}:</span> {co.name}
+                    </span>
+                  )
+                )}
+              </div>
+            )}
             <div className="divide-y divide-white/[0.07] border border-white/[0.07] rounded-md bg-stone-950/50">
               {pluginProposals.map((prop) => {
                 let ayeVotes = 0;

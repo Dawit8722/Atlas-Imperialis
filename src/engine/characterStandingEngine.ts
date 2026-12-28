@@ -5,28 +5,36 @@ import { sanitizeHouseName } from './namingEngine';
 import { collectAllCharacterTraits } from './v17TraitDB';
 
 // ============================================================================
-// 1. PRESTIGE RANK & ACTIVE MODIFIERS
+// 1. PRESTIGE RANK & ACTIVE MODIFIERS (7-TIER RENOWN SYSTEM)
 // ============================================================================
 
 export type PrestigeRankLabel =
+  | 'Disgraced'
   | 'Obscure'
-  | 'Modest'
-  | 'Recognized'
+  | 'Noted'
+  | 'Distinguished'
   | 'Illustrious'
   | 'Exalted'
-  | 'Living Legend';
+  | 'Immortal Legend';
 
 export interface PrestigeRankProfile {
   rank: PrestigeRankLabel;
-  tierIndex: number; // 0..5
+  tierIndex: number; // 0 (Disgraced) .. 6 (Immortal Legend)
   minPrestige: number;
   nextThreshold: number | null;
-  progressToNextPct?: number;
-  diplomaticBonus: number;       // Marriage, treaty, & peace leverage
-  vassalLoyaltyBonus: number;    // Annual/structural loyalty buffer
-  levyMoraleBonusPct: number;    // Battlefield troop morale / power multiplier
+  progressToNextPct: number;
+  diplomaticBonus: number;       // Marriage, treaty, & council/peace leverage
+  vassalLoyaltyBonus: number;    // Structural loyalty aura for subjects
+  levySizeMult: number;          // Multiplier on mustered demesne & vassal levies
+  levySizeBonusPct: number;      // Percentage display (-15..+38)
+  levyMoraleBonusPct: number;    // Battlefield troop morale & combat resolve
+  knightProwessBonus: number;    // Personal combat & duel prowess modifier
+  councilWeightBonus: number;    // Extra privy council voting leverage
   mercenaryDiscountPct: number;  // Cost discount when contracting mercenaries
-  plotDeterrence: number;        // Hostile plot resistance
+  plotDeterrence: number;        // Hostile plot & assassination resistance
+  annualDecayPct: number;        // Natural yearly fame decay rate (diminishing returns)
+  marriageAppealBonus: number;   // Dynastic marriage desirability bonus
+  tierAccentClass: string;       // UI text color class
   monthlyPrestigeDecayOrFloor: number;
   summary: string;
 }
@@ -37,100 +45,351 @@ function calcProgressPct(p: number, min: number, next: number | null): number {
 }
 
 export function getPrestigeRank(prestigeRaw?: number): PrestigeRankProfile {
-  const p = Math.max(0, Number.isFinite(prestigeRaw) ? (prestigeRaw as number) : 0);
-  if (p >= 1500) {
+  const p = Number.isFinite(prestigeRaw) ? (prestigeRaw as number) : 0;
+
+  if (p >= 2500) {
     return {
-      rank: 'Living Legend',
-      tierIndex: 5,
-      minPrestige: 1500,
+      rank: 'Immortal Legend',
+      tierIndex: 6,
+      minPrestige: 2500,
       nextThreshold: null,
       progressToNextPct: 100,
-      diplomaticBonus: 16,
-      vassalLoyaltyBonus: 14,
-      levyMoraleBonusPct: 14,
-      mercenaryDiscountPct: 20,
-      plotDeterrence: 18,
-      monthlyPrestigeDecayOrFloor: 1500,
-      summary: '+16 Diplomacy · +14 Vassal Loyalty · +14% Army Morale · -20% Mercenary Cost',
+      diplomaticBonus: 22,
+      vassalLoyaltyBonus: 25,
+      levySizeMult: 1.38,
+      levySizeBonusPct: 38,
+      levyMoraleBonusPct: 25,
+      knightProwessBonus: 6,
+      councilWeightBonus: 2,
+      mercenaryDiscountPct: 30,
+      plotDeterrence: 22,
+      annualDecayPct: 0.075,
+      marriageAppealBonus: 24,
+      tierAccentClass: 'text-amber-300',
+      monthlyPrestigeDecayOrFloor: 2500,
+      summary: '+22 Diplomacy · +25 Vassal Loyalty · +38% Levies · +25% Morale · +6 Prowess · +2 Council Votes · -30% Mercenaries',
     };
   }
-  if (p >= 850) {
+  if (p >= 1400) {
     return {
       rank: 'Exalted',
-      tierIndex: 4,
-      minPrestige: 850,
-      nextThreshold: 1500,
-      progressToNextPct: calcProgressPct(p, 850, 1500),
-      diplomaticBonus: 11,
-      vassalLoyaltyBonus: 10,
-      levyMoraleBonusPct: 10,
-      mercenaryDiscountPct: 15,
-      plotDeterrence: 12,
-      monthlyPrestigeDecayOrFloor: 850,
-      summary: '+11 Diplomacy · +10 Vassal Loyalty · +10% Army Morale · -15% Mercenary Cost',
+      tierIndex: 5,
+      minPrestige: 1400,
+      nextThreshold: 2500,
+      progressToNextPct: calcProgressPct(p, 1400, 2500),
+      diplomaticBonus: 15,
+      vassalLoyaltyBonus: 18,
+      levySizeMult: 1.28,
+      levySizeBonusPct: 28,
+      levyMoraleBonusPct: 18,
+      knightProwessBonus: 4,
+      councilWeightBonus: 2,
+      mercenaryDiscountPct: 22,
+      plotDeterrence: 15,
+      annualDecayPct: 0.06,
+      marriageAppealBonus: 16,
+      tierAccentClass: 'text-sky-200',
+      monthlyPrestigeDecayOrFloor: 1400,
+      summary: '+15 Diplomacy · +18 Vassal Loyalty · +28% Levies · +18% Morale · +4 Prowess · +2 Council Votes · -22% Mercenaries',
     };
   }
-  if (p >= 450) {
+  if (p >= 700) {
     return {
       rank: 'Illustrious',
+      tierIndex: 4,
+      minPrestige: 700,
+      nextThreshold: 1400,
+      progressToNextPct: calcProgressPct(p, 700, 1400),
+      diplomaticBonus: 10,
+      vassalLoyaltyBonus: 12,
+      levySizeMult: 1.2,
+      levySizeBonusPct: 20,
+      levyMoraleBonusPct: 12,
+      knightProwessBonus: 3,
+      councilWeightBonus: 1,
+      mercenaryDiscountPct: 15,
+      plotDeterrence: 10,
+      annualDecayPct: 0.05,
+      marriageAppealBonus: 11,
+      tierAccentClass: 'text-cyan-300',
+      monthlyPrestigeDecayOrFloor: 700,
+      summary: '+10 Diplomacy · +12 Vassal Loyalty · +20% Levies · +12% Morale · +3 Prowess · +1 Council Vote · -15% Mercenaries',
+    };
+  }
+  if (p >= 300) {
+    return {
+      rank: 'Distinguished',
       tierIndex: 3,
-      minPrestige: 450,
-      nextThreshold: 850,
-      progressToNextPct: calcProgressPct(p, 450, 850),
-      diplomaticBonus: 7,
-      vassalLoyaltyBonus: 6,
-      levyMoraleBonusPct: 6,
+      minPrestige: 300,
+      nextThreshold: 700,
+      progressToNextPct: calcProgressPct(p, 300, 700),
+      diplomaticBonus: 6,
+      vassalLoyaltyBonus: 7,
+      levySizeMult: 1.12,
+      levySizeBonusPct: 12,
+      levyMoraleBonusPct: 8,
+      knightProwessBonus: 2,
+      councilWeightBonus: 1,
       mercenaryDiscountPct: 10,
-      plotDeterrence: 8,
-      monthlyPrestigeDecayOrFloor: 450,
-      summary: '+7 Diplomacy · +6 Vassal Loyalty · +6% Army Morale · -10% Mercenary Cost',
+      plotDeterrence: 6,
+      annualDecayPct: 0.04,
+      marriageAppealBonus: 6,
+      tierAccentClass: 'text-emerald-300',
+      monthlyPrestigeDecayOrFloor: 300,
+      summary: '+6 Diplomacy · +7 Vassal Loyalty · +12% Levies · +8% Morale · +2 Prowess · +1 Council Vote · -10% Mercenaries',
     };
   }
-  if (p >= 220) {
+  if (p >= 100) {
     return {
-      rank: 'Recognized',
+      rank: 'Noted',
       tierIndex: 2,
-      minPrestige: 220,
-      nextThreshold: 450,
-      progressToNextPct: calcProgressPct(p, 220, 450),
-      diplomaticBonus: 4,
+      minPrestige: 100,
+      nextThreshold: 300,
+      progressToNextPct: calcProgressPct(p, 100, 300),
+      diplomaticBonus: 3,
       vassalLoyaltyBonus: 3,
-      levyMoraleBonusPct: 3,
+      levySizeMult: 1.05,
+      levySizeBonusPct: 5,
+      levyMoraleBonusPct: 4,
+      knightProwessBonus: 1,
+      councilWeightBonus: 0,
       mercenaryDiscountPct: 5,
-      plotDeterrence: 4,
-      monthlyPrestigeDecayOrFloor: 220,
-      summary: '+4 Diplomacy · +3 Vassal Loyalty · +3% Army Morale · -5% Mercenary Cost',
+      plotDeterrence: 3,
+      annualDecayPct: 0.025,
+      marriageAppealBonus: 3,
+      tierAccentClass: 'text-stone-200',
+      monthlyPrestigeDecayOrFloor: 100,
+      summary: '+3 Diplomacy · +3 Vassal Loyalty · +5% Levies · +4% Morale · +1 Prowess · -5% Mercenaries',
     };
   }
-  if (p >= 80) {
+  if (p >= 0) {
     return {
-      rank: 'Modest',
+      rank: 'Obscure',
       tierIndex: 1,
-      minPrestige: 80,
-      nextThreshold: 220,
-      progressToNextPct: calcProgressPct(p, 80, 220),
+      minPrestige: 0,
+      nextThreshold: 100,
+      progressToNextPct: calcProgressPct(p, 0, 100),
       diplomaticBonus: 0,
       vassalLoyaltyBonus: 0,
+      levySizeMult: 1.0,
+      levySizeBonusPct: 0,
       levyMoraleBonusPct: 0,
+      knightProwessBonus: 0,
+      councilWeightBonus: 0,
       mercenaryDiscountPct: 0,
       plotDeterrence: 0,
-      monthlyPrestigeDecayOrFloor: 80,
-      summary: 'Baseline noble standing; no prestige bonuses or penalties',
+      annualDecayPct: 0.01,
+      marriageAppealBonus: 0,
+      tierAccentClass: 'text-stone-400',
+      monthlyPrestigeDecayOrFloor: 0,
+      summary: 'Baseline court standing; +0% levies, no renown modifiers yet',
     };
   }
   return {
-    rank: 'Obscure',
+    rank: 'Disgraced',
     tierIndex: 0,
-    minPrestige: 0,
-    nextThreshold: 80,
-    progressToNextPct: calcProgressPct(p, 0, 80),
-    diplomaticBonus: -5,
-    vassalLoyaltyBonus: -4,
-    levyMoraleBonusPct: -4,
+    minPrestige: -200,
+    nextThreshold: 0,
+    progressToNextPct: calcProgressPct(p, -200, 0),
+    diplomaticBonus: -12,
+    vassalLoyaltyBonus: -14,
+    levySizeMult: 0.85,
+    levySizeBonusPct: -15,
+    levyMoraleBonusPct: -12,
+    knightProwessBonus: -2,
+    councilWeightBonus: -1,
     mercenaryDiscountPct: 0,
-    plotDeterrence: -4,
-    monthlyPrestigeDecayOrFloor: 0,
-    summary: '-5 Diplomacy · -4 Vassal Loyalty · -4% Army Morale (low renown)',
+    plotDeterrence: -10,
+    annualDecayPct: 0,
+    marriageAppealBonus: -15,
+    tierAccentClass: 'text-rose-400',
+    monthlyPrestigeDecayOrFloor: -200,
+    summary: '-12 Diplomacy · -14 Vassal Loyalty · -15% Levies · -12% Morale · -2 Prowess · -10 Plot Defense (Tarnished Name)',
+  };
+}
+
+export function getPrestigeImpactProfile(prestigeRaw?: number): PrestigeRankProfile {
+  return getPrestigeRank(prestigeRaw);
+}
+
+export interface AnnualPrestigeDeltaBreakdown {
+  grossGain: number;
+  decay: number;
+  netDelta: number;
+  factors: Array<{ label: string; value: number }>;
+}
+
+export function computeAnnualPrestigeNetDelta(
+  char: Character,
+  world: WorldState,
+  idx?: WorldTickIndex
+): number {
+  const pRank = getPrestigeRank(char.prestige);
+  const stMech = getStatusTraitMechanics(char.statusTrait);
+
+  let grossGain = 0;
+  if (char.titleTier === 'Emperor') grossGain += 28;
+  else if (char.titleTier === 'King' || char.role === 'Monarch') grossGain += 18;
+  else if (char.titleTier === 'Duke' || char.role === 'Vassal Duke') grossGain += 10;
+  else if (char.titleTier === 'Count' || char.role === 'Vassal Count') grossGain += 5;
+  else if (char.titleTier === 'Baron' || char.role === 'Vassal Baron') grossGain += 2;
+
+  if (
+    char.role === 'Chancellor' ||
+    char.role === 'Marshal' ||
+    char.role === 'Steward' ||
+    char.role === 'Spymaster' ||
+    char.role === 'Court Chaplain'
+  ) {
+    grossGain += 4;
+  }
+  if (char.role === 'Cadet Prince' || char.role === 'Cadet Princess') {
+    grossGain += 3;
+  }
+
+  const heldBurgs = idx ? idx.burgsByOwner.get(char.id) || [] : (world.burgs || []).filter((b) => b.ownerId === char.id);
+  if (heldBurgs.length > 0) {
+    let hasGrandSeat = false;
+    for (let i = 0; i < heldBurgs.length; i++) {
+      const b = heldBurgs[i];
+      if (
+        b.tier === 'citadel' ||
+        b.tier === 'metropolis' ||
+        b.isHolySite ||
+        (b.developmentLevel || 0) >= 65
+      ) {
+        hasGrandSeat = true;
+        break;
+      }
+    }
+    grossGain += Math.min(18, heldBurgs.length * 2 + (hasGrandSeat ? 3 : 0));
+  }
+
+  grossGain += stMech.annualPrestigeBonus;
+
+  let hasCourtRenown = false;
+  let hasExcomTrait = Boolean(char.isExcommunicated);
+  let hasKinslayer = false;
+  const checkTraitList = (list?: string[]) => {
+    if (!list) return;
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i].toLowerCase();
+      if (t === 'august' || t === 'illustrious' || t === 'poet') hasCourtRenown = true;
+      else if (t === 'excommunicated') hasExcomTrait = true;
+      else if (t === 'kinslayer') hasKinslayer = true;
+    }
+  };
+  checkTraitList(char.v17Traits);
+  checkTraitList(char.personalityTraits);
+  checkTraitList(char.congenitalTraits);
+  checkTraitList(char.physicalHealthTraits);
+  checkTraitList(char.commanderTraits);
+  checkTraitList(char.lifestyleTraits);
+  if (char.educationTrait) {
+    const et = char.educationTrait.toLowerCase();
+    if (et === 'august' || et === 'illustrious' || et === 'poet') hasCourtRenown = true;
+    else if (et === 'excommunicated') hasExcomTrait = true;
+    else if (et === 'kinslayer') hasKinslayer = true;
+  }
+  if (char.statusTrait) {
+    const st = char.statusTrait.toLowerCase();
+    if (st === 'august' || st === 'illustrious' || st === 'poet') hasCourtRenown = true;
+    else if (st === 'excommunicated') hasExcomTrait = true;
+    else if (st === 'kinslayer') hasKinslayer = true;
+  }
+
+  if (hasCourtRenown) grossGain += 5;
+  if (hasExcomTrait) grossGain -= 28;
+  if ((char.oathbreakerUntilYear || 0) > (world.currentYear || 0)) grossGain -= 18;
+  if (hasKinslayer) grossGain -= 14;
+
+  const currentPrestige = Number.isFinite(char.prestige) ? char.prestige : 0;
+  let decay = 0;
+  if (currentPrestige > 40) {
+    decay = Math.round(currentPrestige * pRank.annualDecayPct);
+  } else if (currentPrestige < 0) {
+    decay = -6;
+  }
+  return grossGain - decay;
+}
+
+export function computeAnnualPrestigeDelta(
+  char: Character,
+  world: WorldState,
+  idx?: WorldTickIndex
+): AnnualPrestigeDeltaBreakdown {
+  const factors: Array<{ label: string; value: number }> = [];
+  const pRank = getPrestigeRank(char.prestige);
+  const stMech = getStatusTraitMechanics(char.statusTrait);
+  const traits = new Set(collectAllCharacterTraits(char).map((t) => t.toLowerCase()));
+
+  // 1. Sovereign & Feudal Title Stipend
+  let titleGain = 0;
+  if (char.titleTier === 'Emperor') titleGain = 28;
+  else if (char.titleTier === 'King' || char.role === 'Monarch') titleGain = 18;
+  else if (char.titleTier === 'Duke' || char.role === 'Vassal Duke') titleGain = 10;
+  else if (char.titleTier === 'Count' || char.role === 'Vassal Count') titleGain = 5;
+  else if (char.titleTier === 'Baron' || char.role === 'Vassal Baron') titleGain = 2;
+  if (titleGain > 0) factors.push({ label: 'Title Standing', value: titleGain });
+
+  // 2. Council & Court Office
+  const isCouncilor = ['Chancellor', 'Marshal', 'Steward', 'Spymaster', 'Court Chaplain'].includes(char.role);
+  if (isCouncilor) factors.push({ label: `Council Office (${char.role})`, value: 4 });
+  if (char.role === 'Cadet Prince' || char.role === 'Cadet Princess') {
+    factors.push({ label: 'Royal Blood', value: 3 });
+  }
+
+  // 3. Held Burgs & Splendor
+  const heldBurgs = idx ? idx.burgsByOwner.get(char.id) || [] : (world.burgs || []).filter((b) => b.ownerId === char.id);
+  if (heldBurgs.length > 0) {
+    const hasGrandSeat = heldBurgs.some(
+      (b) =>
+        b.tier === 'citadel' ||
+        b.tier === 'metropolis' ||
+        b.isHolySite ||
+        (b.developmentLevel || 0) >= 65
+    );
+    const domainPrestige = Math.min(18, heldBurgs.length * 2 + (hasGrandSeat ? 3 : 0));
+    factors.push({ label: `Held Seats (${heldBurgs.length})`, value: domainPrestige });
+  }
+
+  // 4. Status Trait & Notable Virtues
+  if (stMech.annualPrestigeBonus !== 0) {
+    factors.push({ label: stMech.traitName || 'Court Status', value: stMech.annualPrestigeBonus });
+  }
+  if (traits.has('august') || traits.has('illustrious') || traits.has('poet')) {
+    factors.push({ label: 'Courtly Renown', value: 5 });
+  }
+  if (char.isExcommunicated || traits.has('excommunicated')) {
+    factors.push({ label: 'Excommunicated', value: -28 });
+  }
+  if ((char.oathbreakerUntilYear || 0) > (world.currentYear || 0)) {
+    factors.push({ label: 'Oathbreaker Infamy', value: -18 });
+  }
+  if (traits.has('kinslayer')) {
+    factors.push({ label: 'Kinslayer Stigma', value: -14 });
+  }
+
+  const grossGain = factors.reduce((sum, f) => sum + f.value, 0);
+
+  // 5. Natural Fame Decay (diminishing returns on large accumulated prestige, or slow recovery from negative disgrace)
+  const currentPrestige = Number.isFinite(char.prestige) ? char.prestige : 0;
+  let decay = 0;
+  if (currentPrestige > 40) {
+    decay = Math.round(currentPrestige * pRank.annualDecayPct);
+  } else if (currentPrestige < 0) {
+    // Disgraced characters slowly recover 6 prestige/yr if alive and un-excommunicated unless actively infamous
+    decay = -6;
+  }
+  if (decay !== 0) {
+    factors.push({ label: decay > 0 ? 'Natural Fame Decay' : 'Slow Name Rehabilitation', value: -decay });
+  }
+
+  return {
+    grossGain,
+    decay,
+    netDelta: grossGain - decay,
+    factors,
   };
 }
 
@@ -414,10 +673,10 @@ export type CharacterInfluenceRank =
 export interface CharacterInfluenceProfile {
   score: number; // 0..100
   rank: CharacterInfluenceRank;
-  councilVoteWeight: 1 | 2 | 3 | 4;
-  diplomaticLeverage: number;      // -6 to +18 added to treaties/marriages
+  councilVoteWeight: number;       // 1..6 (base + status + prestige weight)
+  diplomaticLeverage: number;      // -8 to +24 added to treaties/marriages
   schemePowerBonus: number;        // 0 to +18
-  schemeDefenseBonus: number;      // 0 to +20
+  schemeDefenseBonus: number;      // 0 to +24
   factionWeightMult: number;       // 0.30 to 1.65
   factors: Array<{ label: string; value: number }>;
   summary: string;
@@ -431,6 +690,8 @@ export function computeCharacterInfluence(
   const factors: Array<{ label: string; value: number }> = [];
   const allTraits = collectAllCharacterTraits(char);
   const lowerTraits = new Set(allTraits.map((t) => t.toLowerCase()));
+  const stMech = getStatusTraitMechanics(char.statusTrait);
+  const statusLower = (stMech.traitName || '').toLowerCase();
 
   // 1. Title Tier Standing
   const tierVal =
@@ -452,44 +713,53 @@ export function computeCharacterInfluence(
       : 1;
   factors.push({ label: `Rank (${char.titleTier || char.role})`, value: tierVal });
 
-  // 2. Privy & Court Office
+  // 2. Privy & Court Office (avoid double-counting Regent if already scored via statusTrait)
   const hasActiveCourtOrbit =
     char.courtPosition?.orbit === 'INNER_RING' || char.courtPosition?.orbit === 'MIDDLE_RING';
-  const officeVal =
-    String(char.role) === 'Regent' || /Regent/i.test(String(char.statusTrait || ''))
-      ? 14
-      : ['Chancellor', 'Marshal', 'Steward', 'Spymaster'].includes(char.role)
-      ? 10
-      : ['Court Chaplain', 'Crown Heir', 'Heir', 'High Inquisitor'].includes(char.role)
-      ? 8
-      : hasActiveCourtOrbit ||
-        ['Court Physician', 'Court Champion', 'Portmaster'].includes(char.role)
-      ? 5
-      : 0;
-  if (officeVal > 0) {
-    factors.push({ label: `Office (${char.role})`, value: officeVal });
+  let officeVal = 0;
+  let officeLabel = `Office (${char.role})`;
+
+  if (String(char.role) === 'Regent' && statusLower !== 'regent') {
+    officeVal = 14;
+  } else if (['Chancellor', 'Marshal', 'Steward', 'Spymaster'].includes(char.role)) {
+    officeVal = 10;
+  } else if (['Court Chaplain', 'Crown Heir', 'Heir', 'High Inquisitor'].includes(char.role)) {
+    officeVal = 8;
+  } else if (
+    hasActiveCourtOrbit ||
+    ['Court Physician', 'Court Champion', 'Portmaster'].includes(char.role)
+  ) {
+    officeVal = 5;
+  } else if (/regent/i.test(statusLower) && statusLower !== 'regent') {
+    officeVal = 14;
+    officeLabel = 'Office (Regent)';
   }
 
-  // 3. Prestige Rank Tier
+  if (officeVal > 0) {
+    factors.push({ label: officeLabel, value: officeVal });
+  }
+
+  // 3. Prestige Rank Tier (Disgraced -> Immortal Legend)
   const pRank = getPrestigeRank(char.prestige);
-  const pBonus = pRank.tierIndex * 3 + (pRank.tierIndex >= 4 ? 2 : 0);
-  if (pBonus > 0) {
+  const pTierInfluenceMap = [-8, 0, 3, 6, 10, 14, 18];
+  const pBonus = pTierInfluenceMap[pRank.tierIndex] ?? 0;
+  if (pBonus !== 0) {
     factors.push({ label: `Prestige (${pRank.rank})`, value: pBonus });
   }
 
   // 4. Status Trait
-  const stMech = getStatusTraitMechanics(char.statusTrait);
   if (stMech.influenceDelta !== 0) {
     factors.push({ label: `Status (${stMech.traitName})`, value: stMech.influenceDelta });
   }
 
   // Catch major infamy/distinction traits stored in v17Traits if not already the statusTrait
-  const statusLower = (stMech.traitName || '').toLowerCase();
   if (lowerTraits.has('excommunicated') && statusLower !== 'excommunicated') {
     factors.push({ label: 'Excommunicated', value: -12 });
   }
   if (lowerTraits.has('kinslayer') && !statusLower.includes('kinslayer')) {
     factors.push({ label: 'Kinslayer Stigma', value: -8 });
+  } else if (lowerTraits.has('familial kinslayer') && !statusLower.includes('kinslayer')) {
+    factors.push({ label: 'Familial Kinslayer Stigma', value: -6 });
   }
 
   // 5. Personal Capability & Court Presence Traits
@@ -581,25 +851,29 @@ export function computeCharacterInfluence(
       : 'Peripheral';
 
   const baseVotes = score >= 78 ? 3 : score >= 52 ? 2 : 1;
-  const councilVoteWeight = (
-    char.isImprisoned
-      ? 1
-      : Math.max(1, Math.min(4, baseVotes + stMech.councilVoteWeightBonus))
-  ) as 1 | 2 | 3 | 4;
+  const councilVoteWeight = char.isImprisoned
+    ? 1
+    : Math.max(1, Math.min(6, baseVotes + stMech.councilVoteWeightBonus + pRank.councilWeightBonus));
 
   const diplomaticLeverage = Math.max(
-    -6,
-    Math.min(18, Math.round((score - 28) * 0.25))
+    -8,
+    Math.min(24, Math.round((score - 28) * 0.25 + pRank.diplomaticBonus * 0.35))
   );
-  const schemePowerBonus = Math.min(
-    18,
-    Math.round(score * 0.14) + Math.max(0, stMech.hostileSchemePowerBonus)
+  const schemePowerBonus = Math.max(
+    0,
+    Math.min(
+      18,
+      Math.round(score * 0.14) + Math.max(0, stMech.hostileSchemePowerBonus)
+    )
   );
-  const schemeDefenseBonus = Math.min(
-    20,
-    Math.round(score * 0.12) +
-      Math.max(0, stMech.hostileSchemeDefenseBonus) +
-      pRank.plotDeterrence
+  const schemeDefenseBonus = Math.max(
+    0,
+    Math.min(
+      24,
+      Math.round(score * 0.12) +
+        Math.max(0, stMech.hostileSchemeDefenseBonus) +
+        pRank.plotDeterrence
+    )
   );
   const rawFactionMult = 0.75 + (score / 100) * 0.9;
   const factionWeightMult =
@@ -631,7 +905,6 @@ export type ArchetypeBuildFocus =
   | 'military'
   | 'trade'
   | 'industry'
-  | 'trade'
   | 'temple'
   | 'civic';
 export type ArchetypeReformBias =
@@ -897,6 +1170,10 @@ export function getCharacterTraitAwareStressRelief(char: Character): number {
   const arch = getArchetypeBehavioralProfile(char.aiArchetype);
   const traits = new Set(collectAllCharacterTraits(char).map((t) => t.toLowerCase()));
   let delta = st.annualStressDelta;
+
+  if (traits.has('pilgrim') && st.traitName !== 'Pilgrim') {
+    delta -= 3;
+  }
 
   // Calming / disciplined traits
   if (traits.has('content') || traits.has('calm')) delta -= 3;

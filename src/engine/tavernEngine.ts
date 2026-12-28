@@ -713,7 +713,8 @@ export function generateTavernRumors(
   tavern: TavernVenue,
   burg: Burg,
   world: WorldState,
-  limit = 3
+  limit = 3,
+  idx?: WorldTickIndex
 ): string[] {
   const hooks: string[] = [];
   const bMarket = world.economy?.burgMarkets?.[burg.id];
@@ -749,14 +750,15 @@ export function generateTavernRumors(
       relevantWar.attackerRealmId === realmId
         ? relevantWar.defenderRealmId
         : relevantWar.attackerRealmId;
-    const oppRealm = (world.realms || []).find((r) => r.id === oppId);
+    const oppRealm = idx ? idx.realmById.get(oppId) : (world.realms || []).find((r) => r.id === oppId);
     pushUnique(
       `Deserters drinking by the hearth claim banners clash with ${oppRealm?.name || 'rival hosts'} (${relevantWar.casusBelli}).`
     );
   }
 
   // 3. Smuggler King / Bandit whispers
-  const smuggler = (world.characters || []).find(
+  const realmChars = idx ? idx.livingByRealm.get(realmId) || [] : world.characters || [];
+  const smuggler = realmChars.find(
     (c) =>
       c.isAlive !== false &&
       c.realmId === realmId &&
@@ -884,7 +886,7 @@ export function stepBurgTavernsMonthly(
       ((world.month || 1) + taverns.length) % 3 === 0 ||
       tv.rumorTags.length === 0
     ) {
-      tv.rumorTags = generateTavernRumors(tv, burg, world, 3);
+      tv.rumorTags = generateTavernRumors(tv, burg, world, 3, idx);
     }
   }
 

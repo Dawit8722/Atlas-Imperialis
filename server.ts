@@ -3,6 +3,8 @@ import express from 'express';
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import path from 'path';
 import fs from 'fs';
+import zlib from 'zlib';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 
@@ -127,6 +129,224 @@ async function startServer() {
       configured,
       model: MODEL_ID,
     });
+  });
+
+  // Persistent Heraldry SVG Catalog (permanent charge deletions & custom SVG charges)
+  const heraldryCatalogDir = path.resolve(__dirname, 'data');
+  const heraldryCatalogPath = path.join(heraldryCatalogDir, 'heraldry-catalog.json');
+  const VALID_CHARGE_CATEGORIES = new Set([
+    'beast',
+    'mythic',
+    'martial',
+    'maritime',
+    'civic',
+    'celestial',
+    'flora',
+    'sacred',
+  ]);
+  interface StoredCustomCharge {
+    id: string;
+    label: string;
+    category: string;
+    path: string;
+    viewBoxSize: number;
+  }
+  interface StoredHeraldryCatalog {
+    deletedChargeIds: string[];
+    customCharges: StoredCustomCharge[];
+  }
+
+  const readHeraldryCatalog = (): StoredHeraldryCatalog => {
+    try {
+      if (!fs.existsSync(heraldryCatalogPath)) {
+        return { deletedChargeIds: [], customCharges: [] };
+      }
+      const raw = JSON.parse(fs.readFileSync(heraldryCatalogPath, 'utf8'));
+      const deletedChargeIds = Array.isArray(raw?.deletedChargeIds)
+        ? Array.from(new Set<string>(raw.deletedChargeIds.filter((x: unknown) => typeof x === 'string' && x.length > 0 && x.length <= 80)))
+        : [];
+      const customCharges = Array.isArray(raw?.customCharges)
+        ? raw.customCharges
+            .filter(
+              (c: any) =>
+                c &&
+                typeof c.id === 'string' &&
+                typeof c.label === 'string' &&
+                typeof c.path === 'string' &&
+                c.path.length > 0 &&
+                c.path.length <= 200_000
+            )
+            .map((c: any) => ({
+              id: c.id.slice(0, 80),
+              label: c.label.slice(0, 80),
+              category: VALID_CHARGE_CATEGORIES.has(c.category) ? c.category : 'civic',
+              path: c.path,
+              viewBoxSize: Number.isFinite(c.viewBoxSize) && c.viewBoxSize > 0 ? Math.min(4096, c.viewBoxSize) : 512,
+            }))
+        : [];
+      return { deletedChargeIds, customCharges };
+    } catch {
+      return { deletedChargeIds: [], customCharges: [] };
+    }
+  };
+
+  const writeHeraldryCatalog = (catalog: StoredHeraldryCatalog) => {
+    fs.mkdirSync(heraldryCatalogDir, { recursive: true });
+    const tmpPath = `${heraldryCatalogPath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(catalog, null, 2), 'utf8');
+    fs.renameSync(tmpPath, heraldryCatalogPath);
+  };
+
+  const isSafeChargeId = (id: string) => /^[a-z0-9][a-z0-9_-]{0,79}$/i.test(id);
+  const isSafeSvgPathData = (d: string) =>
+    d.length > 0 &&
+    d.length <= 200_000 &&
+    /^[MmZzLlHhVvCcSsQqTtAa0-9eE.,+\-\s]+$/.test(d);
+
+  app.get('/api/heraldry/catalog', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, ...readHeraldryCatalog() });
+  });
+
+  app.post('/api/heraldry/charges/:id/delete', (req: Request, res: Response) => {
+    const id = clampStr(req.params.id, 80);
+    if (!isSafeChargeId(id)) {
+      res.status(400).json({ ok: false, error: 'Invalid charge identifier.' });
+      return;
+    }
+    try {
+      const catalog = readHeraldryCatalog();
+      const wasCustom = catalog.customCharges.some((c) => c.id === id);
+      if (wasCustom) {
+        catalog.customCharges = catalog.customCharges.filter((c) => c.id !== id);
+        catalog.deletedChargeIds = catalog.deletedChargeIds.filter((x) => x !== id);
+      } else if (!catalog.deletedChargeIds.includes(id)) {
+        catalog.deletedChargeIds.push(id);
+      }
+      writeHeraldryCatalog(catalog);
+      res.json({ ok: true, ...catalog });
+    } catch (err) {
+      console.error('Failed to delete heraldry charge:', err);
+      res.status(500).json({ ok: false, error: 'Failed to persist charge deletion.' });
+    }
+  });
+
+  app.post('/api/heraldry/charges/:id/restore', (req: Request, res: Response) => {
+    const id = clampStr(req.params.id, 80);
+    if (!isSafeChargeId(id)) {
+      res.status(400).json({ ok: false, error: 'Invalid charge identifier.' });
+      return;
+    }
+    try {
+      const catalog = readHeraldryCatalog();
+      catalog.deletedChargeIds = catalog.deletedChargeIds.filter((x) => x !== id);
+      writeHeraldryCatalog(catalog);
+      res.json({ ok: true, ...catalog });
+    } catch (err) {
+      console.error('Failed to restore heraldry charge:', err);
+      res.status(500).json({ ok: false, error: 'Failed to restore charge.' });
+    }
+  });
+
+  app.post('/api/heraldry/custom-charges', (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rawLabel = clampStr(body.label, 64);
+    const rawCategory = clampStr(body.category, 24, 'civic');
+    const rawPath = typeof body.path === 'string' ? body.path.trim() : '';
+    const viewBoxSizeRaw = Number(body.viewBoxSize);
+    const viewBoxSize =
+      Number.isFinite(viewBoxSizeRaw) && viewBoxSizeRaw > 0 && viewBoxSizeRaw <= 4096
+        ? Math.round(viewBoxSizeRaw)
+        : 512;
+
+    if (!rawLabel) {
+      res.status(400).json({ ok: false, error: 'Please provide a name for the custom SVG charge.' });
+      return;
+    }
+    if (!isSafeSvgPathData(rawPath)) {
+      res.status(400).json({
+        ok: false,
+        error: 'SVG path data contains unsupported commands or characters. Paste valid <path d="..."> coordinates.',
+      });
+      return;
+    }
+
+    const slug = rawLabel
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 40) || 'emblem';
+    const id = `custom-${slug}-${crypto.createHash('sha1').update(`${slug}:${rawPath}`).digest('hex').slice(0, 6)}`;
+    const category = VALID_CHARGE_CATEGORIES.has(rawCategory) ? rawCategory : 'civic';
+
+    try {
+      const catalog = readHeraldryCatalog();
+      catalog.customCharges = catalog.customCharges.filter((c) => c.id !== id);
+      catalog.customCharges.unshift({
+        id,
+        label: rawLabel,
+        category,
+        path: rawPath,
+        viewBoxSize,
+      });
+      catalog.deletedChargeIds = catalog.deletedChargeIds.filter((x) => x !== id);
+      writeHeraldryCatalog(catalog);
+      res.json({ ok: true, id, ...catalog });
+    } catch (err) {
+      console.error('Failed to save custom heraldry SVG:', err);
+      res.status(500).json({ ok: false, error: 'Failed to save custom SVG charge.' });
+    }
+  });
+
+  // Lazily build a single cached gzipped bundle of all relief brush PNGs referenced by reliefAtlas.ts
+  // so the browser makes 1 HTTP request instead of 217 separate requests through the preview proxy.
+  let cachedBrushBundle: { json: Buffer; gzip: Buffer; etag: string } | null = null;
+  const getBrushBundle = () => {
+    if (cachedBrushBundle) return cachedBrushBundle;
+    const atlasSrcPath = path.resolve(__dirname, 'src', 'engine', 'reliefAtlas.ts');
+    const publicDir = path.resolve(__dirname, 'public');
+    const brushMap: Record<string, string> = {};
+    if (fs.existsSync(atlasSrcPath)) {
+      const src = fs.readFileSync(atlasSrcPath, 'utf8');
+      const names = Array.from(new Set(Array.from(src.matchAll(/'([^']+\.png)'/g)).map((m) => m[1])));
+      for (const name of names) {
+        const key = name.startsWith('/') ? name : `/assets/brushes/${name}`;
+        const diskPath = path.join(publicDir, key.replace(/^\/+/, ''));
+        if (fs.existsSync(diskPath)) {
+          const data = fs.readFileSync(diskPath);
+          brushMap[key] = `data:image/png;base64,${data.toString('base64')}`;
+        }
+      }
+    }
+    const json = Buffer.from(JSON.stringify(brushMap));
+    const gzip = zlib.gzipSync(json, { level: 6 });
+    const etag = `"${crypto.createHash('sha1').update(json).digest('hex').slice(0, 16)}"`;
+    cachedBrushBundle = { json, gzip, etag };
+    return cachedBrushBundle;
+  };
+
+  app.get('/api/atlas-brushes-bundle', (req: Request, res: Response) => {
+    try {
+      const bundle = getBrushBundle();
+      if (req.headers['if-none-match'] === bundle.etag) {
+        res.status(304).end();
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('ETag', bundle.etag);
+      res.setHeader('Vary', 'Accept-Encoding');
+      const acceptEnc = String(req.headers['accept-encoding'] || '');
+      if (acceptEnc.includes('gzip')) {
+        res.setHeader('Content-Encoding', 'gzip');
+        res.end(bundle.gzip);
+      } else {
+        res.end(bundle.json);
+      }
+    } catch (err) {
+      console.error('Failed to build brush bundle:', err);
+      res.status(500).json({ ok: false, error: 'Failed to build atlas brush bundle' });
+    }
   });
 
   app.post('/api/ai/saga', async (req: Request, res: Response) => {
@@ -343,7 +563,37 @@ async function startServer() {
     }
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  // Prefer serving the compiled bundle when available (HMR is disabled in preview),
+  // avoiding 150+ unbundled ES module requests per reload that trip the preview proxy rate limit.
+  const distDir = path.resolve(__dirname, 'dist');
+  const hasBuiltDist = fs.existsSync(path.join(distDir, 'index.html'));
+  const shouldServeDist =
+    process.env.NODE_ENV === 'production' ||
+    (hasBuiltDist && process.env.FORCE_VITE_DEV !== 'true');
+
+  if (shouldServeDist && hasBuiltDist) {
+    app.use(express.static(distDir, { maxAge: '1d', etag: true, index: false }));
+  }
+
+  // Serve static art assets with browser caching so reloads don't re-hit the preview proxy
+  const publicAssetsDir = path.resolve(__dirname, 'public', 'assets');
+  if (fs.existsSync(publicAssetsDir)) {
+    app.use('/assets', express.static(publicAssetsDir, { maxAge: '1d', etag: true }));
+  }
+  const publicLogoPath = path.resolve(__dirname, 'public', 'atlas-imperialis-logo.png');
+  if (fs.existsSync(publicLogoPath)) {
+    app.get('/atlas-imperialis-logo.png', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.sendFile(publicLogoPath);
+    });
+  }
+
+  if (shouldServeDist && hasBuiltDist) {
+    app.get('/{*path}', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
     app.get('/@vite/client', (_req: Request, res: Response) => {
       res.type('application/javascript');
       res.send(`
@@ -426,14 +676,6 @@ export class ErrorOverlay extends HTMLElement {}
         next(err);
       }
     });
-  } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir));
-      app.get('/{*path}', (_req: Request, res: Response) => {
-        res.sendFile(path.join(distDir, 'index.html'));
-      });
-    }
   }
 
   app.listen(PORT, HOST, () => {

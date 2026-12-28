@@ -1,5 +1,6 @@
 import { VoronoiDualMesh } from './voronoiDualMesh';
 import { TerrainSimulationResult } from './terrainSimulationEngine';
+import { makeUniqueId, nextNumericIdStart } from '../utils/uniqueId';
 import {
   Burg,
   Realm,
@@ -18,6 +19,11 @@ import {
   deriveRealisticBurgImports,
   evaluateGeographicSiteCommodity,
 } from './geographyExportsEngine';
+import {
+  computeBiomeClimateHabitability,
+  deriveGeographicMinesForBurg,
+  getBurgMiningSummary,
+} from './miningEngine';
 
 export type { TradeNetwork, TradeHub };
 
@@ -878,7 +884,7 @@ export function generateTradeNetwork(
     'Windy Gap', 'Stonehearth'
   ];
 
-  let nextBurgId = burgs.length + 1;
+  let nextBurgId = nextNumericIdStart(burgs.map((b) => b.id), 'burg');
   const existingCoords = burgs.map((b) => ({ x: b.x, y: b.y }));
 
   const isFarEnough = (x: number, y: number, minDistance: number, majorMinDistance = minDistance) => {
@@ -1076,6 +1082,17 @@ export function generateTradeNetwork(
     }
 
     if (spawnedBurg) {
+      const spawnedMines = deriveGeographicMinesForBurg(spawnedBurg, cellGeoCtx, () => prng.next());
+      if (spawnedMines.length > 0) {
+        spawnedBurg.mines = spawnedMines;
+        spawnedBurg.exports = Array.from(
+          new Set([...spawnedMines.map((m) => m.commodity), ...(spawnedBurg.exports || [])])
+        ).slice(0, 4);
+        spawnedBurg.tradeGood = spawnedBurg.exports[0] || spawnedBurg.tradeGood;
+        const mSum = getBurgMiningSummary(spawnedBurg);
+        spawnedBurg.mineRoyaltyBonus = mSum.monthlyTaxBonus;
+        spawnedBurg.mineDevBonusYr = mSum.devGrowthBonusYr;
+      }
       burgs.push(spawnedBurg);
       existingCoords.push({ x, y });
       burgRegionMap.set(spawnedBurg.id, r);
@@ -1387,13 +1404,24 @@ export function generateTradeNetwork(
     const isRiv = r_river[rIdx];
     const isCst = r_coast[rIdx];
 
-    // Geographic fertility multiplier (0.72 in harsh peaks/arid steppes to 1.28 in fertile river estuaries)
-    let geoFactor = 1.0;
-    if (isRiv) geoFactor += 0.14;
-    if (isCst) geoFactor += 0.10;
-    if (moist > 0.7) geoFactor += 0.06;
-    else if (moist < 0.3) geoFactor -= 0.14;
-    if (elev > 0.60) geoFactor -= 0.18;
+    const hab = computeBiomeClimateHabitability({
+      index: rIdx,
+      x: r_x[rIdx],
+      y: r_y[rIdx],
+      biome: sim.biomes[rIdx],
+      temperature: sim.temperature[rIdx],
+      moisture: moist,
+      elevation: elev,
+      isCoast: isCst,
+      isRiver: isRiv,
+      reliefType: sim.reliefType[rIdx],
+    });
+    const mineSummary = getBurgMiningSummary(burg);
+
+    // Geographic fertility + biome habitability multiplier (tundra/desert much sparser than temperate hearthlands)
+    let geoFactor = hab.popMultiplier * mineSummary.carryingCapMult;
+    if (isRiv) geoFactor *= 1.08;
+    if (isCst) geoFactor *= 1.05;
 
     // Organic variance so settlements don't look clone-stamped
     const organicNoise = 0.86 + prng.next() * 0.28;
@@ -1402,7 +1430,7 @@ export function generateTradeNetwork(
     if (burg.isCapital) {
       burg.tier = 'citadel';
       burg.population = Math.round(
-        (62000 + Math.min(58000, flowLift * 18000)) * geoFactor * organicNoise
+        (62000 + Math.min(58000, flowLift * 18000)) * Math.max(0.28, geoFactor) * organicNoise
       );
     } else if (burg.type === 'Royal Metropolis') {
       burg.tier = 'metropolis';
@@ -1449,29 +1477,34 @@ export function generateTradeNetwork(
       burg.population = Math.round((2500 + Math.min(2800, flowLift * 900)) * geoFactor * organicNoise);
     }
 
-    burg.population = Math.max(950, burg.population);
-    burg.levyPool = Math.max(40, Math.round(burg.population * 0.042));
+    burg.population = Math.max(550, burg.population);
+    burg.levyPool = Math.max(30, Math.round(burg.population * 0.042));
   }
 
-  // 9. Regional Population Density (balanced medieval rural souls/km²)
+  // 9. Regional Population Density (biome/climate-realistic rural souls/km²)
   const cellPopulationDensity = new Float32Array(mesh.numRegions);
   for (let r = 0; r < mesh.numRegions; r++) {
     if (r_elevation[r] < seaLevel) {
       cellPopulationDensity[r] = 0;
       continue;
     }
-    let base = 52;
-    const elev = r_elevation[r];
-    const moist = r_moisture[r];
-    if (elev > 0.65) base = 12;
-    else if (elev > 0.50) base = 30;
-    else if (moist < 0.25) base = 16;
-    else if (moist > 0.7) base = 68;
-
-    if (r_river[r]) base += 42;
-    if (r_coast[r]) base += 30;
-    const movementBonus = Math.min(54, (cellTrafficVolume[r] || 0) * 6.5);
-    cellPopulationDensity[r] = Math.round(base + movementBonus);
+    const hab = computeBiomeClimateHabitability({
+      index: r,
+      x: r_x[r],
+      y: r_y[r],
+      biome: sim.biomes[r],
+      temperature: sim.temperature[r],
+      moisture: r_moisture[r],
+      elevation: r_elevation[r],
+      isCoast: r_coast[r],
+      isRiver: r_river[r],
+      reliefType: sim.reliefType[r],
+    });
+    let base = 54 * hab.popMultiplier;
+    if (r_river[r]) base += 32 * hab.popMultiplier;
+    if (r_coast[r]) base += 22 * hab.popMultiplier;
+    const movementBonus = Math.min(48, (cellTrafficVolume[r] || 0) * 6.0 * Math.max(0.35, hab.popMultiplier));
+    cellPopulationDensity[r] = Math.max(2, Math.round(base + movementBonus));
   }
 
   const smoothedDensity = new Float32Array(cellPopulationDensity);
@@ -1707,7 +1740,7 @@ export function buildCustomTradeRoute(
 
   const fromBurg = snappedFirst || findNearestBurg(controlPts[0], 90);
   const toBurg = snappedLast || findNearestBurg(controlPts[controlPts.length - 1], 90);
-  const routeId = `route_custom_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  const routeId = makeUniqueId('route_custom');
 
   const route: TradeRoute = {
     id: routeId,

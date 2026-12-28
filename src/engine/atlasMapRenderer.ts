@@ -28,6 +28,7 @@ import {
   CartographyStyle,
   BorderKind,
   CustomBorderEdge,
+  WaterBodyLabel,
 } from '../types/world';
 import type { ActiveWar, RecentBattleMarker, SiegeState } from '../types/warfare';
 import { getCachedHeraldryCanvasImage } from '../utils/heraldryBridge';
@@ -53,6 +54,7 @@ import { getArmyPositionAtProgress } from './armyPathfinding';
 import { getFormationDoctrine } from './battleStrategy';
 import { resolveSelectedTerritoryMask, SelectionFocus, SelectedTerritoryMask } from './territorySelection';
 import { drawStateAndDuchyBanners } from './mapBanners';
+import { generateWorldWaterBodies } from './waterBodyNaming';
 
 export interface AtlasRenderOptions {
   renderMode?: 'static' | 'dynamic' | 'all';
@@ -65,6 +67,7 @@ export interface AtlasRenderOptions {
     wind: boolean;
     burgs: boolean;
     rivers: boolean;
+    waterNames?: boolean;
     relief: boolean;
     reliefMountains?: boolean;
     reliefHills?: boolean;
@@ -122,6 +125,7 @@ export interface AtlasRenderOptions {
   isBuilderMode?: boolean;
   mapPins?: MapPin[];
   customRivers?: CustomRiver[];
+  waterBodies?: WaterBodyLabel[];
   customBorders?: CustomBorderEdge[];
   borderKindOverrides?: Record<string, BorderKind>;
   visibleEntities?: {
@@ -681,6 +685,25 @@ function styleColorForTheme(hex: string, theme: CartographyTheme): string {
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }
 
+function stylePoliticalColorForTheme(hex: string, theme: CartographyTheme): string {
+  if (theme.id === 'atlas' || theme.id === 'relief') {
+    let [r, g, b] = parseColorToRgb(hex);
+    const lum = r * 0.299 + g * 0.587 + b * 0.114;
+    // Lightly temper extreme neon pigments while keeping rich political clarity
+    const desat = 0.08;
+    r = r + (lum - r) * desat;
+    g = g + (lum - g) * desat;
+    b = b + (lum - b) * desat;
+    // Slight luminance lift (+5%) so dark historical hues stay legible over terrain relief
+    r = r + (255 - r) * 0.05;
+    g = g + (255 - g) * 0.05;
+    b = b + (255 - b) * 0.05;
+    const toHex = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+    return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+  }
+  return styleColorForTheme(hex, theme);
+}
+
 function sampleSmoothBathymetryRgb(
   depth: number,
   stops: [number, [number, number, number]][] = BATHYMETRY_STOPS
@@ -777,7 +800,12 @@ function getSmoothTerrainCanvases(
   const cacheKey = `${mesh.numRegions}|${Math.round(mesh.r_x[0] * 10)}|${layerMode}|${theme.id}|${options.seaLevel.toFixed(3)}|${seasonBucket}|${densitySig}|${elevSig}|${climateSig}|p${options.paintRevision || 0}`;
 
   const hit = smoothTerrainCanvasCache.get(cacheKey);
-  if (hit) return hit;
+  if (hit) {
+    // True LRU touch so actively viewed styles/seasons stay resident
+    smoothTerrainCanvasCache.delete(cacheKey);
+    smoothTerrainCanvasCache.set(cacheKey, hit);
+    return hit;
+  }
 
   // Precompute target RGB per region for the active layer
   const regionRgb = new Float32Array(numRegions * 3);
@@ -818,8 +846,8 @@ function getSmoothTerrainCanvases(
     regionRgb[r * 3 + 2] = cb;
   }
 
-  const rw = 760;
-  const rh = 532;
+  const rw = 1200;
+  const rh = 840;
   const scaleX = width / rw;
   const scaleY = height / rh;
 
@@ -1153,9 +1181,17 @@ function getSmoothTerrainCanvases(
   oceanCtx.putImageData(oceanImg, 0, 0);
   landCtx.putImageData(landImg, 0, 0);
 
-  if (smoothTerrainCanvasCache.size > 24) {
+  while (smoothTerrainCanvasCache.size >= 8) {
     const firstKey = smoothTerrainCanvasCache.keys().next().value;
-    if (firstKey !== undefined) smoothTerrainCanvasCache.delete(firstKey);
+    if (firstKey === undefined) break;
+    const evicted = smoothTerrainCanvasCache.get(firstKey);
+    if (evicted) {
+      evicted.ocean.width = 0;
+      evicted.ocean.height = 0;
+      evicted.land.width = 0;
+      evicted.land.height = 0;
+    }
+    smoothTerrainCanvasCache.delete(firstKey);
   }
   const result = { ocean: oceanCanvas, land: landCanvas };
   smoothTerrainCanvasCache.set(cacheKey, result);
@@ -1183,10 +1219,15 @@ export function renderAtlasMap(
   const mode = options.renderMode || 'all';
   const theme = getCartographyTheme(options.mapStyle);
 
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, width, height);
+  ctx.clip();
+  try {
   if (mode === 'all' || mode === 'static') {
     // 1. Base Canvas Styled to Active Cartography Theme
     ctx.fillStyle = theme.oceanFill;
-    ctx.fillRect(-200, -200, width + 400, height + 400);
+    ctx.fillRect(0, 0, width, height);
 
     // Region lookup maps (O(1) pre-indexed)
     const realmById = new Map(realms.map((x) => [x.id, x]));
@@ -1242,9 +1283,9 @@ export function renderAtlasMap(
       ctx.save();
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
-      // Deep outer margin fallback
+      // Frame-clamped ocean fallback
       ctx.fillStyle = theme.deepOceanFill;
-      ctx.fillRect(-200, -200, width + 400, height + 400);
+      ctx.fillRect(0, 0, width, height);
       // Smooth continuous ocean bathymetry gradient
       ctx.drawImage(smoothCanvases.ocean, 0, 0, width, height);
 
@@ -1471,97 +1512,117 @@ export function renderAtlasMap(
         }
       }
 
-      for (const realm of realms) {
-        const isSelected = options.selectedRealmId === realm.id;
-        let fillHex = realm.color;
-        let realmAlpha = isSelected ? 0.62 : 0.48;
+      if (activeMapMode !== 'cultural' && activeMapMode !== 'religious') {
+        for (const realm of realms) {
+          const isSelected = options.selectedRealmId === realm.id;
+          let fillHex = realm.color;
+          let realmAlpha = isSelected ? 0.58 : 0.44;
 
-        if (activeMapMode === 'cultural') {
-          fillHex = cultureColorMap.get(realm.culture) || hashColor(realm.culture || realm.name);
-          realmAlpha = isSelected ? 0.66 : 0.54;
-        } else if (activeMapMode === 'religious') {
-          fillHex = religionColorMap.get(realm.religion) || hashColor(realm.religion || realm.name);
-          realmAlpha = isSelected ? 0.66 : 0.54;
-        } else if (activeMapMode === 'diplomatic' && focusRealm) {
-          if (realm.id === focusRealm.id) {
-            fillHex = '#2563eb'; // Selected Realm: Royal Sapphire
-            realmAlpha = 0.58;
-          } else if (focusRealm.enemyRealmIds?.includes(realm.id) || realm.enemyRealmIds?.includes(focusRealm.id)) {
-            fillHex = '#dc2626'; // At War / Hostile: Crimson
-            realmAlpha = 0.56;
-          } else if (focusRealm.alliedRealmIds?.includes(realm.id) || realm.alliedRealmIds?.includes(focusRealm.id)) {
-            fillHex = '#16a34a'; // Allied: Emerald
-            realmAlpha = 0.54;
-          } else if (focusRealm.tradePactRealmIds?.includes(realm.id) || realm.tradePactRealmIds?.includes(focusRealm.id)) {
-            fillHex = '#0d9488'; // Trade Pact / Friendly: Teal
-            realmAlpha = 0.48;
-          } else if (
-            focusRealm.embargoedRealmIds?.includes(realm.id) ||
-            (focusRealm.diplomaticRelations?.[realm.id] ?? 0) <= -25
-          ) {
-            fillHex = '#d97706'; // Embargoed / Rivals: Amber-Orange
-            realmAlpha = 0.50;
-          } else if ((focusRealm.diplomaticRelations?.[realm.id] ?? 0) >= 25) {
-            fillHex = '#65a30d'; // Cordial: Olive Green
-            realmAlpha = 0.42;
-          } else {
-            fillHex = '#64748b'; // Neutral: Muted Slate
-            realmAlpha = 0.24;
+          if (activeMapMode === 'diplomatic' && focusRealm) {
+            if (realm.id === focusRealm.id) {
+              fillHex = '#2563eb'; // Selected Realm: Royal Sapphire
+              realmAlpha = 0.58;
+            } else if (focusRealm.enemyRealmIds?.includes(realm.id) || realm.enemyRealmIds?.includes(focusRealm.id)) {
+              fillHex = '#dc2626'; // At War / Hostile: Crimson
+              realmAlpha = 0.56;
+            } else if (focusRealm.alliedRealmIds?.includes(realm.id) || realm.alliedRealmIds?.includes(focusRealm.id)) {
+              fillHex = '#16a34a'; // Allied: Emerald
+              realmAlpha = 0.54;
+            } else if (focusRealm.tradePactRealmIds?.includes(realm.id) || realm.tradePactRealmIds?.includes(focusRealm.id)) {
+              fillHex = '#0d9488'; // Trade Pact / Friendly: Teal
+              realmAlpha = 0.48;
+            } else if (
+              focusRealm.embargoedRealmIds?.includes(realm.id) ||
+              (focusRealm.diplomaticRelations?.[realm.id] ?? 0) <= -25
+            ) {
+              fillHex = '#d97706'; // Embargoed / Rivals: Amber-Orange
+              realmAlpha = 0.50;
+            } else if ((focusRealm.diplomaticRelations?.[realm.id] ?? 0) >= 25) {
+              fillHex = '#65a30d'; // Cordial: Olive Green
+              realmAlpha = 0.42;
+            } else {
+              fillHex = '#64748b'; // Neutral: Muted Slate
+              realmAlpha = 0.24;
+            }
           }
-        }
 
-        const themedHex = styleColorForTheme(fillHex, theme);
-        const fillCol = hexToRgba(themedHex, realmAlpha * theme.politicalAlphaScale);
+          const themedHex =
+            activeMapMode === 'political'
+              ? stylePoliticalColorForTheme(fillHex, theme)
+              : styleColorForTheme(fillHex, theme);
+          const fillCol = hexToRgba(themedHex, realmAlpha * theme.politicalAlphaScale);
 
-        const { loops, boundaryFallbackRegions } = traceMergedGroupLoops(
-          mesh,
-          (r) => elevation[r] >= seaLevel && regionRealmMap.get(r)?.id === realm.id,
-          width,
-          height,
-          1
-        );
-        if (activeMapMode !== 'economic') {
-          drawMergedLoops(ctx, mesh, loops, boundaryFallbackRegions, fillCol);
-        }
-
-        // Inner-bevel embossed shading clipped strictly inside each realm's perimeter
-        if (loops.length > 0) {
-          ctx.save();
-          ctx.beginPath();
-          for (const loop of loops) {
-            if (loop.length < 3) continue;
-            ctx.moveTo(loop[0].x, loop[0].y);
-            for (let i = 1; i < loop.length; i++) ctx.lineTo(loop[i].x, loop[i].y);
-            ctx.closePath();
+          const { loops, boundaryFallbackRegions } = traceMergedGroupLoops(
+            mesh,
+            (r) => elevation[r] >= seaLevel && regionRealmMap.get(r)?.id === realm.id,
+            width,
+            height,
+            1
+          );
+          if (activeMapMode !== 'economic') {
+            drawMergedLoops(ctx, mesh, loops, boundaryFallbackRegions, fillCol);
           }
-          ctx.clip('evenodd');
-          ctx.lineJoin = 'round';
-          ctx.lineCap = 'round';
-          const realmInnerBevel = [
-            { width: 12.0, color: 'rgba(14, 14, 24, 0.07)' },
-            { width: 7.2, color: 'rgba(14, 14, 24, 0.13)' },
-            { width: 3.8, color: 'rgba(14, 14, 24, 0.22)' },
-          ];
-          for (const pass of realmInnerBevel) {
-            ctx.strokeStyle = pass.color;
-            ctx.lineWidth = pass.width;
-            ctx.stroke();
+
+          // Inner-bevel embossed shading clipped strictly inside each realm's perimeter
+          if (loops.length > 0) {
+            ctx.save();
+            ctx.beginPath();
+            for (const loop of loops) {
+              if (loop.length < 3) continue;
+              ctx.moveTo(loop[0].x, loop[0].y);
+              for (let i = 1; i < loop.length; i++) ctx.lineTo(loop[i].x, loop[i].y);
+              ctx.closePath();
+            }
+            ctx.clip('evenodd');
+            ctx.lineJoin = 'round';
+            ctx.lineCap = 'round';
+            const realmInnerBevel = [
+              { width: 12.0, color: 'rgba(14, 14, 24, 0.07)' },
+              { width: 7.2, color: 'rgba(14, 14, 24, 0.13)' },
+              { width: 3.8, color: 'rgba(14, 14, 24, 0.22)' },
+            ];
+            for (const pass of realmInnerBevel) {
+              ctx.strokeStyle = pass.color;
+              ctx.lineWidth = pass.width;
+              ctx.stroke();
+            }
+            ctx.restore();
           }
-          ctx.restore();
         }
       }
 
       if (activeMapMode === 'religious') {
-        const realmReligionById = new Map(realms.map((r) => [r.id, r.religion]));
-        for (const county of counties) {
-          const cRel = county.religion?.trim();
-          if (!cRel) continue;
-          const parentRel = county.realmId ? realmReligionById.get(county.realmId)?.trim() : undefined;
-          if (parentRel && parentRel.toLowerCase() === cRel.toLowerCase()) continue;
-          const cHex = styleColorForTheme(religionColorMap.get(cRel) || hashColor(cRel), theme);
+        const relIdByAny = new Map<string, string>();
+        for (const rel of options.religions || []) {
+          relIdByAny.set(rel.id, rel.id);
+          relIdByAny.set(rel.name.trim().toLowerCase(), rel.id);
+        }
+        const getCellRelKey = (r: number): string => {
+          const cell = cells[r];
+          const county = regionCountyMap.get(r);
+          const realm = regionRealmMap.get(r);
+          const raw =
+            cell?.religionId ||
+            county?.religionId ||
+            county?.religion ||
+            realm?.religionId ||
+            realm?.religion ||
+            '';
+          if (!raw) return '';
+          return relIdByAny.get(raw) || relIdByAny.get(raw.trim().toLowerCase()) || raw;
+        };
+        const uniqueRelKeys = new Set<string>();
+        for (let r = 0; r < numRegions; r++) {
+          if (elevation[r] < seaLevel) continue;
+          const k = getCellRelKey(r);
+          if (k) uniqueRelKeys.add(k);
+        }
+        for (const relKey of uniqueRelKeys) {
+          const rawHex = religionColorMap.get(relKey) || hashColor(relKey);
+          const cHex = styleColorForTheme(rawHex, theme);
           const { loops, boundaryFallbackRegions } = traceMergedGroupLoops(
             mesh,
-            (r) => elevation[r] >= seaLevel && regionCountyMap.get(r)?.id === county.id,
+            (r) => elevation[r] >= seaLevel && getCellRelKey(r) === relKey,
             width,
             height,
             1
@@ -1572,8 +1633,82 @@ export function renderAtlasMap(
               mesh,
               loops,
               boundaryFallbackRegions,
-              hexToRgba(cHex, 0.58 * theme.politicalAlphaScale)
+              hexToRgba(cHex, 0.56 * theme.politicalAlphaScale)
             );
+            if (loops.length > 0) {
+              ctx.save();
+              ctx.beginPath();
+              for (const loop of loops) {
+                if (loop.length < 3) continue;
+                ctx.moveTo(loop[0].x, loop[0].y);
+                for (let i = 1; i < loop.length; i++) ctx.lineTo(loop[i].x, loop[i].y);
+                ctx.closePath();
+              }
+              ctx.strokeStyle = hexToRgba(cHex, 0.62);
+              ctx.lineWidth = 1.6;
+              ctx.stroke();
+              ctx.restore();
+            }
+          }
+        }
+      } else if (activeMapMode === 'cultural') {
+        const cultIdByAny = new Map<string, string>();
+        for (const cu of options.cultures || []) {
+          cultIdByAny.set(cu.id, cu.id);
+          cultIdByAny.set(cu.name.trim().toLowerCase(), cu.id);
+        }
+        const getCellCultKey = (r: number): string => {
+          const cell = cells[r];
+          const county = regionCountyMap.get(r);
+          const realm = regionRealmMap.get(r);
+          const raw =
+            cell?.cultureId ||
+            county?.cultureId ||
+            county?.culture ||
+            realm?.cultureId ||
+            realm?.culture ||
+            '';
+          if (!raw) return '';
+          return cultIdByAny.get(raw) || cultIdByAny.get(raw.trim().toLowerCase()) || raw;
+        };
+        const uniqueCultKeys = new Set<string>();
+        for (let r = 0; r < numRegions; r++) {
+          if (elevation[r] < seaLevel) continue;
+          const k = getCellCultKey(r);
+          if (k) uniqueCultKeys.add(k);
+        }
+        for (const cultKey of uniqueCultKeys) {
+          const rawHex = cultureColorMap.get(cultKey) || hashColor(cultKey);
+          const cHex = styleColorForTheme(rawHex, theme);
+          const { loops, boundaryFallbackRegions } = traceMergedGroupLoops(
+            mesh,
+            (r) => elevation[r] >= seaLevel && getCellCultKey(r) === cultKey,
+            width,
+            height,
+            1
+          );
+          if (loops.length > 0 || boundaryFallbackRegions.length > 0) {
+            drawMergedLoops(
+              ctx,
+              mesh,
+              loops,
+              boundaryFallbackRegions,
+              hexToRgba(cHex, 0.56 * theme.politicalAlphaScale)
+            );
+            if (loops.length > 0) {
+              ctx.save();
+              ctx.beginPath();
+              for (const loop of loops) {
+                if (loop.length < 3) continue;
+                ctx.moveTo(loop[0].x, loop[0].y);
+                for (let i = 1; i < loop.length; i++) ctx.lineTo(loop[i].x, loop[i].y);
+                ctx.closePath();
+              }
+              ctx.strokeStyle = hexToRgba(cHex, 0.62);
+              ctx.lineWidth = 1.6;
+              ctx.stroke();
+              ctx.restore();
+            }
           }
         }
       }
@@ -1975,9 +2110,11 @@ export function renderAtlasMap(
     // 8B. Unified, High-Contrast Territory Outline for Selected Duke/Duchy, County, or Barony
     const territoryMask = resolveSelectedTerritoryMask({
       selectionFocus: options.selectionFocus,
+      selectedRealmId: options.selectedRealmId,
       selectedCountyId: options.selectedCountyId,
       selectedBurgId: options.selectedBurgId,
       selectedCharacterId: options.selectedCharacterId,
+      realms,
       counties,
       burgs,
       characters: options.characters,
@@ -2104,8 +2241,78 @@ export function renderAtlasMap(
       return bestD2 <= 220 ? { x: cx, y: cy } : { x: r_x[bestR], y: r_y[bestR] };
     };
 
-    // 1. REALM TITLES — Macro zoom ONLY (clean, spacious, never collides with Duchies/Counties)
-    if (options.activeLayers.political && isMacro) {
+    // 1. REALM / CULTURE / FAITH TITLES — Macro zoom ONLY (clean, spacious, never collides with Duchies/Counties)
+    if (options.activeLayers.political && isMacro && (activeMapMode === 'cultural' || activeMapMode === 'religious')) {
+      ctx.save();
+      const isCult = activeMapMode === 'cultural';
+      const groups = new Map<string, { label: string; cells: number[]; sumX: number; sumY: number; minX: number; maxX: number }>();
+      const byAny = new Map<string, { id: string; name: string }>();
+      if (isCult) {
+        for (const cu of options.cultures || []) {
+          byAny.set(cu.id, { id: cu.id, name: cu.name });
+          byAny.set(cu.name.trim().toLowerCase(), { id: cu.id, name: cu.name });
+        }
+      } else {
+        for (const rel of options.religions || []) {
+          byAny.set(rel.id, { id: rel.id, name: rel.name });
+          byAny.set(rel.name.trim().toLowerCase(), { id: rel.id, name: rel.name });
+        }
+      }
+      for (let r = 0; r < numRegions; r++) {
+        if (elevation[r] < seaLevel) continue;
+        const cell = cells[r];
+        const county = regionCountyMap.get(r);
+        const realm = regionRealmMap.get(r);
+        const raw = isCult
+          ? (cell?.cultureId || county?.cultureId || county?.culture || realm?.cultureId || realm?.culture)
+          : (cell?.religionId || county?.religionId || county?.religion || realm?.religionId || realm?.religion);
+        if (!raw) continue;
+        const matched = byAny.get(raw) || byAny.get(raw.trim().toLowerCase());
+        const key = matched?.id || raw;
+        const label = matched?.name || raw;
+        let bucket = groups.get(key);
+        if (!bucket) {
+          bucket = { label, cells: [], sumX: 0, sumY: 0, minX: Infinity, maxX: -Infinity };
+          groups.set(key, bucket);
+        }
+        bucket.cells.push(r);
+        bucket.sumX += r_x[r];
+        bucket.sumY += r_y[r];
+        if (r_x[r] < bucket.minX) bucket.minX = r_x[r];
+        if (r_x[r] > bucket.maxX) bucket.maxX = r_x[r];
+      }
+      for (const bucket of groups.values()) {
+        if (bucket.cells.length < 4) continue;
+        const anchor = snapAnchorToLand(bucket.sumX / bucket.cells.length, bucket.sumY / bucket.cells.length, bucket.cells);
+        const shortName = bucket.label.toUpperCase();
+        const screenPx = Math.max(9.8, Math.min(12.4, 9.2 + Math.sqrt(bucket.cells.length) * 0.14));
+        let fontPx = screenPx / Math.max(0.75, z);
+        ctx.font = `600 ${fontPx.toFixed(2)}px "Cinzel", Georgia, serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        const spanW = Math.max(72, (bucket.maxX - bucket.minX) * 0.85);
+        const measuredW = ctx.measureText(shortName).width * 1.15;
+        if (measuredW > spanW) {
+          fontPx *= Math.max(0.66, spanW / measuredW);
+          ctx.font = `600 ${fontPx.toFixed(2)}px "Cinzel", Georgia, serif`;
+        }
+        drawCartographicText(ctx, shortName, anchor.x, anchor.y, {
+          fillColor: '#1a130c',
+          fontPx,
+          zoom: z,
+          letterSpacing: '0.11em',
+          strength: 'strong',
+        });
+        const tw = ctx.measureText(shortName).width * 1.15;
+        placedAdminLabelRects.push({
+          x1: anchor.x - tw / 2 - 4 / z,
+          y1: anchor.y - fontPx * 0.72,
+          x2: anchor.x + tw / 2 + 4 / z,
+          y2: anchor.y + fontPx * 0.72,
+        });
+      }
+      ctx.restore();
+    } else if (options.activeLayers.political && isMacro) {
       ctx.save();
       for (const realm of realms) {
         let sumX = 0, sumY = 0;
@@ -2126,11 +2333,7 @@ export function renderAtlasMap(
           const anchor = snapAnchorToLand(sumX / landCells.length, sumY / landCells.length, landCells);
           const isSelected = options.selectedRealmId === realm.id;
           const baseLabel =
-            activeMapMode === 'cultural'
-              ? realm.culture || realm.name
-              : activeMapMode === 'religious'
-              ? realm.religion || realm.name
-              : landCells.length < 55
+            landCells.length < 55
               ? stripTitlePrefix(realm.name)
               : realm.name;
           const shortName = baseLabel.toUpperCase();
@@ -2310,6 +2513,10 @@ export function renderAtlasMap(
       ctx.restore();
     }
 
+    const placedLabelRects: { x1: number; y1: number; x2: number; y2: number }[] = [
+      ...placedAdminLabelRects,
+    ];
+
     // 4. SETTLEMENTS (Capitals at Macro & Meso; Cities, Towns, Ports & Villages at Micro)
     if (options.activeLayers.burgs) {
       ctx.save();
@@ -2319,10 +2526,6 @@ export function renderAtlasMap(
         const scoreB = (b.id === options.selectedBurgId ? 1000 : 0) + (b.isCapital ? 500 : 0) + (b.population || 0);
         return scoreB - scoreA;
       });
-
-      const placedLabelRects: { x1: number; y1: number; x2: number; y2: number }[] = [
-        ...placedAdminLabelRects,
-      ];
 
       for (const burg of sortedBurgs) {
         const isCapital = burg.isCapital;
@@ -2373,7 +2576,30 @@ export function renderAtlasMap(
         );
 
         if (!drawnWithAtlas) {
-          if (isCapital) drawClassicCapitalCitadel(ctx, burg.x, burg.y, realm?.heraldry?.symbol || '👑', realm?.heraldry?.bg || '#d97706', realm?.color || '#b45309', realm?.heraldry, realm?.id);
+          if (isCapital) {
+            if (options.activeLayers.banners) {
+              drawClassicCapitalCitadel(ctx, burg.x, burg.y, realm?.heraldry?.symbol || '👑', realm?.heraldry?.bg || '#d97706', realm?.color || '#b45309', realm?.heraldry, realm?.id);
+            } else {
+              drawClassicMetropolis(ctx, burg.x, burg.y);
+              ctx.save();
+              const cY = burg.y - 12.5;
+              ctx.fillStyle = '#f59e0b';
+              ctx.strokeStyle = '#78350f';
+              ctx.lineWidth = 0.9;
+              ctx.beginPath();
+              ctx.moveTo(burg.x - 5, cY + 2.5);
+              ctx.lineTo(burg.x - 6, cY - 2.5);
+              ctx.lineTo(burg.x - 2, cY);
+              ctx.lineTo(burg.x, cY - 4);
+              ctx.lineTo(burg.x + 2, cY);
+              ctx.lineTo(burg.x + 6, cY - 2.5);
+              ctx.lineTo(burg.x + 5, cY + 2.5);
+              ctx.closePath();
+              ctx.fill();
+              ctx.stroke();
+              ctx.restore();
+            }
+          }
           else if (burg.type === 'Trade Port') drawClassicPortWithShip(ctx, burg.x, burg.y);
           else if (burg.type === 'Fishing Port') drawClassicFishingPort(ctx, burg.x, burg.y);
           else if (burg.type === 'Market Town') drawClassicMarketTown(ctx, burg.x, burg.y);
@@ -2477,12 +2703,30 @@ export function renderAtlasMap(
       ctx.restore();
     }
 
+    // 4b. OPTIONAL WATER-BODY NAMES LAYER (off by default; enabled via activeLayers.waterNames)
+    if (options.activeLayers.waterNames) {
+      drawWaterBodyLabels(
+        ctx,
+        mesh,
+        sim,
+        cells,
+        realms,
+        options,
+        theme,
+        z,
+        placedLabelRects,
+        width,
+        height
+      );
+    }
+
     if (activeMapMode === 'religious' && (options.religions || []).length > 0) {
       ctx.save();
       const burgMap = new Map(burgs.map((b) => [b.id, b]));
       for (const rel of options.religions || []) {
-        if (!rel.holySiteBurgId) continue;
-        const hb = burgMap.get(rel.holySiteBurgId);
+        const siteId = rel.holySiteBurgId || rel.centerBurgId;
+        if (!siteId) continue;
+        const hb = burgMap.get(siteId);
         if (!hb) continue;
         const ringR = 11 / Math.pow(Math.max(0.85, z), 0.35);
         ctx.beginPath();
@@ -2602,6 +2846,7 @@ export function renderAtlasMap(
       drawActiveSiegesOverlay(
         ctx,
         options.activeSieges,
+        options.armies || [],
         burgs,
         options.provinces || [],
         options.holdings || [],
@@ -2839,14 +3084,20 @@ export function renderAtlasMap(
         ctx.font = 'bold 9px "Plus Jakarta Sans", system-ui, sans-serif';
         const docGlyph = army.tactic ? getFormationDoctrine(army.tactic).glyph : '⚔';
         const portMark = army.awaitingShipFunds ? '⚓ ' : '';
-        const label = isBesiegingCamp ? `⚔ ${troopText}` : `${portMark}${docGlyph} ${troopText}`;
+        const supplyStrain = Math.max(0, Math.min(1, army.logisticsStrain || 0));
+        const strainMark = supplyStrain >= 0.12 ? ` · !${Math.round(supplyStrain * 100)}%` : '';
+        const label = isBesiegingCamp
+          ? `⚔ ${troopText}${strainMark}`
+          : `${portMark}${docGlyph} ${troopText}${strainMark}`;
         const tw = ctx.measureText(label).width;
         const pillW = tw + 12;
         const pillX = -pillW / 2;
 
-        ctx.fillStyle = 'rgba(20, 16, 12, 0.92)';
+        ctx.fillStyle = supplyStrain >= 0.35 ? 'rgba(52, 14, 18, 0.94)' : 'rgba(20, 16, 12, 0.92)';
         ctx.strokeStyle = isSelectedArmy
           ? '#fbbf24'
+          : supplyStrain >= 0.12
+          ? '#f43f5e'
           : army.awaitingShipFunds
           ? '#38bdf8'
           : army.isDefender
@@ -2953,6 +3204,9 @@ export function renderAtlasMap(
       drawDynamicCartoucheYearStamp(ctx, width - 248, 22, options.currentYear, theme);
     }
   } // End Dynamic Rendering
+  } finally {
+    ctx.restore();
+  }
 }
 
 function drawHostileEngagementArcs(
@@ -3003,6 +3257,7 @@ function drawHostileEngagementArcs(
 function drawActiveSiegesOverlay(
   ctx: CanvasRenderingContext2D,
   sieges: SiegeState[],
+  armies: Army[],
   burgs: Burg[],
   provinces: Province[],
   holdings: Holding[],
@@ -3011,6 +3266,8 @@ function drawActiveSiegesOverlay(
   projectY: (x: number, y: number) => number
 ) {
   const invScale = 1 / Math.pow(Math.max(0.75, zoom), 0.72);
+  const armyById = new Map<string, Army>();
+  for (const a of armies) armyById.set(a.id, a);
   ctx.save();
   for (let i = 0; i < sieges.length; i++) {
     const s = sieges[i];
@@ -3067,26 +3324,41 @@ function drawActiveSiegesOverlay(
       ctx.stroke();
     }
 
-    // 4. Compact siege telemetry plate at medium+ zoom
+    // 4. Compact siege telemetry plate with live 2.2x besieger readiness ratio at medium+ zoom
     if (zoom >= 0.9) {
       ctx.scale(invScale, invScale);
+      const besiegerArmy = armyById.get(s.besiegerArmyId);
+      const besiegerCount = besiegerArmy
+        ? (besiegerArmy.regiments || []).reduce((sum, r) => sum + Math.max(0, r.count || 0), 0)
+        : 0;
+      const garrisonCount = Math.max(1, s.garrisonCount || 0);
+      const ratio = besiegerCount > 0 ? besiegerCount / garrisonCount : 0;
+      const isUnderstrength = besiegerCount > 0 && ratio < 2.2;
+      const ratioSuffix = besiegerCount > 0 ? ` · ${ratio.toFixed(1)}×` : '';
       const statusText =
         s.phase === 'BREACHED'
-          ? `BREACHED ${Math.round(wallPct)}%`
+          ? `BREACHED ${Math.round(wallPct)}%${ratioSuffix}`
           : s.provisionsMonths <= 0
-          ? `STARVING · ${Math.round(wallPct)}%`
-          : `SIEGE ${Math.round(wallPct)}%`;
+          ? `STARVING · ${Math.round(wallPct)}%${ratioSuffix}`
+          : isUnderstrength
+          ? `LOW ${ratio.toFixed(1)}× · ${Math.round(wallPct)}%`
+          : `SIEGE ${Math.round(wallPct)}%${ratioSuffix}`;
       ctx.font = 'bold 8px "JetBrains Mono", monospace';
       const tw = ctx.measureText(statusText).width;
       const bw = tw + 10;
-      ctx.fillStyle = 'rgba(24, 10, 12, 0.90)';
-      ctx.strokeStyle = s.provisionsMonths <= 0 || wallPct <= 25 ? '#f43f5e' : '#b45309';
+      ctx.fillStyle = isUnderstrength ? 'rgba(54, 34, 10, 0.92)' : 'rgba(24, 10, 12, 0.90)';
+      ctx.strokeStyle =
+        s.provisionsMonths <= 0 || wallPct <= 25
+          ? '#f43f5e'
+          : isUnderstrength
+          ? '#f59e0b'
+          : '#b45309';
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.roundRect(-bw / 2, -radius / invScale - 18, bw, 13, 3);
       ctx.fill();
       ctx.stroke();
-      ctx.fillStyle = s.provisionsMonths <= 0 ? '#fda4af' : '#fde68a';
+      ctx.fillStyle = s.provisionsMonths <= 0 ? '#fda4af' : isUnderstrength ? '#fcd34d' : '#fde68a';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(statusText, 0, -radius / invScale - 11.5);
@@ -5505,6 +5777,265 @@ function drawHaloText(
     rotation,
     edgeRatio: 0.11,
   });
+}
+
+let cachedFallbackWaterBodiesKey = '';
+let cachedFallbackWaterBodies: WaterBodyLabel[] = [];
+
+function resolveWaterBodiesForRender(
+  mesh: VoronoiDualMesh,
+  sim: TerrainSimulationResult,
+  cells: WorldCell[],
+  realms: Realm[],
+  options: AtlasRenderOptions,
+  width: number,
+  height: number
+): WaterBodyLabel[] {
+  const customRivers = options.customRivers || [];
+  let base: WaterBodyLabel[];
+  if (options.waterBodies && options.waterBodies.length > 0) {
+    base = options.waterBodies;
+  } else {
+    const cacheKey = `${options.worldName}|${cells.length}|${options.paintRevision || 0}|${options.seaLevel.toFixed(3)}|${customRivers.length}`;
+    if (cacheKey !== cachedFallbackWaterBodiesKey) {
+      cachedFallbackWaterBodies = generateWorldWaterBodies({
+        mesh,
+        sim,
+        cells,
+        realms,
+        cultures: options.cultures || [],
+        seaLevel: options.seaLevel,
+        seed: options.worldName || 'atlas',
+        customRivers,
+        width,
+        height,
+      });
+      cachedFallbackWaterBodiesKey = cacheKey;
+    }
+    base = cachedFallbackWaterBodies;
+  }
+
+  if (customRivers.length === 0) return base;
+
+  // Ensure live custom river renames/additions reflect immediately on the water names layer
+  const filtered = base.filter((wb) => !wb.id.startsWith('wb_river_custom_'));
+  const liveCustom: WaterBodyLabel[] = [];
+  for (const cr of customRivers) {
+    if (!cr.points || cr.points.length < 2) continue;
+    const chain = customRiverToChain(cr, 1.0);
+    const nodes = chain.nodes;
+    if (nodes.length < 2) continue;
+    const mid = Math.floor(nodes.length * 0.52);
+    const pPrev = nodes[Math.max(0, mid - 2)];
+    const pNext = nodes[Math.min(nodes.length - 1, mid + 2)];
+    let angle = Math.atan2(pNext.y - pPrev.y, pNext.x - pPrev.x);
+    while (angle > Math.PI / 2) angle -= Math.PI;
+    while (angle < -Math.PI / 2) angle += Math.PI;
+    liveCustom.push({
+      id: `wb_river_custom_${cr.id}`,
+      name: cr.name?.trim() || 'River',
+      kind: 'river',
+      x: nodes[mid].x,
+      y: nodes[mid].y,
+      angle,
+      areaCells: Math.max(8, nodes.length),
+    });
+  }
+  return [...filtered, ...liveCustom];
+}
+
+function drawWaterBodyLabels(
+  ctx: CanvasRenderingContext2D,
+  mesh: VoronoiDualMesh,
+  sim: TerrainSimulationResult,
+  cells: WorldCell[],
+  realms: Realm[],
+  options: AtlasRenderOptions,
+  theme: CartographyTheme,
+  zoom: number,
+  occupiedRects: { x1: number; y1: number; x2: number; y2: number }[],
+  width: number,
+  height: number
+) {
+  const bodies = resolveWaterBodiesForRender(mesh, sim, cells, realms, options, width, height);
+  if (bodies.length === 0) return;
+
+  const z = Math.max(0.75, zoom);
+  // Estimate mid-ocean brightness from theme stops so water ink is always legible
+  const midStop = theme.oceanStops[Math.floor(theme.oceanStops.length * 0.55)]?.[1] || [94, 136, 154];
+  const oceanLum = (0.299 * midStop[0] + 0.587 * midStop[1] + 0.114 * midStop[2]) / 255;
+
+  const openWaterInk =
+    theme.id === 'parchment' || theme.id === 'ink' || theme.id === 'hand_drawn' || oceanLum > 0.62
+      ? 'rgba(31, 61, 82, 0.86)'
+      : 'rgba(232, 241, 246, 0.88)';
+  const coastalWaterInk =
+    theme.id === 'parchment' || theme.id === 'ink' || theme.id === 'hand_drawn' || oceanLum > 0.62
+      ? 'rgba(28, 59, 84, 0.88)'
+      : 'rgba(224, 238, 247, 0.90)';
+  const inlandWaterInk =
+    theme.id === 'ink'
+      ? 'rgba(26, 46, 62, 0.88)'
+      : 'rgba(22, 58, 86, 0.90)';
+  const inlandHalo =
+    theme.id === 'ink'
+      ? 'rgba(244, 241, 232, 0.72)'
+      : 'rgba(245, 238, 222, 0.68)';
+
+  // Priority order: oceans -> seas -> major lakes -> bays/straits -> rivers
+  const priorityOrder: Record<WaterBodyLabel['kind'], number> = {
+    ocean: 0,
+    sea: 1,
+    lake: 2,
+    bay: 3,
+    strait: 4,
+    river: 5,
+  };
+  const sorted = [...bodies].sort((a, b) => {
+    const p = priorityOrder[a.kind] - priorityOrder[b.kind];
+    if (p !== 0) return p;
+    return (b.areaCells || 0) - (a.areaCells || 0);
+  });
+
+  const placedWaterRects: { x1: number; y1: number; x2: number; y2: number }[] = [];
+
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  for (const wb of sorted) {
+    if (!wb.name) continue;
+    // Skip rivers if the rivers layer itself is turned off
+    if (wb.kind === 'river' && !options.activeLayers.rivers) continue;
+
+    // Gentle zoom-level filtering so macro view stays stately and zooming reveals finer waterways
+    if (wb.kind === 'river' && z < 1.05 && wb.areaCells < 9) continue;
+    if ((wb.kind === 'bay' || wb.kind === 'strait') && z < 0.92 && wb.areaCells < 3) continue;
+    if (wb.kind === 'lake' && z < 1.02 && wb.areaCells < 2) continue;
+
+    let displayText = wb.name;
+    let screenPx = 9.5;
+    let fontWeight = '600';
+    let fontStyle = 'italic';
+    let letterSpacing = '0.06em';
+    let fillColor = openWaterInk;
+    let useSoftHalo = false;
+    let angle = wb.angle || 0;
+
+    if (wb.kind === 'ocean') {
+      displayText = wb.name.toUpperCase();
+      screenPx = Math.max(12.2, Math.min(15.2, 11.8 + Math.sqrt(wb.areaCells) * 0.08));
+      fontWeight = '600';
+      letterSpacing = '0.22em';
+      fillColor = openWaterInk;
+      angle = 0;
+    } else if (wb.kind === 'sea') {
+      displayText = wb.name.toUpperCase();
+      screenPx = Math.max(10.0, Math.min(12.6, 9.8 + Math.sqrt(wb.areaCells) * 0.09));
+      fontWeight = '600';
+      letterSpacing = '0.16em';
+      fillColor = openWaterInk;
+      angle = 0;
+    } else if (wb.kind === 'bay' || wb.kind === 'strait') {
+      displayText = wb.name;
+      screenPx = wb.kind === 'strait' ? 8.8 : 9.4;
+      fontWeight = '600';
+      letterSpacing = '0.07em';
+      fillColor = coastalWaterInk;
+      angle = wb.kind === 'strait' ? Math.max(-0.85, Math.min(0.85, angle)) : 0;
+    } else if (wb.kind === 'lake') {
+      displayText = wb.name;
+      screenPx = Math.max(8.6, Math.min(10.4, 8.4 + Math.sqrt(wb.areaCells) * 0.35));
+      fontWeight = '600';
+      letterSpacing = '0.05em';
+      fillColor = inlandWaterInk;
+      useSoftHalo = true;
+      angle = 0;
+    } else {
+      // river
+      displayText = wb.name;
+      screenPx = Math.max(8.0, Math.min(9.4, 7.9 + Math.sqrt(wb.areaCells) * 0.14));
+      fontWeight = '600';
+      letterSpacing = '0.04em';
+      fillColor = inlandWaterInk;
+      useSoftHalo = true;
+      angle = Math.max(-1.05, Math.min(1.05, angle));
+    }
+
+    const fontPx = screenPx / Math.pow(z, 0.72);
+    ctx.font = `${fontStyle} ${fontWeight} ${fontPx.toFixed(2)}px "Cormorant Garamond", "Cinzel", Georgia, serif`;
+    const spacingMult = wb.kind === 'ocean' ? 1.28 : wb.kind === 'sea' ? 1.2 : 1.08;
+    const textW = ctx.measureText(displayText).width * spacingMult;
+    const textH = fontPx * 1.15;
+
+    // Slight perpendicular offset for river names so text sits cleanly along the riverbank
+    let drawX = wb.x;
+    let drawY = wb.y;
+    if (wb.kind === 'river') {
+      const offset = fontPx * 0.68;
+      drawX += -Math.sin(angle) * offset;
+      drawY += Math.cos(angle) * offset;
+    }
+
+    // Clamp inside neatline margin
+    const halfW = textW * 0.52;
+    const halfH = textH * 0.55;
+    if (
+      drawX - halfW < 24 ||
+      drawX + halfW > width - 24 ||
+      drawY - halfH < 22 ||
+      drawY + halfH > height - 22
+    ) {
+      continue;
+    }
+
+    // Conservative axis-aligned bounding box (accounting for rotation)
+    const cosA = Math.abs(Math.cos(angle));
+    const sinA = Math.abs(Math.sin(angle));
+    const boxHalfW = halfW * cosA + halfH * sinA + 2 / z;
+    const boxHalfH = halfW * sinA + halfH * cosA + 2 / z;
+    const rect = {
+      x1: drawX - boxHalfW,
+      y1: drawY - boxHalfH,
+      x2: drawX + boxHalfW,
+      y2: drawY + boxHalfH,
+    };
+
+    const hitsWater = placedWaterRects.some(
+      (r) => !(rect.x2 < r.x1 || rect.x1 > r.x2 || rect.y2 < r.y1 || rect.y1 > r.y2)
+    );
+    if (hitsWater) continue;
+
+    // Oceans/seas sit in open water; inland/coastal features avoid colliding with realms/burgs
+    if (wb.kind !== 'ocean') {
+      const hitsLandLabel = occupiedRects.some(
+        (r) => !(rect.x2 < r.x1 || rect.x1 > r.x2 || rect.y2 < r.y1 || rect.y1 > r.y2)
+      );
+      if (hitsLandLabel) continue;
+    }
+
+    placedWaterRects.push(rect);
+
+    ctx.save();
+    ctx.translate(drawX, drawY);
+    if (angle !== 0) ctx.rotate(angle);
+    const ctxAny = ctx as CanvasRenderingContext2D & { letterSpacing?: string };
+    if ('letterSpacing' in ctxAny) {
+      ctxAny.letterSpacing = letterSpacing;
+    }
+    if (useSoftHalo) {
+      ctx.lineJoin = 'round';
+      ctx.miterLimit = 2;
+      ctx.strokeStyle = inlandHalo;
+      ctx.lineWidth = Math.max(1.2, fontPx * 0.22);
+      ctx.strokeText(displayText, 0, 0);
+    }
+    ctx.fillStyle = fillColor;
+    ctx.fillText(displayText, 0, 0);
+    ctx.restore();
+  }
+
+  ctx.restore();
 }
 
 function drawHolySiteAura(_ctx: CanvasRenderingContext2D, _x: number, _y: number) {

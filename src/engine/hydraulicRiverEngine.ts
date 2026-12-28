@@ -37,10 +37,12 @@ export interface RiverChain {
   isEstuary: boolean;
 }
 
+export type RiverConfluencePoint = Point2D & { width?: number };
+
 export interface HydraulicRiverData {
   segments: RiverSegment[];
   chains: RiverChain[];
-  confluences: Point2D[];
+  confluences: RiverConfluencePoint[];
   springHeads: Point2D[];
 }
 
@@ -78,11 +80,30 @@ export function calculateRiverWidth(flow: number, flowMultiplier = 1.0): number 
 function smoothRiverChain(nodes: RiverChainNode[], iterations = 2): RiverChainNode[] {
   if (nodes.length <= 2) return nodes;
 
-  // Step 1: Subtle deterministic meander displacement on interior midpoints so straight Voronoi runs curve organically
-  const meandered: RiverChainNode[] = [nodes[0]];
+  // Step 0: Subdivide very long segments (e.g. sparse custom rivers) so meandering stays organic
+  const subdivided: RiverChainNode[] = [nodes[0]];
   for (let i = 0; i < nodes.length - 1; i++) {
     const a = nodes[i];
     const b = nodes[i + 1];
+    const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+    const steps = segLen > 26 ? Math.min(12, Math.ceil(segLen / 18)) : 1;
+    for (let s = 1; s < steps; s++) {
+      const t = s / steps;
+      subdivided.push({
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        width: a.width + (b.width - a.width) * t,
+        flow: a.flow + (b.flow - a.flow) * t,
+      });
+    }
+    subdivided.push(b);
+  }
+
+  // Step 1: Subtle deterministic meander displacement on interior midpoints so straight runs curve organically
+  const meandered: RiverChainNode[] = [subdivided[0]];
+  for (let i = 0; i < subdivided.length - 1; i++) {
+    const a = subdivided[i];
+    const b = subdivided[i + 1];
     const dx = b.x - a.x;
     const dy = b.y - a.y;
     const segLen = Math.hypot(dx, dy);
@@ -128,7 +149,23 @@ function smoothRiverChain(nodes: RiverChainNode[], iterations = 2): RiverChainNo
     current = next;
   }
 
-  return current;
+  // Step 3: Filter sub-1.4px interior nodes to prevent tight inner-bank ribbon folding
+  const filtered: RiverChainNode[] = [current[0]];
+  for (let i = 1; i < current.length - 1; i++) {
+    const prev = filtered[filtered.length - 1];
+    if (Math.hypot(current[i].x - prev.x, current[i].y - prev.y) >= 1.4) {
+      filtered.push(current[i]);
+    }
+  }
+  const last = current[current.length - 1];
+  const prevLast = filtered[filtered.length - 1];
+  if (Math.hypot(last.x - prevLast.x, last.y - prevLast.y) < 0.25 && filtered.length > 1) {
+    filtered[filtered.length - 1] = last;
+  } else {
+    filtered.push(last);
+  }
+
+  return filtered;
 }
 
 /**
@@ -153,7 +190,7 @@ export function buildHydraulicRiverNetwork(
   const incomingCount = new Int32Array(numRegions);
   const incomingLakeSource = new Int32Array(numRegions).fill(-1);
   const springHeads: Point2D[] = [];
-  const confluences: Point2D[] = [];
+  const confluences: RiverConfluencePoint[] = [];
 
   for (let r = 0; r < numRegions; r++) {
     const target = downhill[r];
@@ -175,7 +212,11 @@ export function buildHydraulicRiverNetwork(
       springHeads.push({ x: r_x[r], y: r_y[r] });
     }
     if (incomingCount[r] >= 2) {
-      confluences.push({ x: r_x[r], y: r_y[r] });
+      confluences.push({
+        x: r_x[r],
+        y: r_y[r],
+        width: calculateRiverWidth(waterFlux[r], flowMultiplier),
+      });
     }
   }
 
@@ -203,11 +244,61 @@ export function buildHydraulicRiverNetwork(
     };
   };
 
-  // Trace continuous river chains starting at every spring head, lake spillway outlet, AND confluence
   const chains: RiverChain[] = [];
   const segments: RiverSegment[] = [];
-  const chainStartRegions: number[] = [];
 
+  const pushChainWithSegments = (
+    rawNodes: RiverChainNode[],
+    isEstuary: boolean,
+    fromRegion: number,
+    toRegion: number
+  ) => {
+    if (rawNodes.length < 2) return;
+    const smoothed = smoothRiverChain(rawNodes, 2);
+    chains.push({ nodes: smoothed, isEstuary });
+
+    for (let i = 0; i < smoothed.length - 1; i++) {
+      const a = smoothed[i];
+      const b = smoothed[i + 1];
+      segments.push({
+        fromRegion,
+        toRegion,
+        p0: { x: a.x, y: a.y },
+        cp1: { x: a.x + (b.x - a.x) * 0.33, y: a.y + (b.y - a.y) * 0.33 },
+        cp2: { x: a.x + (b.x - a.x) * 0.67, y: a.y + (b.y - a.y) * 0.67 },
+        p1: { x: b.x, y: b.y },
+        width0: a.width,
+        width1: b.width,
+        flow0: a.flow,
+        flow1: b.flow,
+        isEstuary: isEstuary && i === smoothed.length - 2,
+      });
+    }
+  };
+
+  // Emit short spillway chains for lakes that empty into an already-active river cell (incomingCount >= 1)
+  for (let r = 0; r < numRegions; r++) {
+    if (!isRiver[r] || isWaterBody(r)) continue;
+    const lakeSrc = incomingLakeSource[r];
+    if (lakeSrc !== -1 && incomingCount[r] >= 1) {
+      const lakeShore = getShorelinePoint(r, lakeSrc, true);
+      const outFlow = Math.max(waterFlux[r], waterFlux[lakeSrc]);
+      const shoreW = calculateRiverWidth(outFlow, flowMultiplier);
+      const targetW = calculateRiverWidth(waterFlux[r], flowMultiplier);
+      pushChainWithSegments(
+        [
+          { x: lakeShore.x, y: lakeShore.y, width: shoreW, flow: outFlow },
+          { x: r_x[r], y: r_y[r], width: targetW, flow: waterFlux[r] },
+        ],
+        false,
+        lakeSrc,
+        r
+      );
+    }
+  }
+
+  // Trace continuous river chains starting at every spring head, lake spillway outlet, AND confluence
+  const chainStartRegions: number[] = [];
   for (let r = 0; r < numRegions; r++) {
     if (!isRiver[r] || isWaterBody(r)) continue;
     if (incomingCount[r] === 0 || incomingCount[r] >= 2) {
@@ -222,9 +313,10 @@ export function buildHydraulicRiverNetwork(
     const rawNodes: RiverChainNode[] = [];
     const seenInChain = new Set<number>();
     let curr = startR;
+    let endR = startR;
     let isEstuary = false;
 
-    // If this river emerges from a lake spillway, start seamlessly inside the lake shoreline
+    // If this river emerges solely from a lake spillway, start seamlessly inside the lake shoreline
     const lakeSrc = incomingLakeSource[startR];
     if (lakeSrc !== -1 && incomingCount[startR] === 0) {
       const lakeShore = getShorelinePoint(startR, lakeSrc, true);
@@ -240,6 +332,7 @@ export function buildHydraulicRiverNetwork(
     while (curr !== -1 && !seenInChain.has(curr)) {
       seenInChain.add(curr);
       visitedStartEdges.add(curr);
+      endR = curr;
 
       const flow = waterFlux[curr];
       const w = calculateRiverWidth(flow, flowMultiplier);
@@ -266,6 +359,7 @@ export function buildHydraulicRiverNetwork(
           width: endW,
           flow: endFlow,
         });
+        endR = next;
         isEstuary = !enteringLake;
         break;
       }
@@ -281,34 +375,14 @@ export function buildHydraulicRiverNetwork(
           width: calculateRiverWidth(Math.min(nextFlow, flow * 1.35), flowMultiplier),
           flow: nextFlow,
         });
+        endR = next;
         break;
       }
 
       curr = next;
     }
 
-    if (rawNodes.length >= 2) {
-      const smoothed = smoothRiverChain(rawNodes, 2);
-      chains.push({ nodes: smoothed, isEstuary });
-
-      for (let i = 0; i < smoothed.length - 1; i++) {
-        const a = smoothed[i];
-        const b = smoothed[i + 1];
-        segments.push({
-          fromRegion: startR,
-          toRegion: startR,
-          p0: { x: a.x, y: a.y },
-          cp1: { x: a.x + (b.x - a.x) * 0.33, y: a.y + (b.y - a.y) * 0.33 },
-          cp2: { x: a.x + (b.x - a.x) * 0.67, y: a.y + (b.y - a.y) * 0.67 },
-          p1: { x: b.x, y: b.y },
-          width0: a.width,
-          width1: b.width,
-          flow0: a.flow,
-          flow1: b.flow,
-          isEstuary: isEstuary && i === smoothed.length - 2,
-        });
-      }
-    }
+    pushChainWithSegments(rawNodes, isEstuary, startR, endR);
   }
 
   return {
@@ -376,7 +450,8 @@ function traceCubicBezierPoints(ctx: CanvasRenderingContext2D, pts: Point2D[], m
 
 /**
  * Traces a single continuous, seamless tapered cubic-Bezier ribbon subpath (without calling beginPath/fill)
- * so multiple rivers, confluences, estuaries, and lakes can be unified into one carved cutout or clip region.
+ * with rounded counter-clockwise end-caps so multiple rivers, confluences, estuaries, and lakes
+ * unify cleanly under the Canvas nonzero fill rule.
  */
 export function traceChainRibbonSubpath(
   ctx: CanvasRenderingContext2D,
@@ -406,7 +481,61 @@ export function traceChainRibbonSubpath(
   }
 
   traceCubicBezierPoints(ctx, leftBank, true);
+
+  // Rounded end cap (counter-clockwise in screen space, matching ribbon winding)
+  const endNode = nodes[n - 1];
+  const endPrev = nodes[n - 2];
+  const etx = endNode.x - endPrev.x;
+  const ety = endNode.y - endPrev.y;
+  const elen = Math.hypot(etx, ety) || 1;
+  const uxE = etx / elen;
+  const uyE = ety / elen;
+  const nxE = -uyE;
+  const nyE = uxE;
+  const rE = Math.max(0.25, (endNode.width + widthExpansion) * 0.5);
+  const endCx = endNode.x + offsetX;
+  const endCy = endNode.y + offsetY;
+  ctx.quadraticCurveTo(
+    endCx + (nxE + uxE) * rE,
+    endCy + (nyE + uyE) * rE,
+    endCx + uxE * rE,
+    endCy + uyE * rE
+  );
+  ctx.quadraticCurveTo(
+    endCx + (-nxE + uxE) * rE,
+    endCy + (-nyE + uyE) * rE,
+    rightBankRev[0].x,
+    rightBankRev[0].y
+  );
+
   traceCubicBezierPoints(ctx, rightBankRev, false);
+
+  // Rounded start cap (counter-clockwise in screen space)
+  const startNode = nodes[0];
+  const startNext = nodes[1];
+  const stx = startNext.x - startNode.x;
+  const sty = startNext.y - startNode.y;
+  const slen = Math.hypot(stx, sty) || 1;
+  const uxS = stx / slen;
+  const uyS = sty / slen;
+  const nxS = -uyS;
+  const nyS = uxS;
+  const rS = Math.max(0.25, (startNode.width + widthExpansion) * 0.5);
+  const startCx = startNode.x + offsetX;
+  const startCy = startNode.y + offsetY;
+  ctx.quadraticCurveTo(
+    startCx + (-nxS - uxS) * rS,
+    startCy + (-nyS - uyS) * rS,
+    startCx - uxS * rS,
+    startCy - uyS * rS
+  );
+  ctx.quadraticCurveTo(
+    startCx + (nxS - uxS) * rS,
+    startCy + (nyS - uyS) * rS,
+    leftBank[0].x,
+    leftBank[0].y
+  );
+
   ctx.closePath();
 }
 
@@ -423,11 +552,37 @@ export function traceRiverNetworkSubpaths(
   for (const chain of riverData.chains) {
     traceChainRibbonSubpath(ctx, chain.nodes, widthExpansion, offsetX, offsetY);
   }
-  const confR = Math.max(0.4, 1.15 + widthExpansion * 0.45);
   for (const conf of riverData.confluences) {
+    const baseW = conf.width ?? 1.5;
+    const confR = Math.max(0.35, (baseW + widthExpansion) * 0.5);
     ctx.moveTo(conf.x + offsetX + confR, conf.y + offsetY);
-    ctx.arc(conf.x + offsetX, conf.y + offsetY, confR, 0, Math.PI * 2);
+    // Counter-clockwise arc matches traceChainRibbonSubpath winding so nonzero fill unions cleanly
+    ctx.arc(conf.x + offsetX, conf.y + offsetY, confR, 0, Math.PI * 2, true);
   }
+}
+
+function strokeThresholdRuns(
+  ctx: CanvasRenderingContext2D,
+  nodes: RiverChainNode[],
+  minWidth: number
+): void {
+  let run: Point2D[] = [];
+  const flush = () => {
+    if (run.length >= 2) {
+      ctx.beginPath();
+      traceCubicBezierPoints(ctx, run, true);
+      ctx.stroke();
+    }
+    run = [];
+  };
+  for (let i = 0; i < nodes.length; i++) {
+    if (nodes[i].width >= minWidth) {
+      run.push({ x: nodes[i].x, y: nodes[i].y });
+    } else {
+      flush();
+    }
+  }
+  flush();
 }
 
 /**
@@ -453,16 +608,8 @@ export function drawRiverFlowAccents2D(
     if (nodes.length < 2) continue;
     const maxW = nodes[nodes.length - 1].width;
     if (maxW < 2.1) continue;
-    const midPts: Point2D[] = [];
-    for (let i = 0; i < nodes.length; i++) {
-      if (nodes[i].width >= 1.8) midPts.push({ x: nodes[i].x, y: nodes[i].y });
-    }
-    if (midPts.length >= 2) {
-      ctx.lineWidth = Math.max(0.7, Math.min(2.0, maxW * 0.42));
-      ctx.beginPath();
-      traceCubicBezierPoints(ctx, midPts, true);
-      ctx.stroke();
-    }
+    ctx.lineWidth = Math.max(0.7, Math.min(2.0, maxW * 0.42));
+    strokeThresholdRuns(ctx, nodes, 1.8);
   }
 
   // 2. Delicate sunlit specular flow sheen on major rivers
@@ -473,36 +620,11 @@ export function drawRiverFlowAccents2D(
     if (nodes.length < 2) continue;
     const maxW = nodes[nodes.length - 1].width;
     if (maxW < 1.85) continue;
-
-    const sheenPts: Point2D[] = [];
-    for (let i = 0; i < nodes.length; i++) {
-      if (nodes[i].width >= 1.55) {
-        sheenPts.push({ x: nodes[i].x, y: nodes[i].y });
-      }
-    }
-    if (sheenPts.length >= 2) {
-      ctx.lineWidth = Math.max(0.4, Math.min(0.85, maxW * 0.20));
-      ctx.beginPath();
-      traceCubicBezierPoints(ctx, sheenPts, true);
-      ctx.stroke();
-    }
+    ctx.lineWidth = Math.max(0.4, Math.min(0.85, maxW * 0.20));
+    strokeThresholdRuns(ctx, nodes, 1.55);
   }
 
   ctx.restore();
-}
-
-/**
- * Renders a single continuous, seamless tapered cubic-Bezier ribbon along a smoothed river chain.
- */
-function renderChainRibbon(
-  ctx: CanvasRenderingContext2D,
-  nodes: RiverChainNode[],
-  widthExpansion = 0
-): void {
-  if (nodes.length < 2) return;
-  ctx.beginPath();
-  traceChainRibbonSubpath(ctx, nodes, widthExpansion);
-  ctx.fill();
 }
 
 /**

@@ -1,0 +1,370 @@
+# Blueprint 9.0 — Part 1: Types & Core Engine Patches (Sections 1–5)
+
+# 1. Optional Type Definitions (`src/types/world.ts`)
+
+Add these optional fields inside the matching interfaces in `src/types/world.ts` so every module compiles cleanly in strict mode without casts:
+
+```ts
+// On WorldState:
+depthFlags?: Partial<Record<
+  | 'disposition_engine'
+  | 'psycho_environment'
+  | 'causal_graph'
+  | 'institutional_memory'
+  | 'consequence_density'
+  | 'affordance_generator'
+  | 'narrative_editor',
+  'OFF' | 'SHADOW' | 'LIVE'
+>>;
+shadowAuditLog?: Array<{
+  module: string;
+  tick: number;
+  year: number;
+  entityId: string;
+  seam: string;
+  baseline: number;
+  proposed: number;
+  delta: number;
+  note?: string;
+}>;
+causalEdges?: Array<{
+  key: string;
+  causeEventId: string;
+  effectEventId: string;
+  weight: number;
+  tag: 'scarcity' | 'coercion' | 'contagion' | 'obligation' | 'reputation' | 'kinship' | 'extraction' | 'information';
+  lagMonths: number;
+  tick: number;
+  year: number;
+  actorIds?: string[];
+}>;
+frozenEpochEndYears?: number[];
+institutionalMemoryByRealm?: Record<string, unknown>;
+factionProgramsById?: Record<string, unknown>;
+pendingRipples?: Array<unknown>;
+
+// On Character:
+dispositionState?: unknown;
+secretAffordanceKind?: string;
+
+// On Burg:
+laborAndNeedState?: unknown;
+```
+
+---
+
+# 2. `src/engine/naturalEventsEngine.ts` (Fix Label & AI Cost Scaling Mismatch)
+
+### 2A. Scale `consequencesLabel` inside `buildEligibleEventCandidates` (so card UI & AI regex parser match `adjustRealmTreasury`)
+**FIND:**
+```ts
+        {
+          id: 'rotational_furlough',
+          label: 'Release Half the Watch on Furlough',
+          summary: `Stand down seasonal levies to trim upkeep while keeping core household guards.`,
+          consequencesLabel: '-8 Men-at-Arms · -6 War Exhaustion · -8 Prestige',
+          aiWeightTags: ['Content', 'Craven', 'Calm'],
+          diceCheck: { statName: 'Martial', dc: 11, advantageTraits: ['Content', 'Craven', 'Calm'] },
+        },
+      ],
+    });
+  }
+
+  return results;
+}
+```
+**REPLACE:**
+```ts
+        {
+          id: 'rotational_furlough',
+          label: 'Release Half the Watch on Furlough',
+          summary: `Stand down seasonal levies to trim upkeep while keeping core household guards.`,
+          consequencesLabel: '-8 Men-at-Arms · -6 War Exhaustion · -8 Prestige',
+          aiWeightTags: ['Content', 'Craven', 'Calm'],
+          diceCheck: { statName: 'Martial', dc: 11, advantageTraits: ['Content', 'Craven', 'Calm'] },
+        },
+      ],
+    });
+  }
+
+  const wScale = computeRealmEventWealthScale(realm);
+  for (const ev of results) {
+    for (const ch of ev.choices) {
+      ch.consequencesLabel = ch.consequencesLabel.replace(
+        /([+-]?)(\d+)g\b/g,
+        (_m, sign: string, num: string) => `${sign}${Math.round(Number(num) * wScale)}g`
+      );
+    }
+  }
+  return results;
+}
+```
+
+### 2B. Scale `outcomeDetail` gold strings inside `resolveWorldEventChoice`
+**FIND:**
+```ts
+    default:
+      outcomeDetail = choice.summary;
+      break;
+  }
+
+  pending.splice(idx, 1);
+```
+**REPLACE:**
+```ts
+    default:
+      outcomeDetail = choice.summary;
+      break;
+  }
+
+  if (realm) {
+    const wScale = computeRealmEventWealthScale(realm);
+    outcomeDetail = outcomeDetail.replace(
+      /([+-]?)(\d+)g\b/g,
+      (_m, sign: string, num: string) => `${sign}${Math.round(Number(num) * wScale)}g`
+    );
+  }
+
+  pending.splice(idx, 1);
+```
+
+---
+
+# 3. `src/engine/narrativeCompendiumEngine.ts` (Freeze Past Epoch Boundaries)
+
+**FIND:**
+```ts
+  // Cluster events into eras using turning points with a hard minimum 3-year gap per epoch (zero single-year micro-epochs)
+  const buckets: HistoricalEvent[][] = [];
+  let currentBucket: HistoricalEvent[] = [];
+  let lastBreakYear = events[0].year;
+
+  for (const ev of events) {
+    const isMajorTurning =
+      isFormalWarEvent(ev) ||
+      ev.category === 'Coronation' ||
+      ev.category === 'Assassination' ||
+      ev.category === 'Great Cataclysm';
+    const gap = ev.year - lastBreakYear;
+    if (
+      gap >= 3 &&
+      currentBucket.length >= 6 &&
+      ((isMajorTurning && gap >= 4) || gap >= 10 || currentBucket.length >= 16)
+    ) {
+      buckets.push(currentBucket);
+      currentBucket = [];
+      lastBreakYear = ev.year;
+    }
+    currentBucket.push(ev);
+  }
+  if (currentBucket.length > 0) buckets.push(currentBucket);
+```
+**REPLACE:**
+```ts
+  // Append-only epoch clustering: previously closed epoch end-years stay frozen forever
+  const host = world as WorldState & { frozenEpochEndYears?: number[] };
+  const frozenEnds = [...(host.frozenEpochEndYears || [])].sort((a, b) => a - b);
+  const buckets: HistoricalEvent[][] = [];
+  let cursor = 0;
+
+  // 1. Fill frozen closed epochs immutably
+  for (const endYr of frozenEnds) {
+    const b: HistoricalEvent[] = [];
+    while (cursor < events.length && events[cursor].year <= endYr) {
+      b.push(events[cursor++]);
+    }
+    if (b.length > 0) buckets.push(b);
+  }
+
+  // 2. Cluster only NEW events beyond the last frozen boundary
+  let currentBucket: HistoricalEvent[] = [];
+  let lastBreakYear = cursor < events.length ? events[cursor].year : endYear;
+  const newlyFrozen: number[] = [];
+
+  for (let i = cursor; i < events.length; i++) {
+    const ev = events[i];
+    const isMajorTurning =
+      isFormalWarEvent(ev) ||
+      ev.category === 'Coronation' ||
+      ev.category === 'Assassination' ||
+      ev.category === 'Great Cataclysm';
+    const gap = ev.year - lastBreakYear;
+    if (
+      gap >= 3 &&
+      currentBucket.length >= 6 &&
+      ((isMajorTurning && gap >= 4) || gap >= 10 || currentBucket.length >= 16)
+    ) {
+      newlyFrozen.push(currentBucket[currentBucket.length - 1].year);
+      buckets.push(currentBucket);
+      currentBucket = [];
+      lastBreakYear = ev.year;
+    }
+    currentBucket.push(ev);
+  }
+  if (currentBucket.length > 0) buckets.push(currentBucket);
+
+  if (newlyFrozen.length > 0) {
+    host.frozenEpochEndYears = [...frozenEnds, ...newlyFrozen];
+  }
+```
+
+---
+
+# 4. `src/engine/governanceEngine.ts` (Read Back D4 `persona` & `factionProgramsById` — Ends Write-Only D4)
+
+### 4A. Update import
+**FIND:**
+```ts
+import { updateRealmPersonaEMA } from './institutionalMemoryEngine';
+```
+**REPLACE:**
+```ts
+import {
+  getOrCreateRealmMemory,
+  updateRealmPersonaEMA,
+  type FactionProgram,
+} from './institutionalMemoryEngine';
+```
+
+### 4B. Wire D4 institutional persona & faction programs into `evaluateBillVotes`
+**FIND:**
+```ts
+    // How Reform Actually Happens bonuses:
+    if (bill.coalitionBuilt) {
+      score += 18;
+      if (score >= 0) reason = 'Aligned via cross-partisan coalition pact';
+    }
+```
+**REPLACE:**
+```ts
+    // D4 Institutional Memory: Realm Persona EMA & active Faction Programs modulate votes when LIVE
+    const billRealmObj = realmId ? world.realms?.find((r) => r.id === realmId) : undefined;
+    const d4Active =
+      (world as WorldState & { depthFlags?: { institutional_memory?: string } }).depthFlags
+        ?.institutional_memory === 'LIVE';
+    if (d4Active && billRealmObj) {
+      const mem = getOrCreateRealmMemory(billRealmObj, world);
+      if (bill.targetKey === 'authority' && bill.proposedValue === 'High') {
+        score += Math.round((mem.persona.centralization - 0.5) * 24);
+      } else if (bill.targetKey === 'decentralization' && bill.proposedValue === 'Devolved Local Autonomy') {
+        score += Math.round((0.5 - mem.persona.centralization) * 24);
+      }
+      if (isAntiCorr) {
+        score += Math.round((mem.persona.litigiousness - 0.5) * 18);
+      }
+      const programs = (world as WorldState & { factionProgramsById?: Record<string, FactionProgram> })
+        .factionProgramsById;
+      if (programs) {
+        for (const fac of world.factions || []) {
+          if (!fac.members.includes(v.id)) continue;
+          const prog = programs[fac.id];
+          if (!prog) continue;
+          if (
+            (prog.targetDomain === 'authority' && bill.targetKey === 'decentralization') ||
+            (prog.targetDomain === 'justice' && isAntiCorr) ||
+            (prog.targetDomain === 'taxPolicy' && bill.targetKey === 'participatoryBudgeting')
+          ) {
+            score += Math.round(prog.urgency * 22);
+            reason = `Backed by faction program (${prog.channel})`;
+          }
+        }
+      }
+    }
+
+    // How Reform Actually Happens bonuses:
+    if (bill.coalitionBuilt) {
+      score += 18;
+      if (score >= 0) reason = 'Aligned via cross-partisan coalition pact';
+    }
+```
+
+---
+
+# 5. `src/engine/aiAutonomyEngine.ts` (Scale-Free Reserves + D4 Program Read-Back)
+
+### 5A. Add scale-free reserve helper (passes `×k` currency-scaling metamorphic test)
+**FIND:**
+```ts
+export function getMinReserve(isAtWar: boolean): number {
+  return isAtWar ? 150 : 90;
+}
+```
+**REPLACE:**
+```ts
+export function getMinReserve(isAtWar: boolean): number {
+  return isAtWar ? 150 : 90;
+}
+
+export function getScaledMinReserve(realm: Realm, isAtWar: boolean): number {
+  const rep = realm.budget?.lastReport;
+  if (!rep) return getMinReserve(isAtWar);
+  const monthlyBurn =
+    (rep.civilListStipend || 0) +
+    (rep.armyMaintenance || 0) +
+    (rep.castleAndGarrisonUpkeep || 0) +
+    (rep.armsAndSuppliesUpkeep || 0) +
+    (rep.administrationAndJustice || 0) +
+    (rep.diplomacyAndPatronage || 0) +
+    (rep.religiousPatronage || 0) +
+    (rep.loanInterest || 0) +
+    (rep.tributePaid || 0);
+  if (monthlyBurn <= 1) return getMinReserve(isAtWar);
+  return Math.max(getMinReserve(isAtWar) * 0.5, Math.round(monthlyBurn * (isAtWar ? 5.0 : 3.0)));
+}
+```
+
+### 5B. Use `getScaledMinReserve` inside `stepAIBudgetAndDebt`
+**FIND:**
+```ts
+  const isAtWar = isRealmAtWar(realm.id, ctx);
+  const minReserve = getMinReserve(isAtWar);
+  const burgs = ctx.idx.burgsByRealm.get(realm.id) || [];
+```
+**REPLACE:**
+```ts
+  const isAtWar = isRealmAtWar(realm.id, ctx);
+  const minReserve = getScaledMinReserve(realm, isAtWar);
+  const burgs = ctx.idx.burgsByRealm.get(realm.id) || [];
+```
+
+### 5C. Read back `synthesizeFactionProgram` urgency into council bill proposals (`stepAICouncilBills`)
+**FIND:**
+```ts
+  for (const faction of ctx.factionsByRealm.get(realm.id) || []) {
+    const members = (faction.members || [])
+      .map((mid) => ctx.idx.charById.get(mid))
+      .filter((ch): ch is Character => Boolean(ch && ch.isAlive !== false));
+    if (members.length > 0) {
+      synthesizeFactionProgram(faction, realm, members, w);
+    }
+  }
+```
+**REPLACE:**
+```ts
+  let urgentFactionProgram: ReturnType<typeof synthesizeFactionProgram> = null;
+  for (const faction of ctx.factionsByRealm.get(realm.id) || []) {
+    const members = (faction.members || [])
+      .map((mid) => ctx.idx.charById.get(mid))
+      .filter((ch): ch is Character => Boolean(ch && ch.isAlive !== false));
+    if (members.length > 0) {
+      const prog = synthesizeFactionProgram(faction, realm, members, w);
+      if (prog && (!urgentFactionProgram || prog.urgency > urgentFactionProgram.urgency)) {
+        urgentFactionProgram = prog;
+      }
+    }
+  }
+  const d4Live =
+    (w as WorldState & { depthFlags?: { institutional_memory?: string } }).depthFlags
+      ?.institutional_memory === 'LIVE';
+  if (
+    d4Live &&
+    urgentFactionProgram &&
+    urgentFactionProgram.urgency >= 0.65 &&
+    urgentFactionProgram.targetDomain === 'taxPolicy' &&
+    realm.budget?.taxPolicy &&
+    realm.budget.taxPolicy !== 'Low'
+  ) {
+    const idxTax = TAX_TIERS.indexOf(realm.budget.taxPolicy);
+    if (idxTax > 0) realm.budget.taxPolicy = TAX_TIERS[idxTax - 1];
+  }
+```

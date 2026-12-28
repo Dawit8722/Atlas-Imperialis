@@ -1,7 +1,31 @@
-import type { EconomyState, FoodSecurityState } from './economy';
-import type { SiegeState, ActiveWar, Regiment, Army, BattleTactic, RecentBattleMarker } from './warfare';
+import type { CommodityType, EconomyState, FoodSecurityState } from './economy';
+import type {
+  CanonicalLedgerEntry,
+  CausalEdgeRecord,
+  CharacterDispositionState,
+  DepthFlags,
+  FactionProgram,
+  RealmInstitutionalMemory,
+  RippleObligation,
+  SettlementLaborAndNeedState,
+  ShadowDisagreementRecord,
+} from './depth';
+import type { SiegeState, ActiveWar, Regiment, Army, BattleTactic, RecentBattleMarker, WarBattleRecord, NavalFleet, ShipClass } from './warfare';
 import type { HeraldryConfig } from '../engine/heraldry';
 import type { CompendiumBookConfig, CompendiumPlate } from './compendium';
+import type {
+  BeliefSystem,
+  EcumenicalSynodRecord,
+  MinorityPolicy,
+  NuminousEventRecord,
+  ProceduralReligionSpec,
+  VeneratedFigure,
+} from './religion';
+import type { CultureNamingPool, ProceduralCultureSpec } from './culture';
+
+export * from './religion';
+export * from './culture';
+export type TerrainAffinity = 'coastal' | 'mountain' | 'forest' | 'arid' | 'steppe' | 'temperate';
 
 export interface CoatOfArmsData {
   symbol: string;
@@ -100,6 +124,14 @@ export type CourtRole =
   | 'Steward'
   | 'Spymaster'
   | 'Court Chaplain'
+  | 'Grand Admiral'
+  | 'Master of the Mint'
+  | 'High Archivist'
+  | 'Lord Constable'
+  | 'Caravan Warden'
+  | 'Grand Inquisitor'
+  | 'High Almoner'
+  | 'Keeper of Rites'
   | 'Court Champion'
   | 'Court Physician'
   | 'Court Antiquarian'
@@ -126,7 +158,8 @@ export type CourtRole =
   | 'Village Bailiff'
   | 'Yeoman Miller'
   | 'Village Herbalist'
-  | 'Wandering Bard';
+  | 'Wandering Bard'
+  | 'Rebel Leader';
 
 export type TitleTier = 'Emperor' | 'King' | 'Duke' | 'Count' | 'Baron' | 'Mayor' | 'Commoner';
 
@@ -205,6 +238,7 @@ export interface Character {
   warTraitEvents?: string[];
   // Childhood Growth, Evolution, Fosterage & Apprenticeship (traits lock at age 21)
   traitsLockedAt21?: boolean;
+  comingOfAgeCompleted?: boolean;
   childhoodFocus?: 'diplomacy' | 'martial' | 'stewardship' | 'intrigue' | 'learning';
   fosterRealmId?: string;
   apprenticeshipType?: 'Squire & Knighthood' | 'Stewardship Guild' | 'Chancery Clerk' | 'Scholastic Abbey' | 'Shadowcraft';
@@ -213,6 +247,13 @@ export interface Character {
 
   // Psychological & Political Drivers
   aiArchetype: AIArchetype;
+  personalityWeights?: {
+    ambition: number;
+    ruthlessness: number;
+    piety: number;
+    thrift: number;
+    archetypeLabel: 'Thrifty Builder' | 'Ruthless Tyrant' | 'Zealous Reformer' | 'Reckless Conqueror' | 'Balanced Sovereign';
+  };
   stress: number;
   stressLevel: 0 | 1 | 2 | 3;
   stressCopingMechanism?: string;
@@ -225,6 +266,8 @@ export interface Character {
   tragicFlaw: string;
   darkSecret: string;
   sacredOath: string;
+  dispositionState?: CharacterDispositionState;
+  secretAffordanceKind?: string;
 
   // Secrets & Blackmail Hooks
   knownSecrets: string[];
@@ -249,8 +292,17 @@ export interface Character {
     targetName: string;
     motive: string;
     progress: number;
+    startedYear?: number;
+    isCovert?: boolean;
+    coConspiratorIds?: string[];
+    secretLeveraged?: string;
   };
   lastMurderPlotYear?: number;
+  lastIntrigueSchemeYear?: number;
+  spyNetworkStrength?: number; // 0 to 100
+  infiltratedRealmIds?: string[];
+  counterEspionageActive?: boolean;
+  knownCharacterSecrets?: KnownCharacterSecret[];
 
   coatOfArms?: CoatOfArmsData;
   isNobleHouse?: boolean;
@@ -300,6 +352,7 @@ export interface Character {
 
   vassalIds?: string[];
   regentId?: string;
+  regencyReason?: 'Minority' | 'Incapacitated' | 'Royal Captivity' | 'Nervous Collapse' | 'Personal Union Viceroy';
   guardianId?: string;
 
   crimes?: CrimeRecord[];
@@ -310,6 +363,10 @@ export interface Character {
   monthsPregnant?: number;
   pregnantBy?: string;
   conceivedInWedlockWith?: string;
+  postpartumCooldownMonths?: number;
+  consecutivePregnancyLosses?: number;
+  hasAppearedInChronicle?: boolean;
+  isLandedOrTitled?: boolean;
   trueLoveId?: string;
   netLibidoPressure?: number;
   motherId?: string;
@@ -348,6 +405,25 @@ export interface Character {
   formerTitle?: string;
   oathbreakerUntilYear?: number;
   trucebreakerUntilYear?: number;
+  religionId?: string;
+  realmReligionId?: string;
+  cultureId?: string;
+  realmCultureId?: string;
+  captorId?: string;
+  hostageAtRealmId?: string;
+  hostageUntilYear?: number;
+  excommunicatedYear?: number;
+  travellingToBurgId?: string;
+  travelReturnYear?: number;
+  wardMentorId?: string;
+  lifestyleState?: CharacterLifestyleState;
+  devotion?: number; // 0..1
+  affectiveState?: string;
+  sanctityScore?: number;
+  clericalOfficeId?: string;
+  isOnPilgrimage?: boolean;
+  pilgrimageReturnYear?: number;
+  famineReliefActions?: number;
 }
 
 export type SkillPassionKey =
@@ -511,8 +587,24 @@ export interface Burg {
   // Socioeconomic Classes & Living Standards
   strata?: Record<string, any>;
   standardOfLiving?: number;
+  laborAndNeedState?: SettlementLaborAndNeedState;
   unrest?: number;
+  unrestFloor?: number;
   riotCooldownMonths?: number;
+  religionId?: string;
+  cultureId?: string;
+  minorityCulture?: string;
+  minorityCultureId?: string;
+  minorityReligion?: string;
+  minorityReligionId?: string;
+  syncreticFolkwayNoted?: boolean;
+  culturalGrievanceUnrest?: number;
+  assimilationProgress?: number;
+
+  // Geographic Mines & Quarry Concessions
+  mines?: BurgMine[];
+  mineRoyaltyBonus?: number;
+  mineDevBonusYr?: number;
 
   // Bespoke Settlement Development, Devastation & Glacial Urbanization
   buildingSlots?: Record<string, BurgBuildingSlotState>;
@@ -523,6 +615,7 @@ export interface Burg {
   lastConqueredYear?: number;
   pacifiedUntilYear?: number;
   recentConquestCount?: number;
+  rebellionCooldownUntilYear?: number;
   lockedFromAutoSim?: boolean;
   coatOfArms?: CoatOfArmsData;
   customHeraldry?: boolean;
@@ -549,6 +642,106 @@ export interface Burg {
     isCoastal: boolean;
     isRiver: boolean;
   };
+  rollingPeakPop10Yr?: number;
+  laborScarcityMult?: number;
+  hasHeresy?: boolean;
+  heresySectName?: string;
+  heresyOriginYear?: number;
+  heresySpreadPressure?: number;
+  dominantSystemId?: string;
+  minoritySystemCounts?: Record<string, number>;
+  dissidentConventicleId?: string;
+  religiousUnrest?: number;
+  culturalDriftTargetId?: string;
+  culturalDriftProgress?: number;
+  reconstructionBoostUntilYear?: number;
+  seizedByMercenaryId?: string;
+  brigandageThreat?: number;
+  culturalExposureByCulture?: Record<string, number>;
+  grievancePetitionPending?: {
+    type: 'tax_relief' | 'grain_dole' | 'guild_charter' | 'serf_emancipation';
+    issuedYear: number;
+    monthsWaiting: number;
+  };
+  adoptedTechIds?: string[];
+  innovationProgress?: Record<string, BurgInnovationProgress>;
+  lastBlastFurnaceUnrestYear?: number;
+  lastBombardBreachYear?: number;
+  censorshipUnrestScore?: number;
+  constructionQueue?: ConstructionProject[];
+}
+
+export type ConstructionProjectKind = 'building' | 'ship' | 'rebuild' | 'grand_project';
+
+export interface ConstructionProject {
+  id: string;
+  burgId: string;
+  kind: ConstructionProjectKind;
+  name: string;
+  slotId?: string;
+  targetLevel?: number;
+  category?: 'economic' | 'military' | 'civic' | 'ecclesiastical' | 'maritime' | 'wonder';
+  shipClass?: ShipClass;
+  shipCount?: number;
+  rebuildFraction?: number;
+  totalMonths: number;
+  monthsRemaining: number;
+  progressPct: number; // 0 to 100
+  startedYear: number;
+  startedMonth: number;
+  estimatedEndYear: number;
+  totalGoldCost: number;
+  devGain?: number;
+  carryingCapBonus?: number;
+  garrisonBonus?: number;
+  unrestDelta?: number;
+  isTradeRole?: boolean;
+  isWonder?: boolean;
+  payerMode?: 'sovereign' | 'personal';
+  pausedReason?: string;
+  fundedByActorId?: string;
+  fundedByRealmId?: string;
+}
+
+export interface KnownCharacterSecret {
+  targetId: string;
+  targetName: string;
+  secret: string;
+  discoveredYear: number;
+  severity: 'Scandal' | 'Crime' | 'High Treason';
+  isFabricated?: boolean;
+  usedForBlackmail?: boolean;
+}
+
+export type MineGrade = 'Surface Seam' | 'Deep Vein' | 'Rich Lode' | 'Imperial Motherlode';
+
+export interface BurgMine {
+  id: string;
+  name: string;
+  commodity: CommodityType;
+  grade: MineGrade;
+  monthlyOutput: number;
+  reservesRemaining: number; // 0 to 100
+  yearlyDepletionRate: number;
+  inputsRequired: CommodityType[];
+  devBonusYr: number;
+  royaltyGoldMo: number;
+  populationDrawBonus: number;
+  minersCount: number;
+  hazardLevel: number; // 0 to 1
+  exhausted?: boolean;
+  lastIncidentYear?: number;
+  extractionMethod?:
+    | 'Deep Shaft'
+    | 'Open Quarry'
+    | 'Alluvial Placer'
+    | 'Brine Pan'
+    | 'Fumarole Pit'
+    | 'Tidal Dredge';
+  byproductCommodity?: CommodityType;
+  byproductOutput?: number;
+  discoveredYear?: number;
+  specialtyTrait?: string;
 }
 
 export interface BurgBuildingSlotState {
@@ -603,6 +796,8 @@ export interface TradeRoute {
   primaryGood: string;
   isMaritime: boolean;
   isCustom?: boolean;
+  blockedUntilMonth?: number;
+  blockedMonthsRemaining?: number;
 }
 
 export type { SiegeState, ActiveWar, Regiment, Army, FoodSecurityState };
@@ -658,7 +853,13 @@ export interface County {
   duchyName?: string;
   color?: string;
   culture?: string;
+  cultureId?: string;
+  minorityCulture?: string;
+  minorityCultureId?: string;
   religion?: string;
+  religionId?: string;
+  minorityReligion?: string;
+  minorityReligionId?: string;
   baronyBurgIds?: string[];
   coatOfArms?: CoatOfArmsData;
   customHeraldry?: boolean;
@@ -690,6 +891,8 @@ export interface RealmBudgetReport {
   religiousPatronage?: number;
   buildingSubsidies: number;
   loanInterest: number;
+  tributeIncome?: number;
+  tributePaid?: number;
   netBalance: number;
     /** NEW: configured civil-list rate as a percentage, for statement disclosure. */
   civilListRatePct?: number;
@@ -745,8 +948,10 @@ export interface RealmBudgetState {
   lastLoanMonth?: number;
   lastReport: RealmBudgetReport;
   pendingCycleTotals?: {
+    domainTax?: number;
     scutageAndAidsIncome?: number;
     customsTariffs?: number;
+    mintingIncome?: number;
     ransomsPaid?: number;
     administrationAndJustice?: number;
     diplomacyAndPatronage?: number;
@@ -754,12 +959,15 @@ export interface RealmBudgetState {
     buildingSubsidies?: number;
     debtIssued?: number;
     debtRepaid?: number;
+    loanInterest?: number;
     privyContribution?: number;
     debasementProceeds?: number;
     fleetCharter?: number;
     militaryCapex?: number;
     plunderAndIndemnityIncome?: number;
     indemnityPaid?: number;
+    tributeIncome?: number;
+    tributePaid?: number;
   };
   financialJournal?: RealmFinancialJournalEntry[];
   periodHistory?: RealmFinancialPeriodSnapshot[];
@@ -788,6 +996,17 @@ export type AllianceType =
   | 'Dynastic Marriage Pact'
   | 'Mercantile League';
 
+export interface CouncilActionLogEntry {
+  year: number;
+  office: string;
+  localizedTitle: string;
+  councillorId?: string;
+  councillorName: string;
+  taskLabel: string;
+  summary: string;
+  domain: 'economy' | 'military' | 'diplomacy' | 'intrigue' | 'religion' | 'civic';
+}
+
 export interface Realm {
   id: string;
   name: string;
@@ -795,7 +1014,12 @@ export interface Realm {
   rulerId: string;
   capitalBurgId: string;
   culture: string;
+  cultureId?: string;
   religion: string;
+  religionId?: string;
+  successionLaw?: SuccessionLaw;
+  bondedLaborPool?: number;
+  unrestPenalty?: number;
   government: string;
   societyType?: string;
   foundingLegend: string;
@@ -819,7 +1043,10 @@ export interface Realm {
   foundedBySecession?: boolean;
   elevatedTierCount?: number;
   preferredBattleTactic?: BattleTactic;
-  councilTasks?: Partial<Record<'Chancellor' | 'Marshal' | 'Steward' | 'Spymaster' | 'Court Chaplain', string>>;
+  councilTasks?: Partial<Record<string, string>>;
+  councilLog?: CouncilActionLogEntry[];
+  archivedCouncilLogsByYear?: Record<number, number>;
+  lastCouncilYear?: number;
   treasury?: number;             // Crown Fisc (EU4 State Purse)
   budget?: RealmBudgetState;
   tyranny?: number;              // 0-100 Crown judicial tyranny (Noble revolts escalate at >= 65)
@@ -828,12 +1055,69 @@ export interface Realm {
   lastFrontierCharterYear?: number;
   lastBillProposalYear?: number;
   lastWarDeclaredYear?: number;
+  lastSecessionYear?: number;
+  lastCivilWarYear?: number;
   warExhaustion?: number;                  // 0-100 persistent realm war fatigue
   lastConqueredYear?: number;              // Most recent year territory/throne was conquered
   recentlyConqueredUntilYear?: number;     // Window during which reconquest triggers double-conquest penalties
   recentConquestCount?: number;            // Cumulative recent conquest upheaval count
   pacificationPenaltyUntilYear?: number;   // Conqueror fiscal pacification burden window
   pacificationPenaltyRate?: number;        // Ongoing monthly Crown Fisc pacification burden
+  overextensionScore?: number;             // Dynamic aggregate conquest overextension
+  realmLaws?: RealmLaws;                   // Randomized per-realm laws tailored to government type
+  lastNaturalEventYear?: number;           // Throttle natural event frequency per realm
+  lastNaturalEventMonth?: number;
+  suzerainRealmId?: string;
+  /** @deprecated Legacy save compatibility only; duration is driven dynamically by war score and tyranny. */
+  tributaryUntilYear?: number;
+  tributaryRatePct?: number;
+  tributaryRate?: number;
+  tributeStartedYear?: number;
+  /** 0-100 dynamic grip of the tributary yoke; breaks naturally when it falls to 0. */
+  tributaryBondageScore?: number;
+  /** 0-100 victory war score at subjugation; stronger defeats anchor bondage longer. */
+  tributaryWarScoreAtSubjugation?: number;
+  /** 0-100 resentment accumulated from suzerain tyranny, harsh extraction, and unrest. */
+  tributaryTyrannyPressure?: number;
+  personalUnionWithRealmId?: string;
+  regentId?: string;
+  tradePrivilegeToRealmId?: string;
+  tradePrivilegeRate?: number;
+  tradePrivilegeUntilYear?: number;
+  clericalDossier?: ClericalDossier;
+  lastBorderRaidYear?: number;
+  lastCataclysmYear?: number;
+  governmentType?: 'Feudal Monarchy' | 'Merchant Republic' | 'Theocracy' | 'Elective Crown';
+  elevationPetition?: RealmElevationPetition;
+  beliefSystemId?: string;
+  minorityPolicy?: MinorityPolicy;
+  sanctionDeadlineYear?: number;
+  isExcluded?: boolean;
+  activeSacredLaws?: string[];
+}
+
+export interface RealmElevationPetition {
+  targetTier: 'Duke' | 'King';
+  targetTitleId: string;
+  targetTitleName: string;
+  proposedRealmName: string;
+  petitionerRulerId: string;
+  startedYear: number;
+  requiredYears: number;
+  progressYears: number;
+  upkeepPaidTotal: number;
+  interruptedCount: number;
+  lastTickYear: number;
+}
+
+export interface CultureLanguageInteraction {
+  targetCultureId: string;
+  targetCultureName: string;
+  targetFamily: string;
+  relation: 'superstrate' | 'substrate' | 'adstrate' | 'liturgical';
+  loanPrefixes?: string[];
+  loanSuffixes?: string[];
+  note: string;
 }
 
 export interface Culture {
@@ -844,12 +1128,16 @@ export interface Culture {
   folklore: string;
   languageGroup: string;
   linguisticFamily?: string;
+  dialectSignature?: string;
+  languageInteractions?: CultureLanguageInteraction[];
   martialTradition?: string;
   architectureStyle?: string;
   customs?: string[];
   color: string;
   burgPrefixes?: string[];
   burgSuffixes?: string[];
+  namingPool?: CultureNamingPool;
+  proceduralSpec?: ProceduralCultureSpec;
 }
 
 export interface Religion {
@@ -859,14 +1147,20 @@ export interface Religion {
   doctrine: string;
   sacredMyth: string;
   holySiteBurgId: string;
+  centerBurgId?: string;
   symbol: string;
   color: string;
   theologyFamily?: string;
   clergyTitle?: string;
+  sanctuaryNoun?: string;
   sacredText?: string;
   pilgrimageRite?: string;
   tenets?: string[];
   zealousness?: number;
+  zealTension?: number;
+  followerBurgsCount?: number;
+  proceduralSpec?: ProceduralReligionSpec;
+  beliefSystem?: BeliefSystem;
 }
 
 export type BiomeType =
@@ -891,6 +1185,22 @@ export interface River {
   name: string;
   points: [number, number][];
   width?: number;
+}
+
+export type WaterBodyKind = 'ocean' | 'sea' | 'bay' | 'strait' | 'lake' | 'river';
+
+export interface WaterBodyLabel {
+  id: string;
+  name: string;
+  kind: WaterBodyKind;
+  x: number;
+  y: number;
+  /** Optional label rotation in radians, normalized to [-PI/2, PI/2] for readable orientation. */
+  angle?: number;
+  /** Approximate cell count or hydraulic weight used for visual hierarchy and zoom visibility. */
+  areaCells: number;
+  /** Dominant nearby culture used to name this water body. */
+  culture?: string;
 }
 
 export interface WorldCell {
@@ -922,6 +1232,10 @@ export interface WorldCell {
   isManualForest?: boolean;
   ancientKingdomId?: string;
   deJureDuchyId?: string;
+  cultureId?: string;
+  minorityCultureId?: string;
+  religionId?: string;
+  minorityReligionId?: string;
 }
 
 export interface SagaStory {
@@ -949,6 +1263,7 @@ export interface SagaStory {
 }
 
 export interface WarChronicleChapter {
+  id?: string;
   year: number;
   title: string;
   summary: string;
@@ -972,7 +1287,54 @@ export interface WarChronicleData {
   territoryChanged?: string;
   treatySummary?: string;
   alliesInvolved?: string[];
+  isCivilConflict?: boolean;
+  battleLog?: WarBattleRecord[];
   chapters: WarChronicleChapter[];
+}
+
+export interface ArchivedHistoryHighlight {
+  id: string;
+  title: string;
+  category: string;
+  realmId?: string;
+  primaryActorId?: string;
+  summary?: string;
+}
+
+export interface ArchivedHistoryRealmStats {
+  total: number;
+  wars: number;
+  battles: number;
+  rebellions: number;
+  trials: number;
+  diplomacy: number;
+  cataclysms: number;
+  foundings: number;
+  religious: number;
+  casualties: number;
+}
+
+export interface ArchivedHistoryYearBucket {
+  wars: number;
+  battles: number;
+  rebellions: number;
+  coronations: number;
+  trials: number;
+  plots: number;
+  diplomacy: number;
+  cataclysms: number;
+  foundings: number;
+  totalEvents?: number;
+  successions?: number;
+  religious?: number;
+  dynastic?: number;
+  cultural?: number;
+  economic?: number;
+  casualties?: number;
+  byRealm?: Record<string, ArchivedHistoryRealmStats>;
+  crimesByType?: Record<string, number>;
+  notableActors?: Record<string, number>;
+  highlights?: ArchivedHistoryHighlight[];
 }
 
 export interface HistoricalEvent {
@@ -996,6 +1358,11 @@ export interface HistoricalEvent {
   realmId?: string;
   warRecord?: WarChronicleData;
   meta?: Record<string, any>;
+  causeEventId?: string;
+  rootCauseTag?: string;
+  tags?: string[];
+  chainId?: string;
+  sourceSystem?: string;
 }
 
 export type BorderKind =
@@ -1204,6 +1571,8 @@ export interface Holding {
   lastConqueredYear?: number;
   pacifiedUntilYear?: number;
   recentConquestCount?: number;
+  lastContestedYear?: number;
+  contestCooldownUntilYear?: number;
 }
 
 export interface Claim {
@@ -1234,7 +1603,13 @@ export interface Epidemic {
 export interface CadetHouse {
   name: string;
   parentDynasty: string;
+  connectedHouse?: string;
+  seatName?: string;
   founderId: string;
+  founderName?: string;
+  foundedYear?: number;
+  formationCause?: string;
+  formationSummary?: string;
   prestige: number;
   coatOfArms?: CoatOfArmsData;
   feudTargetDynasty?: string | null;
@@ -1270,7 +1645,32 @@ export type CrimeType =
   | 'Heresy'
   | 'Plot Against Liege'
   | 'Refuse Levy'
-  | 'Tax Evasion';
+  | 'Tax Evasion'
+  | 'Lèse-Majesté'
+  | 'Illegal Fortification'
+  | 'Private Warfare'
+  | 'Foreign Pension'
+  | 'Heir Abduction'
+  | 'Succession Fraud'
+  | 'Unlawful Enclosure'
+  | 'Ransom Betrayal'
+  | 'Banner Desertion'
+  | 'Plundering Allies'
+  | 'Unlawful Dueling'
+  | 'Border Raiding'
+  | 'Simony'
+  | 'Usury Predation'
+  | 'False Weights'
+  | 'Relic Forgery'
+  | 'Seditious Libel'
+  | 'Harbor Wrecking'
+  | 'Smuggling'
+  | 'Arson'
+  | 'Witchcraft'
+  | 'Poaching'
+  | 'Bribery'
+  | 'Perjury'
+  | 'Poisoning';
 
 export type PunishmentType =
   | 'Execution'
@@ -1308,6 +1708,11 @@ export interface CrimeRecord {
   perpetratorId?: string;
   monthRecorded?: number;
   discoveredById?: string;
+  isSacredTabooViolation?: boolean;
+  isInsolventDebt?: boolean;
+  accusedIsClergy?: boolean;
+  culturalRansomExempt?: boolean;
+  wasConsensualMock?: boolean;
 }
 
 export interface OpinionMod {
@@ -1367,8 +1772,14 @@ export type JudicialSentenceType =
   | 'Demand Hostage'
   | 'Wergild / Fine'
   | 'Public Penance'
+  | 'Pilgrimage Penance'
   | 'Royal Pardon Sale'
   | 'Stocks / Strip Title'
+  | 'Branding & Pillory'
+  | 'Flogging / Whipping'
+  | 'Mutilation / Blinding'
+  | 'Outlawry'
+  | 'Oubliette'
   | 'Acquittal';
 
 export interface JudicialSentenceRecord {
@@ -1385,6 +1796,8 @@ export interface JudicialSentenceRecord {
   burgId?: string;
   crimeId?: string;
   crime: string;
+  victimId?: string;
+  victimName?: string;
   gravity?: number;
   evidenceStrength?: EvidenceStrength;
   crossClassTag?: string;
@@ -1398,6 +1811,7 @@ export interface JudicialSentenceRecord {
   canAppealToKing: boolean;
   status: 'Enforced' | 'Pending Appeal' | 'Overturned by King' | 'Commuted by King' | 'Upheld by King';
   appealResolutionNote?: string;
+  culturalReligiousNote?: string;
 }
 
 export type SuccessionLaw = 'Primogeniture' | 'Partition' | 'Seniority' | 'Elective';
@@ -1416,6 +1830,8 @@ export interface RealmLaws {
   consanguinity?: ConsanguinityLaw;
   foreignMarriage?: ForeignMarriageLaw;
   foreignInheritance?: ForeignInheritanceLaw;
+  censorship?: boolean;
+  activeLawCodes?: string[];
 }
 
 export type VotingSystemReform = 'Plurality (FPTP)' | 'Ranked-Choice (IRV)' | 'Proportional Representation';
@@ -1496,6 +1912,8 @@ export interface CouncilBill {
   votes: CouncilorVote[];
   ayePct: number;
   status: 'Deliberating' | 'Consensus Reached' | 'Rejected' | 'Enacted';
+  realmId?: string;
+  realmName?: string;
 }
 
 export interface ReformPilot {
@@ -1509,7 +1927,14 @@ export interface ReformPilot {
 }
 
 export interface GovernanceHealthMetrics {
-  regimeType: 'Autocratic Patronage' | 'Transitional State' | 'Constitutional Commonwealth' | 'Deliberative Democracy';
+  regimeType:
+    | 'Autocratic Patronage'
+    | 'Transitional State'
+    | 'Constitutional Commonwealth'
+    | 'Deliberative Democracy'
+    | 'Syndic Oligarchy'
+    | 'Chartered Constitutionalism'
+    | 'Bureaucratic Absolutism';
   democraticIndex: number;
   corruptionRisk: number;
   civicTrust: number;
@@ -1546,6 +1971,13 @@ export type {
   FiscalProfile,
 } from './economy';
 import type { BurgMarket, BankLoan, FiscalProfile } from './economy';
+import type {
+  InvestitureStance,
+  PilgrimageRoute,
+  SacredOrder,
+  SacredRelic,
+  TithePolicy,
+} from './religion';
 
 export type TradeNodePolicy = 'Collect' | 'Steer';
 
@@ -1669,6 +2101,7 @@ export interface WorldState {
   tradeNetwork?: TradeNetwork;
   armies?: Army[];
   rivers?: River[];
+  waterBodies?: WaterBodyLabel[];
   continents?: ContinentSummary[];
   paintRevision?: number;
   territoryRevision?: number;
@@ -1684,7 +2117,10 @@ export interface WorldState {
   lastPlagueYear?: number;
   cadetHouses?: Record<string, CadetHouse>;
   judicialSentences?: JudicialSentenceRecord[];
+  archivedJudicialStatsByYear?: Record<number, { total: number; executions: number }>;
+  archivedHistoryCountsByYear?: Record<number, ArchivedHistoryYearBucket>;
   lockedDownProvinces?: string[];
+  lastSimulationWarnings?: string[];
   foreignNations?: ForeignNation[];
   realmLaws?: RealmLaws;
   politicalSystem?: PoliticalSystemState;
@@ -1700,15 +2136,60 @@ export interface WorldState {
   month?: number;
   economy?: EconomyState;
 
+  // Procedural Depth Extensions (Blueprint 9.0)
+  schemaVersion?: number;
+  nextEntityIdCounter?: number;
+  depthFlags?: DepthFlags;
+  shadowAuditLog?: ShadowDisagreementRecord[];
+  causalEdges?: CausalEdgeRecord[];
+  frozenEpochEndYears?: number[];
+  institutionalMemoryByRealm?: Record<string, RealmInstitutionalMemory>;
+  factionProgramsById?: Record<string, FactionProgram>;
+  pendingRipples?: RippleObligation[];
+  // Immutable Append-Only Canonical Ledger & Event Chain Indexes
+  canonicalLedger?: readonly CanonicalLedgerEntry[];
+  ledgerSeq?: number;
+  ledgerIdIndex?: Record<string, number>;
+  ledgerChainIndex?: Record<string, string[]>;
+  ledgerTagIndex?: Record<string, string[]>;
+  aiAutonomyAwakened?: boolean;
+
   // Commodity Markets & Fiscal State
   burgMarkets?: Record<string, BurgMarket>;
   bankLoans?: BankLoan[];
   fiscalProfiles?: Record<string, FiscalProfile>;
 
-  // Tactical Warfare & Active Sieges
+  // Tactical Warfare, Navies & Active Sieges
   activeSieges?: SiegeState[];
   activeWars?: ActiveWar[];
+  activeEraModulator?: {
+    id:
+      | 'golden_maritime_boom'
+      | 'little_ice_age'
+      | 'silver_inflation_glut'
+      | 'great_pestilence'
+      | 'schismatic_reformation'
+      | 'agrarian_harvest_age';
+    name: string;
+    startYear: number;
+    endYear: number;
+    foodMult: number;
+    tradeMult: number;
+    inflationDelta: number;
+    plagueRiskMult: number;
+    schismStrainMult: number;
+    description: string;
+  };
+  eraModulatorHistory?: Array<{
+    id: string;
+    name: string;
+    startYear: number;
+    endYear: number;
+    description: string;
+  }>;
+  preHistoryWarmupComplete?: boolean;
   recentBattles?: RecentBattleMarker[];
+  fleets?: NavalFleet[];
 
   // Macro-Statecraft Systems
   tradeNodes?: TradeNode[];
@@ -1726,15 +2207,229 @@ export interface WorldState {
   // Dual-Mode World Builder & Grand Strategy State
   appMode?: AppMode;
   playerRealmId?: string | null; // null = Observer / God Mode
+  /** Optional noble house selected by the player for focused event reporting (alongside the royal family). */
+  playerHouseName?: string | null;
   builderBaselineArchive?: string; // Dehydrated Day 1 creation snapshot for Rewind
   customRivers?: CustomRiver[];
   customBorders?: CustomBorderEdge[];
   borderKindOverrides?: Record<string, BorderKind>;
   mapPins?: MapPin[];
   pendingDiplomaticProposals?: DiplomaticProposal[];
+  pendingWorldEvents?: PendingWorldEvent[];
   compendiumConfig?: CompendiumBookConfig;
   pluginData?: Record<string, Record<string, unknown>>;
   lastGlobalAssassinationYear?: number;
+
+  // Master Blueprint Causal, Mercenary, Climate & Cataclysm Extensions
+  mercenaryCompanies?: MercenaryCompany[];
+  houseFeuds?: HouseFeud[];
+  climateEpoch?: ClimateEpochState;
+  activeDisasters?: ActiveDisaster[];
+  lastContinentalCataclysmYear?: number;
+  lastVolcanicYear?: number;
+  lastCultureHybridYear?: number;
+  lastReformationSchismYear?: number;
+  courtScholars?: CourtScholar[];
+  techState?: WorldTechState;
+
+  // Dynamic Religion, Relics, Pilgrimages, Sacred Orders & vNext Belief Systems
+  sacredRelics?: SacredRelic[];
+  pilgrimageRoutes?: PilgrimageRoute[];
+  sacredOrders?: SacredOrder[];
+  veneratedFigures?: VeneratedFigure[];
+  ecumenicalSynods?: EcumenicalSynodRecord[];
+  numinousEvents?: NuminousEventRecord[];
+}
+
+export type LifestyleDomain = 'Martial' | 'Stewardship' | 'Intrigue' | 'Diplomacy' | 'Learning';
+
+export interface LifestyleDeedEntry {
+  year: number;
+  domain: LifestyleDomain;
+  deed: string;
+  xp: number;
+}
+
+export interface CharacterLifestyleState {
+  activeDomain: LifestyleDomain;
+  masteries: string[];
+  domainXp: Record<LifestyleDomain, number>;
+  focusChangedYear: number;
+  lastUnlockMonth?: number;
+  lastUnlockYearByDomain?: Partial<Record<LifestyleDomain, number>>;
+  deedsLog: LifestyleDeedEntry[];
+}
+
+export interface CourtScholar {
+  id: string;
+  name: string;
+  characterId?: string;
+  realmId: string;
+  patronCharacterId: string;
+  discipline: LifestyleDomain;
+  learning: number;
+  loyalty: number;
+  annualStipend: number;
+  unpaidYears: number;
+  homeBurgId: string;
+  activeProjectTechId?: string;
+  createdYear: number;
+}
+
+export type TechCategory =
+  | 'Agriculture & Ecology'
+  | 'Metallurgy & Industry'
+  | 'Commerce & Finance'
+  | 'Military & Siege'
+  | 'Civic & Scholastic';
+
+export interface TechDefinition {
+  id: string;
+  name: string;
+  category: TechCategory;
+  tier: 1 | 2 | 3 | 4;
+  prerequisiteTechIds: string[];
+  requiredGoods: { commodity: CommodityType; minSupply: number }[];
+  quarterlyConsume?: { commodity: CommodityType; units: number }[];
+  requiredBuildings?: string[];
+  culturalAffinityTags: string[];
+  religiousAffinityTags: string[];
+  summary: string;
+}
+
+export interface BurgInnovationProgress {
+  techId: string;
+  progress: number;
+  startedYear: number;
+  leadScholarId?: string;
+}
+
+export interface WorldTechState {
+  firstMoverByTech: Record<string, { realmId: string; burgId: string; year: number; monopolyUntilYear: number }>;
+  leakedSecretsByTech?: Record<string, string[]>;
+  discoveryLog: { year: number; techId: string; burgId: string; realmId: string; isFirst: boolean }[];
+}
+
+export interface HouseFeud {
+  id: string;
+  houseA: string;
+  houseB: string;
+  originYear: number;
+  /** @deprecated Legacy save compatibility only; feuds persist or end based on live cross-house opinions. */
+  expiresYear?: number;
+  active?: boolean;
+  severity: number; // 10–100; fuels duel challenges, assassination plots, and marriage vetos
+  /** Cached weighted mean opinion (-100 to +100) between living members of the two houses. */
+  avgCrossHouseOpinion?: number;
+  /** 0–100 cooling progress earned through sustained neutral/positive cross-house opinions. */
+  reconciliationProgress?: number;
+  reason: string;
+  causeEventId?: string;
+}
+
+export interface ClimateEpochState {
+  type: 'Temperate Equilibrium' | 'Great Frost' | 'Prolonged Drought' | 'Golden Harvest';
+  startYear: number;
+  yearsRemaining: number;
+  harvestMult: number;
+  frozenSeaLanes: boolean;
+  winterHeatMult: number;
+}
+
+export interface ActiveDisaster {
+  id: string;
+  type: 'Great Fire' | 'River Flood' | 'Earthquake' | 'Storm Surge' | 'Locust Blight' | 'Volcanic Winter';
+  epicenterBurgId: string;
+  affectedBurgIds: string[];
+  affectedCountyIds: string[];
+  startYear: number;
+  monthsRemaining: number;
+  severity: 1 | 2 | 3;
+  blockedRouteIds?: string[];
+  causeEventId?: string;
+}
+
+export interface ClericalDossier {
+  sacrilegePoints: number;          // Accumulated from sacrilege, sanctuary breaches, cleric executions
+  grievanceScore?: number;
+  lastSacrilegeReason?: string;
+  warningIssuedYear?: number;      // Year the clerical legate issued formal monition
+  warningIssuedMonth?: number;
+  legateDemandGold?: number;       // Reparation demanded to avoid spiritual censure
+  interdictActive?: boolean;       // True = sacraments suspended, bells silenced across realm
+  interdictSinceYear?: number;
+  interdictSinceMonth?: number;
+  isExcommunicated?: boolean;
+  excommunicatedUntilYear?: number;
+  isSchismatic?: boolean;
+  schismFoundedYear?: number;
+  investitureStance?: InvestitureStance;
+  tithePolicy?: TithePolicy;
+  lastPolicyChangeYear?: number;
+  activeHeresyBurgCount?: number;
+  missionaryTargetBurgId?: string;
+  lastReconciliationYear?: number;
+}
+
+export interface MercenaryCompany {
+  id: string;
+  name: string;                    // e.g., "Free Crossbow Guild", "Armored Condottieri Banner"
+  captainName: string;
+  captainTrait?: string;
+  regimentType: 'Infantry' | 'Cavalry' | 'Ranged' | 'Spear' | 'Siege' | 'CulturalSpecial';
+  homeBurgId: string;              // Base city where they recruit and purchase gear
+  strength: number;                // Persistent headcount (depletes in battle!)
+  maxStrength: number;
+  upkeepPerMonth: number;
+  hiringFee: number;
+  contractedRealmId?: string;
+  unpaidMonths: number;
+  arrearsGold?: number;
+  isMutinous?: boolean;
+  seizedBurgId?: string;           // Town held as collateral when unpaid
+  seizedUntilYear?: number;
+  cultureId?: string;
+  originCulture?: string;
+  specialtyTag?: string;
+  description?: string;
+  captainId?: string;
+  veterancy?: number;
+  reputation?: number;
+  isSacredOrder?: boolean;
+  religionId?: string;
+}
+
+export interface WorldEventChoice {
+  id: string;
+  label: string;
+  summary: string;
+  consequencesLabel: string;
+  aiWeightTags?: string[];
+  diceCheck?: {
+    statName: 'Diplomacy' | 'Martial' | 'Stewardship' | 'Intrigue' | 'Learning' | 'Prowess';
+    dc: number;
+    advantageTraits?: string[];
+  };
+}
+
+export interface PendingWorldEvent {
+  id: string;
+  templateId: string;
+  realmId: string;
+  realmName: string;
+  actorId?: string;
+  actorName?: string;
+  burgId?: string;
+  burgName?: string;
+  neighborRealmId?: string;
+  neighborRealmName?: string;
+  year: number;
+  month: number;
+  season: string;
+  category: 'Economy' | 'Governance' | 'Religion' | 'Diplomacy' | 'Military' | 'Society';
+  title: string;
+  description: string;
+  choices: WorldEventChoice[];
 }
 
 export type DiplomaticProposalKind =

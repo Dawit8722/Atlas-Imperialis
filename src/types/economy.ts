@@ -164,6 +164,23 @@ export interface BurgMarket {
 // 3. PATRICIAN BANKING & SOVEREIGN LEVERAGE
 // ============================================================================
 
+export interface CollateralPledge {
+  id?: string;
+  loanId: string;
+  realmId: string;
+  burgId: string;
+  pledgeType: 'port_customs' | 'mine_royalty' | 'estate_lien';
+  pledgedSharePct: number;
+  foreclosed: boolean;          // Flips true if sovereign defaults or misses payments
+  expiresYear?: number;
+}
+
+export interface PatricianSyndicateShare {
+  syndicateHouse: string;       // e.g., "House of Vane", "House Bardi"
+  capitalPledged: number;
+  dividendShare: number;
+}
+
 export interface BankInstitution {
   id: string;
   name: string;
@@ -180,6 +197,25 @@ export interface BankInstitution {
   reputationDescription?: string;
   isSolvent?: boolean;
   opinionOfCrown?: number; // -100 to +100
+
+  // Medieval Patrician Consortium & Insolvency Extensions
+  specialty?:
+    | 'merchant_bourse'
+    | 'mining_consortium'
+    | 'maritime_exchange'
+    | 'military_order'
+    | 'lombard_broker'
+    | 'regional_clearinghouse';
+  regionalFocusRealmId?: string;
+  liquidityRatio?: number;           // treasury / (treasury + activePrincipal)
+  creditFreezeUntilYear?: number;
+  syndicateShares?: PatricianSyndicateShare[];
+  pledgedCollaterals?: CollateralPledge[];
+  lastInsolvencyYear?: number;
+  isMilitaryOrder?: boolean;         // Sacred Knightly Order banking entity
+  orderPatronFaithId?: string;
+  preceptoryBurgIds?: string[];
+  hostileRealmIds?: string[];        // Refuses loans to enemies of patron/home state
 }
 
 export interface BankLoan {

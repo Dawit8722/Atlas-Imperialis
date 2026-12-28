@@ -1,4 +1,4 @@
-import React, { useRef, useEffect, useState, useCallback, useMemo, useImperativeHandle } from 'react';
+import React, { useRef, useEffect, useLayoutEffect, useState, useCallback, useMemo, useImperativeHandle } from 'react';
 import { WorldState, WorldCell, Burg, Realm, County, Army, Point2D, TradeRoute, Season, WeatherEvent, SeasonalState, TerrainSimConfig, PaintBrushMode, MapMode, RouteClassification } from '../types/world';
 import { renderAtlasMap, AtlasRenderOptions } from '../engine/atlasMapRenderer';
 import { getArmyPositionAtProgress } from '../engine/armyPathfinding';
@@ -23,7 +23,7 @@ import {
   Users,
   Pencil,
 } from 'lucide-react';
-import { onAtlasLoaded, preloadAllAtlasBrushes, ReliefAtlasStyle, getForestBrushPreviewUrl } from '../engine/reliefAtlas';
+import { onAtlasLoaded, ReliefAtlasStyle, getForestBrushPreviewUrl } from '../engine/reliefAtlas';
 import { computeSeasonalState } from '../engine/weatherSimulation';
 import { CartographyStyle } from '../types/world';
 import { SelectionFocus, SelectedTerritoryMask, resolveHoveredTerritoryMask, resolveSelectedTerritoryMask } from '../engine/territorySelection';
@@ -37,6 +37,7 @@ export type MapLayer =
   | 'wind'
   | 'burgs'
   | 'rivers'
+  | 'waterNames'
   | 'relief'
   | 'reliefMountains'
   | 'reliefHills'
@@ -118,6 +119,9 @@ interface MapCanvasProps {
   onOpenNewWorldModal?: () => void;
   onRenameWorld?: (nextName: string) => void;
   simSpeed?: number;
+  isMapHidden?: boolean;
+  topHudStartSlot?: React.ReactNode;
+  leftHudSlot?: React.ReactNode;
 }
 
 const BRUSH_MODE_LABELS: Record<PaintBrushMode, string> = {
@@ -204,6 +208,9 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
   onOpenNewWorldModal,
   onRenameWorld,
   simSpeed = 1,
+  isMapHidden = false,
+  topHudStartSlot,
+  leftHudSlot,
 }, ref) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const staticCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -245,7 +252,6 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
   }, [world.appMode, isEditingPlate]);
 
   useEffect(() => {
-    preloadAllAtlasBrushes();
     const unsub = onAtlasLoaded(() => {
       setAtlasLoadedTick((t) => t + 1);
     });
@@ -254,9 +260,19 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
 
   // Camera Pan and Zoom state
   const [zoom, setZoom] = useState(1);
-  const [settledZoom, setSettledZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [viewport, setViewport] = useState<{ w: number; h: number }>({ w: 1200, h: 800 });
+  const [settledCam, setSettledCam] = useState<{ x: number; y: number; zoom: number }>({
+    x: 0,
+    y: 0,
+    zoom: 1,
+  });
   const zoomRef = useRef(1);
   zoomRef.current = zoom;
+  const panRef = useRef({ x: 0, y: 0 });
+  panRef.current = pan;
+  const viewportRef = useRef({ w: 1200, h: 800 });
+  viewportRef.current = viewport;
 
   const [fontsLoadedTick, setFontsLoadedTick] = useState(0);
 
@@ -281,12 +297,17 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      setSettledZoom((prev) => (Math.abs(prev - zoom) > 0.04 ? zoom : prev));
-    }, 100);
+      setSettledCam((prev) =>
+        Math.abs(prev.x - pan.x) > 0.5 ||
+        Math.abs(prev.y - pan.y) > 0.5 ||
+        Math.abs(prev.zoom - zoom) > 0.005
+          ? { x: pan.x, y: pan.y, zoom }
+          : prev
+      );
+    }, 80);
     return () => window.clearTimeout(timer);
-  }, [zoom]);
+  }, [pan.x, pan.y, zoom]);
 
-  const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isPanning, setIsPanning] = useState(false);
   const [panStart, setPanStart] = useState({ x: 0, y: 0 });
   const [isBrushing, setIsBrushing] = useState(false);
@@ -303,6 +324,9 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
   const dragStartClientRef = useRef<{ x: number; y: number } | null>(null);
   const paintRafRef = useRef<number | null>(null);
   const latestPaintClientRef = useRef<{ x: number; y: number } | null>(null);
+  const hoverRafRef = useRef<number | null>(null);
+  const latestHoverEventRef = useRef<{ clientX: number; clientY: number } | null>(null);
+  const scheduleDynamicRenderRef = useRef<() => void>(() => {});
   const touchStartClientRef = useRef<{ x: number; y: number } | null>(null);
   const touchPanMovedRef = useRef(false);
   const suppressClickUntilRef = useRef(0);
@@ -369,19 +393,23 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
     const container = containerRef.current;
     if (!container) return;
 
-    const applyInitialFit = () => {
-      if (hasFittedInitialRef.current) return;
+    const syncViewportAndInitialFit = () => {
       const rect = container.getBoundingClientRect();
       if (rect.width < 40 || rect.height < 40) return;
-      const fit = computeFitView();
-      setZoom(fit.zoom);
-      setSettledZoom(fit.zoom);
-      setPan(fit.pan);
-      hasFittedInitialRef.current = true;
+      const rw = Math.round(rect.width);
+      const rh = Math.round(rect.height);
+      setViewport((prev) => (prev.w === rw && prev.h === rh ? prev : { w: rw, h: rh }));
+      if (!hasFittedInitialRef.current) {
+        const fit = computeFitView();
+        setZoom(fit.zoom);
+        setPan(fit.pan);
+        setSettledCam({ x: fit.pan.x, y: fit.pan.y, zoom: fit.zoom });
+        hasFittedInitialRef.current = true;
+      }
     };
 
-    applyInitialFit();
-    const ro = new ResizeObserver(() => applyInitialFit());
+    syncViewportAndInitialFit();
+    const ro = new ResizeObserver(() => syncViewportAndInitialFit());
     ro.observe(container);
     return () => ro.disconnect();
   }, [computeFitView]);
@@ -566,29 +594,39 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
   const staticSeasonalState = useMemo(() => computeSeasonalState(1.0), []);
 
   // =========================================================================
-  // 1. STATIC CANVAS (Re-rasterizes sharply at settled zoom levels; zero lag during gesture)
+  // 1. STATIC CANVAS (Viewport-locked native DPR rasterization — razor-sharp at any zoom)
   // =========================================================================
-  useEffect(() => {
+  const settledZoomTier = settledCam.zoom < 1.25 ? 1 : settledCam.zoom < 2.2 ? 2 : 3;
+
+  useLayoutEffect(() => {
     const canvas = staticCanvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const dpr = Math.max(1.5, window.devicePixelRatio || 1);
-    const staticScale = Math.min(4.5, Math.max(2.0, dpr * Math.max(1, settledZoom)));
-    const targetW = Math.round(BASE_WIDTH * staticScale);
-    const targetH = Math.round(BASE_HEIGHT * staticScale);
+    const dpr = Math.min(2.5, Math.max(1.0, window.devicePixelRatio || 1));
+    const targetW = Math.max(1, Math.round(viewport.w * dpr));
+    const targetH = Math.max(1, Math.round(viewport.h * dpr));
 
     if (canvas.width !== targetW || canvas.height !== targetH) {
       canvas.width = targetW;
       canvas.height = targetH;
     }
 
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, targetW, targetH);
+
     ctx.save();
-    ctx.scale(staticScale, staticScale);
+    ctx.setTransform(
+      dpr * settledCam.zoom,
+      0,
+      0,
+      dpr * settledCam.zoom,
+      dpr * settledCam.x,
+      dpr * settledCam.y
+    );
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    ctx.clearRect(0, 0, BASE_WIDTH, BASE_HEIGHT);
 
     const { mesh, sim } =
       world.mesh && world.sim ? { mesh: world.mesh, sim: world.sim } : getCachedTerrainSim();
@@ -609,6 +647,7 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
           wind: activeLayers.wind,
           burgs: activeLayers.burgs,
           rivers: activeLayers.rivers,
+          waterNames: !!activeLayers.waterNames,
           relief: activeLayers.relief,
           reliefMountains: activeLayers.reliefMountains,
           reliefHills: activeLayers.reliefHills,
@@ -647,14 +686,15 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
         lockedDownProvinces: world.lockedDownProvinces,
         characters: world.characters,
         customRivers: world.customRivers,
+        waterBodies: world.waterBodies,
         customBorders: world.customBorders,
         borderKindOverrides: world.borderKindOverrides,
         zoomLevel:
-          zoomTier === 3
-            ? Math.max(2.2, settledZoom)
-            : zoomTier === 2
-            ? Math.min(2.19, Math.max(1.25, settledZoom))
-            : Math.min(1.24, settledZoom),
+          settledZoomTier === 3
+            ? Math.max(2.2, settledCam.zoom)
+            : settledZoomTier === 2
+            ? Math.min(2.19, Math.max(1.25, settledCam.zoom))
+            : Math.min(1.24, settledCam.zoom),
         visibleEntities: visibleEntitiesRef.current,
         paintRevision: world.paintRevision || 0,
       };
@@ -686,12 +726,18 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
     world.territoryRevision,
     world.burgRevision,
     world.customRivers,
+    world.waterBodies,
     world.customBorders,
     world.borderKindOverrides,
     world.tradeNetwork?.routes?.length,
     world.epidemics?.length,
-    Object.keys(world.lockedDownProvinces || {}).length,
-    settledZoom,
+    world.lockedDownProvinces?.length || 0,
+    settledCam.x,
+    settledCam.y,
+    settledCam.zoom,
+    settledZoomTier,
+    viewport.w,
+    viewport.h,
     selectedRealmId,
     selectedBurgId,
     circledBurgId,
@@ -703,7 +749,6 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
     reliefStyle,
     atlasLoadedTick,
     fontsLoadedTick,
-    zoomTier,
     activeLayers.political,
     activeLayers.feudal,
     activeLayers.heightmap,
@@ -712,6 +757,7 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
     activeLayers.wind,
     activeLayers.burgs,
     activeLayers.rivers,
+    activeLayers.waterNames,
     activeLayers.relief,
     activeLayers.reliefMountains,
     activeLayers.reliefHills,
@@ -730,9 +776,11 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
   const activeSelectionMask = useMemo<SelectedTerritoryMask | null>(() => {
     return resolveSelectedTerritoryMask({
       selectionFocus: activeSelectionFocus,
+      selectedRealmId,
       selectedCountyId,
       selectedBurgId,
       selectedCharacterId,
+      realms: world.realms,
       counties: world.counties,
       burgs: world.burgs,
       characters: world.characters,
@@ -740,9 +788,11 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
     });
   }, [
     activeSelectionFocus,
+    selectedRealmId,
     selectedCountyId,
     selectedBurgId,
     selectedCharacterId,
+    world.realms,
     world.counties,
     world.burgs,
     world.characters,
@@ -757,6 +807,7 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
       hoveredBurg,
       zoom,
       seaLevel,
+      selectionFocus,
       counties: world.counties,
       burgs: world.burgs,
       realms: world.realms,
@@ -768,9 +819,11 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
     hoveredCell,
     hoveredBurg,
     zoom,
+    selectionFocus,
     isBrushToolActive,
     isPanning,
     world.settings.terrainSim?.seaLevel,
+    world.realms,
     world.counties,
     world.burgs,
     world.characters,
@@ -782,6 +835,7 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
   const dynamicStateRef = useRef({
     world,
     isPlaying,
+    isMapHidden,
     simSpeed,
     activeLayers,
     seasonalState,
@@ -800,6 +854,7 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
     dynamicStateRef.current = {
       world,
       isPlaying,
+      isMapHidden,
       simSpeed,
       activeLayers,
       seasonalState,
@@ -813,10 +868,32 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
       routeCategory,
       activeMapStyle,
     };
-  });
+    scheduleDynamicRenderRef.current();
+  }, [
+    world,
+    isPlaying,
+    isMapHidden,
+    simSpeed,
+    activeLayers,
+    seasonalState,
+    currentSeason,
+    activeWeather,
+    selectedArmyId,
+    hoveredTerritoryMask,
+    draftRiverPoints,
+    draftRoutePoints,
+    draftBorderPoints,
+    routeCategory,
+    activeMapStyle,
+    zoom,
+    pan.x,
+    pan.y,
+    viewport.w,
+    viewport.h,
+  ]);
 
   // =========================================================================
-  // 2. DYNAMIC CANVAS (Caravans, Armies, Weather Particles - Continuous 60fps RAF)
+  // 2. DYNAMIC CANVAS (Caravans, Armies, Weather - Event-driven when paused, ~30fps when playing)
   // =========================================================================
   useEffect(() => {
     const canvas = dynamicCanvasRef.current;
@@ -824,23 +901,45 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    let rafId: number;
+    let rafId: number | null = null;
     let animTime = 0;
     let lastTime = performance.now();
+    let lastDrawTime = 0;
     let lastDynamicSig = '';
 
+    const scheduleFrame = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(renderDynamicFrame);
+    };
+    scheduleDynamicRenderRef.current = scheduleFrame;
+
     const renderDynamicFrame = (now: number) => {
+      rafId = null;
       const state = dynamicStateRef.current;
+      const isHidden =
+        state.isMapHidden || (typeof document !== 'undefined' && document.hidden);
+      if (isHidden) {
+        return;
+      }
+
+      // When playing smoothly, cap dynamic overlay redraws to ~30fps (32ms cadence) to halve GPU/CPU core load
+      if (state.isPlaying && lastDrawTime > 0 && now - lastDrawTime < 32) {
+        scheduleFrame();
+        return;
+      }
+
       const rawDt = Math.min(0.1, Math.max(0, (now - lastTime) * 0.001));
       lastTime = now;
       // Halt caravans, weather, and map motion completely when paused or on the starting screen
       const dt = state.isPlaying ? rawDt * (state.simSpeed || 1) : 0;
       animTime += dt;
 
-      const dpr = Math.max(1.5, window.devicePixelRatio || 1);
-      const dynScale = Math.min(3.5, Math.max(2.0, dpr * Math.min(2.0, Math.max(1, zoomRef.current))));
-      const targetW = Math.round(BASE_WIDTH * dynScale);
-      const targetH = Math.round(BASE_HEIGHT * dynScale);
+      const dpr = Math.min(2.5, Math.max(1.0, window.devicePixelRatio || 1));
+      const curVp = viewportRef.current;
+      const curPan = panRef.current;
+      const curZoom = zoomRef.current;
+      const targetW = Math.max(1, Math.round(curVp.w * dpr));
+      const targetH = Math.max(1, Math.round(curVp.h * dpr));
 
       // Idle GPU gate: when paused and nothing dynamic changed, skip redundant canvas redraws
       if (!state.isPlaying) {
@@ -855,10 +954,19 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
           hasActiveDraft && hoverWorldRef.current
             ? `${Math.round(hoverWorldRef.current.x)},${Math.round(hoverWorldRef.current.y)}`
             : '';
-        const occupiedCount = (state.world.holdings || []).filter((h) => Boolean(h.occupiedByRealmId)).length;
+        let occupiedCount = 0;
+        const hList = state.world.holdings;
+        if (hList) {
+          for (let hi = 0; hi < hList.length; hi++) {
+            if (hList[hi].occupiedByRealmId) occupiedCount++;
+          }
+        }
         const sig = [
           targetW,
           targetH,
+          Math.round(curPan.x),
+          Math.round(curPan.y),
+          Math.round(curZoom * 100),
           state.world.currentYear,
           state.world.paintRevision || 0,
           state.world.territoryRevision || 0,
@@ -885,26 +993,34 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
           state.activeLayers.caravans ? 1 : 0,
           state.currentSeason || '',
           Math.round((state.seasonalState?.phase || 0) * 10),
-          state.activeWeather || '',
-          Math.round(zoomRef.current * 20),
+          state.activeWeather?.id || state.activeWeather?.type || '',
         ].join('|');
         if (sig === lastDynamicSig && canvas.width === targetW && canvas.height === targetH) {
-          rafId = requestAnimationFrame(renderDynamicFrame);
+          // Idle & unchanged: stop scheduling RAF until state or hover changes
           return;
         }
         lastDynamicSig = sig;
       } else {
         lastDynamicSig = '';
       }
+      lastDrawTime = now;
 
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
       }
 
-      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, targetW, targetH);
-      ctx.scale(dynScale, dynScale);
+      ctx.save();
+      ctx.setTransform(
+        dpr * curZoom,
+        0,
+        0,
+        dpr * curZoom,
+        dpr * curPan.x,
+        dpr * curPan.y
+      );
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
 
@@ -1095,15 +1211,37 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
       }
 
       ctx.restore();
-      rafId = requestAnimationFrame(renderDynamicFrame);
+      if (state.isPlaying) {
+        scheduleFrame();
+      }
     };
 
-    rafId = requestAnimationFrame(renderDynamicFrame);
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        lastTime = performance.now();
+        scheduleFrame();
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    scheduleFrame();
 
     return () => {
-      cancelAnimationFrame(rafId);
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      if (hoverRafRef.current !== null) {
+        cancelAnimationFrame(hoverRafRef.current);
+        hoverRafRef.current = null;
+      }
     };
-  }, []); // Mounts once and runs continuously without interruptions!
+  }, []);
 
   // Mouse & Navigation Handlers
   const handleMouseDown = (e: React.MouseEvent) => {
@@ -1155,13 +1293,6 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
   };
 
   const handleMouseMove = (e: React.MouseEvent) => {
-    setMousePos({ x: e.clientX, y: e.clientY });
-    const container = containerRef.current;
-    if (container) {
-      const rect = container.getBoundingClientRect();
-      setHoverContainerPos({ x: e.clientX - rect.left, y: e.clientY - rect.top });
-    }
-
     if (isPanning) {
       setPan({
         x: e.clientX - panStart.x,
@@ -1172,6 +1303,11 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
 
     if (isBrushingRef.current) {
       latestPaintClientRef.current = { x: e.clientX, y: e.clientY };
+      const container = containerRef.current;
+      if (container) {
+        const rect = container.getBoundingClientRect();
+        setHoverContainerPos({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+      }
       if (paintRafRef.current === null) {
         paintRafRef.current = requestAnimationFrame(() => {
           paintRafRef.current = null;
@@ -1187,116 +1323,121 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
       return;
     }
 
-    if (isBrushToolActive) {
-      const rawWm = screenToWorld(e.clientX, e.clientY);
-      const wm = {
-        x: Math.max(0, Math.min(BASE_WIDTH, rawWm.x)),
-        y: Math.max(0, Math.min(BASE_HEIGHT, rawWm.y)),
-      };
-      hoverWorldRef.current = wm;
-      const cell = findCellAtPoint(wm);
-      if (cell) {
-        const seaLevel = world.settings.terrainSim?.seaLevel ?? 0.28;
-        const isLand = cell.elevation >= seaLevel;
-        const elevM = Math.round((cell.elevation - seaLevel) * 4200);
-        setHoverTerrainReadout((prev) =>
-          prev && prev.biome === cell.biome && prev.elevM === elevM && prev.isLand === isLand
-            ? prev
-            : { biome: cell.biome, elevM, isLand }
-        );
+    latestHoverEventRef.current = { clientX: e.clientX, clientY: e.clientY };
+    if (hoverRafRef.current !== null) return;
+    hoverRafRef.current = requestAnimationFrame(() => {
+      hoverRafRef.current = null;
+      const ev = latestHoverEventRef.current;
+      if (!ev) return;
+
+      setMousePos((prev) =>
+        prev.x === ev.clientX && prev.y === ev.clientY ? prev : { x: ev.clientX, y: ev.clientY }
+      );
+      const container = containerRef.current;
+      if (container) {
+        const rect = container.getBoundingClientRect();
+        const cx = ev.clientX - rect.left;
+        const cy = ev.clientY - rect.top;
+        setHoverContainerPos((prev) => (prev && prev.x === cx && prev.y === cy ? prev : { x: cx, y: cy }));
       }
-      return;
-    }
 
-    const wm = screenToWorld(e.clientX, e.clientY);
-    const vis = visibleEntitiesRef.current;
-    const { mesh, sim } =
-      world.mesh && world.sim ? { mesh: world.mesh, sim: world.sim } : getCachedTerrainSim();
-    const seaLevel = world.settings.terrainSim?.seaLevel || 0.28;
-
-    let foundArmy: Army | null = null;
-    let bestArmyHoverDist = 18 / Math.pow(Math.max(1, zoom), 0.45);
-    for (const army of world.armies || []) {
-      const pos = getArmyPositionAtProgress(army);
-      const d = Math.hypot(pos.x - wm.x, pos.y - wm.y);
-      if (d < bestArmyHoverDist) {
-        bestArmyHoverDist = d;
-        foundArmy = army;
+      if (isBrushToolActive) {
+        const rawWm = screenToWorld(ev.clientX, ev.clientY);
+        const wm = {
+          x: Math.max(0, Math.min(BASE_WIDTH, rawWm.x)),
+          y: Math.max(0, Math.min(BASE_HEIGHT, rawWm.y)),
+        };
+        hoverWorldRef.current = wm;
+        if (
+          draftRiverPoints.length > 0 ||
+          draftRoutePoints.length > 0 ||
+          draftBorderPoints.length > 0
+        ) {
+          scheduleDynamicRenderRef.current();
+        }
+        const cell = findCellAtPoint(wm);
+        if (cell) {
+          const seaLevel = world.settings.terrainSim?.seaLevel ?? 0.28;
+          const isLand = cell.elevation >= seaLevel;
+          const elevM = Math.round((cell.elevation - seaLevel) * 4200);
+          setHoverTerrainReadout((prev) =>
+            prev && prev.biome === cell.biome && prev.elevM === elevM && prev.isLand === isLand
+              ? prev
+              : { biome: cell.biome, elevM, isLand }
+          );
+        }
+        return;
       }
-    }
-    setHoveredArmy(foundArmy);
 
-    const effectiveHoverTier: 'realm' | 'duchy' | 'county' | 'burg' =
-      selectionFocus === 'realm'
-        ? 'realm'
-        : selectionFocus === 'duchy'
-        ? 'duchy'
-        : selectionFocus === 'county'
-        ? 'county'
-        : selectionFocus === 'burg'
-        ? 'burg'
-        : zoom < 1.25
-        ? 'duchy'
-        : zoom < 2.2
-        ? 'county'
-        : 'burg';
+      const wm = screenToWorld(ev.clientX, ev.clientY);
 
-    let foundBurg: Burg | null = null;
-    const canInteractWithBurgs =
-      activeLayers.burgs !== false &&
-      (selectionFocus === 'burg' || selectionFocus === 'auto');
-    if (!foundArmy && canInteractWithBurgs) {
-      // Consistent screen-space hover radius when zoomed in to settlement level (capitals stay clickable at regional zoom)
-      const baseScreenRadius = 18;
-      let bestHoverScore = baseScreenRadius / Math.max(0.6, zoom);
-      for (const burg of world.burgs) {
-        if (selectionFocus === 'auto' && zoom < 2.2 && !burg.isCapital) continue;
-        const by = burg.y;
-        const iconDist = Math.hypot(burg.x - wm.x, by - wm.y);
-        // Also allow hovering the village/city name directly below the icon at close zoom
-        let effectiveDist = iconDist;
-        if (zoom >= 1.9) {
-          const labelY = by + (burg.isCapital ? 19 : 13);
-          const dxLabel = Math.abs(wm.x - burg.x);
-          const dyLabel = Math.abs(wm.y - labelY);
-          const labelHalfW = Math.max(14, (burg.name.length * 3.2) / Math.max(0.85, zoom));
-          const labelHalfH = 7.5 / Math.max(0.85, zoom);
-          if (dxLabel <= labelHalfW && dyLabel <= labelHalfH) {
-            effectiveDist = Math.min(effectiveDist, Math.hypot(dxLabel * 0.35, dyLabel));
+      let foundArmy: Army | null = null;
+      let bestArmyHoverDist = 18 / Math.pow(Math.max(1, zoom), 0.45);
+      for (const army of world.armies || []) {
+        const pos = getArmyPositionAtProgress(army);
+        const d = Math.hypot(pos.x - wm.x, pos.y - wm.y);
+        if (d < bestArmyHoverDist) {
+          bestArmyHoverDist = d;
+          foundArmy = army;
+        }
+      }
+      setHoveredArmy((prev) => (prev?.id === foundArmy?.id ? prev : foundArmy));
+
+      let foundBurg: Burg | null = null;
+      const canInteractWithBurgs =
+        activeLayers.burgs !== false &&
+        (selectionFocus === 'burg' || selectionFocus === 'auto');
+      if (!foundArmy && canInteractWithBurgs) {
+        const baseScreenRadius = 18;
+        let bestHoverScore = baseScreenRadius / Math.max(0.6, zoom);
+        for (const burg of world.burgs) {
+          if (selectionFocus === 'auto' && zoom < 2.2 && !burg.isCapital) continue;
+          const by = burg.y;
+          const iconDist = Math.hypot(burg.x - wm.x, by - wm.y);
+          let effectiveDist = iconDist;
+          if (zoom >= 1.9) {
+            const labelY = by + (burg.isCapital ? 19 : 13);
+            const dxLabel = Math.abs(wm.x - burg.x);
+            const dyLabel = Math.abs(wm.y - labelY);
+            const labelHalfW = Math.max(14, (burg.name.length * 3.2) / Math.max(0.85, zoom));
+            const labelHalfH = 7.5 / Math.max(0.85, zoom);
+            if (dxLabel <= labelHalfW && dyLabel <= labelHalfH) {
+              effectiveDist = Math.min(effectiveDist, Math.hypot(dxLabel * 0.35, dyLabel));
+            }
+          }
+          if (effectiveDist < bestHoverScore) {
+            bestHoverScore = effectiveDist;
+            foundBurg = burg;
           }
         }
-        if (effectiveDist < bestHoverScore) {
-          bestHoverScore = effectiveDist;
-          foundBurg = burg;
-        }
       }
-    }
-    setHoveredBurg(foundBurg);
+      setHoveredBurg((prev) => (prev?.id === foundBurg?.id ? prev : foundBurg));
 
-    let foundRoute: TradeRoute | null = null;
-    if (!foundArmy && !foundBurg && world.tradeNetwork && activeLayers.routes !== false) {
-      for (const route of world.tradeNetwork.routes) {
-        if (zoomTier === 1 && route.type !== 'Imperial Highway' && !(route.type === 'Maritime Sea Lane' && route.distanceKm >= 220)) {
-          continue;
-        }
-        for (let i = 0; i < route.pathPoints.length; i += 2) {
-          const pt = route.pathPoints[i];
-          if (Math.hypot(pt.x - wm.x, pt.y - wm.y) < 9 / Math.pow(Math.max(1, zoom), 0.35)) {
-            foundRoute = route;
-            break;
+      let foundRoute: TradeRoute | null = null;
+      if (!foundArmy && !foundBurg && world.tradeNetwork && activeLayers.routes !== false) {
+        for (const route of world.tradeNetwork.routes) {
+          if (zoomTier === 1 && route.type !== 'Imperial Highway' && !(route.type === 'Maritime Sea Lane' && route.distanceKm >= 220)) {
+            continue;
           }
+          for (let i = 0; i < route.pathPoints.length; i += 2) {
+            const pt = route.pathPoints[i];
+            if (Math.hypot(pt.x - wm.x, pt.y - wm.y) < 9 / Math.pow(Math.max(1, zoom), 0.35)) {
+              foundRoute = route;
+              break;
+            }
+          }
+          if (foundRoute) break;
         }
-        if (foundRoute) break;
       }
-    }
-    setHoveredRoute(foundRoute);
+      setHoveredRoute((prev) => (prev?.id === foundRoute?.id ? prev : foundRoute));
 
-    if (!foundArmy && !foundBurg && !foundRoute && world.cells.length > 0) {
-      const cell = findCellAtPoint(wm);
-      setHoveredCell(cell || null);
-    } else {
-      setHoveredCell(null);
-    }
+      if (!foundArmy && !foundBurg && !foundRoute && world.cells.length > 0) {
+        const cell = findCellAtPoint(wm);
+        setHoveredCell((prev) => (prev?.index === cell?.index ? prev : cell || null));
+      } else {
+        setHoveredCell((prev) => (prev === null ? prev : null));
+      }
+    });
   };
 
   const handleMouseUp = (e?: React.MouseEvent) => {
@@ -1595,9 +1736,11 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
     // 1. Direct Settlement / Village hit-testing BEFORE water check so coastal villages & ports always select on 1 click
     const activeTerritoryMask = resolveSelectedTerritoryMask({
       selectionFocus: activeSelectionFocus,
+      selectedRealmId,
       selectedCountyId,
       selectedBurgId,
       selectedCharacterId,
+      realms: world.realms,
       counties: world.counties,
       burgs: world.burgs,
       characters: world.characters,
@@ -1757,8 +1900,8 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
   const resetView = useCallback(() => {
     const fit = computeFitView();
     setZoom(fit.zoom);
-    setSettledZoom(fit.zoom);
     setPan(fit.pan);
+    setSettledCam({ x: fit.pan.x, y: fit.pan.y, zoom: fit.zoom });
   }, [computeFitView]);
 
   const centerOnPoint = useCallback((worldX: number, worldY: number, targetZoom = 1.45) => {
@@ -1933,15 +2076,17 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
       onWheel={handleWheel}
     >
       {/* Blank Ocean Canvas Helper Banner */}
-      {/* Top HUD Track: Cartographic Style, Selection Focus & Active Mode Banner (never overlaps FloatingToolbar) */}
-      <div className="absolute top-3 left-3 right-16 z-20 flex flex-col items-start gap-2 pointer-events-none">
+      {/* Top HUD Track: Mode Tabs, Toolbar, Cartographic Style, Selection Focus & Active Mode Banner */}
+      <div className="absolute top-3 left-3 right-16 z-[25] flex flex-col items-start gap-2 pointer-events-none">
         <div
           onMouseDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
           className="flex flex-wrap items-center gap-2 max-w-full pointer-events-auto"
         >
+          {topHudStartSlot}
+
           {onChangeMapStyle && (
-            <label className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-stone-950/90 backdrop-blur-md border border-stone-800/80 text-xs shadow-lg cursor-pointer">
+            <label className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-stone-950/90 backdrop-blur-md border border-stone-800/80 text-xs shadow-lg cursor-pointer">
               <span className="text-[11px] text-stone-400">Style</span>
               <select
                 aria-label="Cartographic Map Type"
@@ -1963,14 +2108,14 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
               type="button"
               onClick={() => setReliefStyle(reliefStyle === 'watercolor' ? 'engraved' : 'watercolor')}
               title="Toggle Painted vs Ink Relief Style"
-              className="px-2.5 py-1 rounded-lg bg-stone-950/90 backdrop-blur-md border border-stone-800/80 text-xs font-medium text-amber-200 hover:border-amber-500/50 shadow-lg whitespace-nowrap shrink-0 cursor-pointer"
+              className="px-2.5 py-1.5 rounded-lg bg-stone-950/90 backdrop-blur-md border border-stone-800/80 text-xs font-medium text-amber-200 hover:border-amber-500/50 shadow-lg whitespace-nowrap shrink-0 cursor-pointer"
             >
               {reliefStyle === 'watercolor' ? 'Relief: Painted' : 'Relief: Ink'}
             </button>
           )}
 
           <label
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-stone-950/90 backdrop-blur-md border border-stone-800/80 text-xs shadow-lg cursor-pointer"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-stone-950/90 backdrop-blur-md border border-stone-800/80 text-xs shadow-lg cursor-pointer"
             title="Choose what territory tier a map click selects"
           >
             <span className="text-[11px] text-stone-400">Select</span>
@@ -1989,6 +2134,19 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
           </label>
         </div>
 
+        {/* Row 2: Left Toolbar Rail alongside any Blank Canvas / Active Brush Banners */}
+        <div className="flex items-start gap-2 max-w-full pointer-events-none">
+          {leftHudSlot && (
+            <div
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              className="pointer-events-auto shrink-0"
+            >
+              {leftHudSlot}
+            </div>
+          )}
+
+          <div className="flex flex-col items-start gap-2 min-w-0 pointer-events-none">
         {/* Blank Canvas Banner (only when empty & pointer mode) */}
         {world.realms.length === 0 && !isBrushToolActive && (
           <div
@@ -2083,9 +2241,42 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
             )}
           </div>
         )}
+          </div>
+        </div>
       </div>
 
-      {/* GPU Hardware-Accelerated Camera Transform Layer */}
+      {/* Viewport-Locked Native-DPR Static Layer (GPU delta transform only while actively panning/zooming) */}
+      <canvas
+        ref={staticCanvasRef}
+        className="absolute top-0 left-0 pointer-events-none"
+        style={(() => {
+          const relScale = zoom / (settledCam.zoom || 1);
+          const relX = pan.x - settledCam.x * relScale;
+          const relY = pan.y - settledCam.y * relScale;
+          const isExact =
+            Math.abs(relScale - 1) < 0.0005 &&
+            Math.abs(relX) < 0.1 &&
+            Math.abs(relY) < 0.1;
+          return {
+            width: viewport.w,
+            height: viewport.h,
+            transformOrigin: '0 0',
+            transform: isExact
+              ? 'none'
+              : `translate3d(${relX}px, ${relY}px, 0) scale(${relScale})`,
+            willChange: isExact ? 'auto' : 'transform',
+          };
+        })()}
+      />
+
+      {/* Viewport-Locked Native-DPR Dynamic Layer (always 1:1 physical pixels — zero CSS scaling) */}
+      <canvas
+        ref={dynamicCanvasRef}
+        className="absolute top-0 left-0 pointer-events-none"
+        style={{ width: viewport.w, height: viewport.h }}
+      />
+
+      {/* World-Space DOM Overlay Layer (Interactive Builder Cartouche Plate) */}
       <div
         className="absolute top-0 left-0 pointer-events-none will-change-transform"
         style={{
@@ -2095,16 +2286,6 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
           transformOrigin: '0 0',
         }}
       >
-        <canvas
-          ref={staticCanvasRef}
-          style={{ width: BASE_WIDTH, height: BASE_HEIGHT }}
-          className="absolute top-0 left-0"
-        />
-        <canvas
-          ref={dynamicCanvasRef}
-          style={{ width: BASE_WIDTH, height: BASE_HEIGHT }}
-          className="absolute top-0 left-0"
-        />
 
         {/* Builder Mode Interactive Cartouche Name Plate Overlay (exact plate rect x:752, y:22, w:224, h:92) */}
         {world.appMode === 'builder' && onRenameWorld && (
@@ -2354,10 +2535,13 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
                 new Set([hoveredBurg.tradeGood, ...(hoveredBurg.exports || [])].filter(Boolean))
               ).slice(0, 3);
               const bMarket = world.economy?.burgMarkets?.[hoveredBurg.id];
-              const bCultureName = hoveredBurg.culture || bCounty?.culture || bRealm?.culture;
-              const bCulture = (world.cultures || []).find((c) => c.name === bCultureName);
-              const bReligionName = bCounty?.religion || bRealm?.religion;
-              const bReligion = (world.religions || []).find((r) => r.name === bReligionName);
+              const bCultureKey = hoveredBurg.cultureId || hoveredBurg.culture || bCounty?.cultureId || bCounty?.culture || bRealm?.cultureId || bRealm?.culture;
+              const bCulture = (world.cultures || []).find((c) => c.id === bCultureKey || c.name === bCultureKey);
+              const bCultureName = bCulture?.name || hoveredBurg.culture || bCounty?.culture || bRealm?.culture;
+              const bReligionKey = hoveredBurg.religionId || bCounty?.religionId || bCounty?.religion || bRealm?.religionId || bRealm?.religion;
+              const bReligion = (world.religions || []).find((r) => r.id === bReligionKey || r.name === bReligionKey);
+              const bReligionName = bReligion?.name || bCounty?.religion || bRealm?.religion;
+              const bActiveMines = (hoveredBurg.mines || []).filter((m) => !m.exhausted);
               const bCountyBurgs = bCounty
                 ? world.burgs.filter((bg) => bg.countyId === bCounty.id)
                 : [hoveredBurg];
@@ -2407,6 +2591,11 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
                         <div className="text-[10.5px] text-emerald-300">
                           <span className="text-stone-400">Exports: </span>
                           <span className="font-medium">{bExports.join(', ')}</span>
+                        </div>
+                      )}
+                      {bActiveMines.length > 0 && (
+                        <div className="text-[10px] text-amber-300/95 font-mono tabular-nums">
+                          Mines: {bActiveMines.map((m) => `${m.commodity} (${m.grade})`).join(', ')}
                         </div>
                       )}
                       <div className="text-[10px] text-stone-400 font-mono tabular-nums">
@@ -2708,7 +2897,7 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
 
               const elevM = Math.round(hoveredCell.elevation * 3200);
               const moistPct = Math.round(hoveredCell.moisture * 100);
-              const tempC = hoveredCell.temperature !== undefined ? Math.round(hoveredCell.temperature * 35 - 5) : undefined;
+              const tempC = hoveredCell.temperature !== undefined ? Math.round(hoveredCell.temperature * 63 - 18) : undefined;
               const landDesc = isWater
                 ? 'Navigable sea waters supporting coastal fishing and maritime commerce.'
                 : hoveredCell.elevation >= 0.62
@@ -2725,14 +2914,14 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
 
               const econInfo = resolveEconomicSummary(hoverCounty, countyBurgs.length > 0 ? countyBurgs : scopedBurgs);
               const realmTreasury = hoverRealm ? Math.round(hoverRealm.treasury ?? 0) : 0;
-              const cultureName =
-                (hoverTier === 'county' || hoverTier === 'barony' ? hoverCounty?.culture : undefined) ||
-                hoverRealm?.culture;
-              const cultureObj = (world.cultures || []).find((c) => c.name === cultureName);
-              const religionName =
-                (hoverTier === 'county' || hoverTier === 'barony' ? hoverCounty?.religion : undefined) ||
-                hoverRealm?.religion;
-              const religionObj = (world.religions || []).find((r) => r.name === religionName);
+              const cultureKey =
+                hoverCounty?.cultureId || hoverCounty?.culture || hoverRealm?.cultureId || hoverRealm?.culture;
+              const cultureObj = (world.cultures || []).find((c) => c.id === cultureKey || c.name === cultureKey);
+              const cultureName = cultureObj?.name || hoverCounty?.culture || hoverRealm?.culture;
+              const religionKey =
+                hoverCounty?.religionId || hoverCounty?.religion || hoverRealm?.religionId || hoverRealm?.religion;
+              const religionObj = (world.religions || []).find((r) => r.id === religionKey || r.name === religionKey);
+              const religionName = religionObj?.name || hoverCounty?.religion || hoverRealm?.religion;
               const dipInfo = resolveDiplomaticSummary(hoverRealm);
               const cellDensity = Math.round(hoveredCell.populationDensity ?? 0);
               const densityInfo = resolveDensitySummary(cellDensity);
@@ -2968,16 +3157,32 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
               </>
             )}
             {mapMode === 'cultural' && (
-              <span className="text-stone-300">
-                <strong className="text-amber-400 uppercase tracking-wider mr-1.5">Cultural Map:</strong>
-                Territories colored by dominant realm heritage &amp; language group
-              </span>
+              <>
+                <span className="font-semibold text-amber-400 uppercase tracking-wider">Cultures:</span>
+                {(world.cultures || []).slice(0, 6).map((cu) => (
+                  <span key={cu.id} className="flex items-center gap-1 tabular-nums">
+                    <i className="w-2 h-2 rounded-full inline-block" style={{ backgroundColor: cu.color || '#10b981' }} />
+                    <span>{cu.name}</span>
+                  </span>
+                ))}
+                {(world.cultures || []).length > 6 && (
+                  <span className="text-stone-400 font-mono tabular-nums">+{(world.cultures || []).length - 6}</span>
+                )}
+              </>
             )}
             {mapMode === 'religious' && (
-              <span className="text-stone-300">
-                <strong className="text-amber-400 uppercase tracking-wider mr-1.5">Religious Map:</strong>
-                Territories colored by state faith &amp; sacred holy sites
-              </span>
+              <>
+                <span className="font-semibold text-amber-400 uppercase tracking-wider">Faiths:</span>
+                {(world.religions || []).slice(0, 6).map((rel) => (
+                  <span key={rel.id} className="flex items-center gap-1 tabular-nums">
+                    <i className="w-2 h-2 rounded-full inline-block" style={{ backgroundColor: rel.color || '#f59e0b' }} />
+                    <span>{rel.symbol ? `${rel.symbol} ` : ''}{rel.name}</span>
+                  </span>
+                ))}
+                {(world.religions || []).length > 6 && (
+                  <span className="text-stone-400 font-mono tabular-nums">+{(world.religions || []).length - 6}</span>
+                )}
+              </>
             )}
             {mapMode === 'population' && (
               <>

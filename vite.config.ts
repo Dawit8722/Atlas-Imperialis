@@ -22,6 +22,9 @@ export default defineConfig(({ command }) => {
         '@': path.resolve(__dirname, 'src'),
       },
     },
+    build: {
+      assetsInlineLimit: 100_000,
+    },
     server: {
       cors: true,
       headers: {

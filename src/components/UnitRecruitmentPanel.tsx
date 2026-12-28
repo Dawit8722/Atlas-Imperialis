@@ -4,7 +4,7 @@ import type { Character, WorldState } from '../types/world';
 import type { UnitCategory } from '../types/warfare';
 import {
   REGIMENT_DEFINITIONS,
-  MERCENARY_COMPANIES,
+  ensureMercenaryCompaniesInitialized,
   getUnitRecruitmentCost,
   recruitNonLevyTroops,
   hireMercenaryCompany,
@@ -49,7 +49,7 @@ export const UnitRecruitmentPanel: React.FC<UnitRecruitmentPanelProps> = ({
     }
   };
 
-  const handleHireMercenary = (companyId: (typeof MERCENARY_COMPANIES)[number]['id']) => {
+  const handleHireMercenary = (companyId: string) => {
     if (!onUpdateWorld) return;
     const next = cloneWorldState(world);
     const res = hireMercenaryCompany(ruler.id, companyId, next);
@@ -58,6 +58,14 @@ export const UnitRecruitmentPanel: React.FC<UnitRecruitmentPanelProps> = ({
       onUpdateWorld(next);
     }
   };
+
+  const mercCompanies =
+    world.mercenaryCompanies && world.mercenaryCompanies.length >= 12
+      ? world.mercenaryCompanies
+      : ensureMercenaryCompaniesInitialized({
+          ...world,
+          mercenaryCompanies: [...(world.mercenaryCompanies || [])],
+        });
 
   return (
     <div className="rounded-xl bg-stone-900/65 border border-white/[0.08] p-3.5 space-y-3 mt-3">
@@ -157,34 +165,82 @@ export const UnitRecruitmentPanel: React.FC<UnitRecruitmentPanelProps> = ({
 
       {/* Hireable Free Mercenary Companies */}
       <div className="pt-2 border-t border-white/[0.08] space-y-2">
-        <div className="text-[11px] font-bold uppercase tracking-wider text-stone-300">
-          Charter Mercenary Companies
+        <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-stone-300">
+          <span>Charter Mercenary Companies ({mercCompanies.length})</span>
+          <span className="text-[10px] font-mono text-stone-400 font-normal">
+            {mercCompanies.filter((m) => !m.contractedRealmId && !m.isMutinous && m.strength >= 25).length} Available
+          </span>
         </div>
-        <div className="divide-y divide-white/[0.06]">
-          {MERCENARY_COMPANIES.map((merc) => {
-            const canAfford = treasury >= merc.goldCost;
+        <div className="divide-y divide-white/[0.06] max-h-80 overflow-y-auto pr-1">
+          {mercCompanies.map((merc) => {
+            const employer = merc.contractedRealmId
+              ? world.realms?.find((r) => r.id === merc.contractedRealmId)
+              : undefined;
+            const homeBurg = merc.homeBurgId
+              ? world.burgs?.find((b) => b.id === merc.homeBurgId)
+              : undefined;
+            const isContracted = Boolean(merc.contractedRealmId);
+            const isMutinous = Boolean(merc.isMutinous);
+            const isDepleted = (merc.strength || 0) < 25;
+            const canAfford = treasury >= merc.hiringFee;
+            const canHire = !isContracted && !isMutinous && !isDepleted && canAfford;
+
+            const statusLabel = isMutinous
+              ? 'Mutinous'
+              : isContracted
+              ? employer
+                ? `Hired: ${employer.name}`
+                : 'Contracted'
+              : isDepleted
+              ? 'Rebuilding'
+              : 'Free Lance';
+
             return (
-              <div key={merc.id} className="py-2 flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-stone-100 truncate">
-                    {merc.name} (+{merc.troops} {merc.category})
+              <div key={merc.id} className="py-2.5 flex items-start justify-between gap-2.5">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-xs font-semibold text-stone-100">{merc.name}</span>
+                    {merc.specialtyTag && (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-600/30 text-[9px] font-mono text-amber-300">
+                        {merc.specialtyTag}
+                      </span>
+                    )}
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[9px] font-mono border ${
+                        isMutinous
+                          ? 'bg-red-950/70 border-red-600/40 text-red-300'
+                          : isContracted
+                          ? 'bg-sky-950/60 border-sky-600/30 text-sky-300'
+                          : isDepleted
+                          ? 'bg-stone-900 border-stone-700 text-stone-400'
+                          : 'bg-emerald-950/50 border-emerald-600/30 text-emerald-300'
+                      }`}
+                    >
+                      {statusLabel}
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-stone-300 font-mono tabular-nums">
+                    {merc.strength.toLocaleString()}/{merc.maxStrength.toLocaleString()} {merc.regimentType} · {merc.upkeepPerMonth}g/mo · {merc.veterancy ?? 60}% Vet
                   </div>
                   <div className="text-[10px] text-stone-400 truncate">
-                    {merc.monthlyUpkeepNote} · {merc.description}
+                    Capt. {merc.captainName}{merc.captainTrait ? ` (${merc.captainTrait})` : ''} · Base: {homeBurg ? homeBurg.name : merc.originCulture || 'Frontier'}
                   </div>
+                  {merc.description && (
+                    <div className="text-[10px] text-stone-500 line-clamp-1">{merc.description}</div>
+                  )}
                 </div>
                 <button
                   type="button"
                   onClick={() => handleHireMercenary(merc.id)}
-                  disabled={!onUpdateWorld || !canAfford}
+                  disabled={!onUpdateWorld || !canHire}
                   className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono tabular-nums font-semibold shrink-0 flex items-center gap-1 whitespace-nowrap ${
-                    canAfford
+                    canHire
                       ? 'bg-rose-900/45 hover:bg-rose-800/60 text-rose-100 border border-rose-500/45 cursor-pointer'
                       : 'bg-stone-900 text-stone-500 border border-white/[0.06] cursor-not-allowed'
                   }`}
                 >
                   <Coins className="w-3 h-3 shrink-0" />
-                  Hire ({merc.goldCost}g)
+                  {isContracted ? 'Hired' : isMutinous ? 'Mutiny' : isDepleted ? 'Muster' : `Hire (${merc.hiringFee}g)`}
                 </button>
               </div>
             );

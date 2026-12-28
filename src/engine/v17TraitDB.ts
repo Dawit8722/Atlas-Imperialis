@@ -10,6 +10,11 @@ import { globalModRegistry } from './modSystem/registryManager';
 export type V17TraitCategory = 'PHYSICAL' | 'MENTAL' | 'BEHAVIORAL' | 'LIFE_EXPERIENCE' | 'CONGENITAL' | 'COMMANDER' | 'LEGAL';
 export type V17TraitRarity = 'COMMON' | 'UNCOMMON' | 'RARE' | 'LEGENDARY';
 export type V17TraitSource = 'GENETIC' | 'BIRTH_CONDITION' | 'LIFE_EVENT' | 'AGE' | 'STRESS_BREAK';
+/**
+ * System hooks consumed as multipliers by V17 formulas.
+ * Note: `HEALTH` is a mortality/illness hazard multiplier (identical polarity to `MORTALITY_RISK`):
+ * values < 1.0 improve longevity, values > 1.0 increase death/illness risk.
+ */
 export type V17SystemHook = 'ORBIT_DECAY' | 'SECRET_GEN' | 'ECONOMY' | 'POPULISM' | 'STRESS_RESIST' | 'FERTILITY' | 'HEALTH' | 'MORTALITY_RISK';
 export type V17AIStrategy = 'COURT_PROXIMITY' | 'SOVEREIGN_GRAVITAS' | 'FACTION_REBELLION' | 'ROMANCE_AND_DYNASTY';
 
@@ -451,7 +456,6 @@ register({
   rarity: 'COMMON',
   source: 'LIFE_EVENT',
   hooks: { FERTILITY: 1.35, STRESS_RESIST: 0.85 },
-  disposition: { amb_mult: 1.2 },
   aiWeights: { ROMANCE_AND_DYNASTY: 2.0, COURT_PROXIMITY: 1.2 },
   opposites: ['Chaste'],
   description: 'Driven by intense courtly passions, forbidden trysts, and scandalous chambers.',
@@ -700,6 +704,7 @@ register({
   rarity: 'UNCOMMON',
   source: 'LIFE_EVENT',
   reqEvent: true,
+  hooks: { HEALTH: 1.25, MORTALITY_RISK: 1.25, STRESS_RESIST: 0.65, FERTILITY: 0.0 },
   disposition: { par_mult: 1.4 },
   aiWeights: { COURT_PROXIMITY: 0.0, SOVEREIGN_GRAVITAS: 0.05, FACTION_REBELLION: 0.0, ROMANCE_AND_DYNASTY: 0.0 },
   description: 'Held in dark oubliettes awaiting royal ransom or judicial execution.',
@@ -2117,6 +2122,7 @@ register({
   reqEvent: true,
   stats: { DIPLOMACY: -0.22, MARTIAL: -0.16, STEWARDSHIP: -0.14, LEARNING: -0.08 },
   hooks: { HEALTH: 1.5, MORTALITY_RISK: 1.5, FERTILITY: 0.5 },
+  aiWeights: { ROMANCE_AND_DYNASTY: 0.35, COURT_PROXIMITY: 0.65, FACTION_REBELLION: 0.45 },
 });
 register({
   name: 'Leprous',
@@ -2252,7 +2258,8 @@ register({
   source: 'LIFE_EVENT',
   reqEvent: true,
   stats: { DIPLOMACY: -0.16 },
-  hooks: { HEALTH: 1.1 },
+  hooks: { HEALTH: 1.1, MORTALITY_RISK: 1.1, FERTILITY: 0.8 },
+  aiWeights: { ROMANCE_AND_DYNASTY: 0.55 },
   opposites: ['Chaste', 'Celibate'],
   description: 'Tell-tale blemishes testifying to courtly indiscretions.',
 });
@@ -2699,6 +2706,13 @@ export const TRAIT_OPPOSITE_PAIRS: readonly [string, string][] = [
   ['Genius_Blood', 'Stupid'],
   ['Genius_Blood', 'Slow'],
   ['Genius_Blood', 'Dull'],
+  ['Beautiful_Blood', 'Beautiful'],
+  ['Genius_Blood', 'Genius'],
+  ['Herculean_Blood', 'Herculean'],
+  ['Lunatic_Blood', 'Lunatic'],
+  ['Fertile_Blood', 'Fertile'],
+  ['Fertile_Blood', 'Fecund'],
+  ['Fertile', 'Fecund'],
 
   // 5. Health & Trauma Contradictions
   ['Whole of Body', 'Ill'],
@@ -2812,8 +2826,15 @@ export const TRAIT_ALIAS_GROUPS: readonly (readonly string[])[] = [
   ['One-Legged', 'Shattered Knee'],
 ];
 
+const NORMALIZED_TRAIT_KEY_CACHE = new Map<string, string>();
 function normalizeTraitKey(name: string): string {
-  return name.trim().toLowerCase().replace(/['’]/g, "'");
+  let cached = NORMALIZED_TRAIT_KEY_CACHE.get(name);
+  if (cached !== undefined) return cached;
+  cached = name.trim().toLowerCase().replace(/['’]/g, "'");
+  if (NORMALIZED_TRAIT_KEY_CACHE.size < 2048) {
+    NORMALIZED_TRAIT_KEY_CACHE.set(name, cached);
+  }
+  return cached;
 }
 
 const ALIAS_CANONICAL_MAP = new Map<string, string>();
@@ -2882,39 +2903,50 @@ initializeConflictGraph();
 // Export plain Record to preserve direct indexing across existing UI components
 export const V17_TRAIT_DB: Record<string, V17TraitDef> = TRAIT_REGISTRY;
 
-export function getV17Trait(name: string): V17TraitDef | undefined {
-  if (!name) return undefined;
-  const trimmed = name.trim();
-  const lower = normalizeTraitKey(trimmed);
-
-  const reg = globalModRegistry.getRegistry<V17TraitDef & { id: string }>('traits');
-  if (reg.size() > 0) {
-    const directMod = reg.get(trimmed) || reg.get(lower);
-    if (directMod) return directMod;
-    const allModded = reg.getAll();
-    const byNameOrId = allModded.find(
-      (item) =>
-        normalizeTraitKey(item.id) === lower ||
-        (item.name && normalizeTraitKey(item.name) === lower)
-    );
-    if (byNameOrId) return byNameOrId;
+// Precomputed O(1) normalized lookup map (registry keys + names + alias groups)
+const TRAIT_BY_NORMALIZED_KEY = new Map<string, V17TraitDef>();
+for (const [k, def] of Object.entries(TRAIT_REGISTRY)) {
+  TRAIT_BY_NORMALIZED_KEY.set(normalizeTraitKey(k), def);
+  if (def?.name) {
+    TRAIT_BY_NORMALIZED_KEY.set(normalizeTraitKey(def.name), def);
   }
-
-  if (TRAIT_REGISTRY[trimmed]) return TRAIT_REGISTRY[trimmed];
-  const registryMatch = Object.values(TRAIT_REGISTRY).find(
-    (def) => normalizeTraitKey(def.name) === lower
-  );
-  if (registryMatch) return registryMatch;
-
-  // Fallback via alias group (e.g. "Lover's Pox" -> "Lover’s Pox")
-  for (const group of TRAIT_ALIAS_GROUPS) {
-    if (group.some((g) => normalizeTraitKey(g) === lower)) {
-      for (const g of group) {
-        if (TRAIT_REGISTRY[g]) return TRAIT_REGISTRY[g];
+}
+for (const group of TRAIT_ALIAS_GROUPS) {
+  const canonicalDef = group.map((g) => TRAIT_REGISTRY[g]).find(Boolean);
+  if (canonicalDef) {
+    for (const g of group) {
+      const gk = normalizeTraitKey(g);
+      if (!TRAIT_BY_NORMALIZED_KEY.has(gk)) {
+        TRAIT_BY_NORMALIZED_KEY.set(gk, canonicalDef);
       }
     }
   }
-  return undefined;
+}
+
+export function getV17Trait(name: string): V17TraitDef | undefined {
+  if (!name) return undefined;
+
+  const reg = globalModRegistry.getRegistry<V17TraitDef & { id: string }>('traits');
+  if (reg.size() === 0) {
+    // Hot fast path (zero regex / zero Object.values scan)
+    const exact = TRAIT_REGISTRY[name];
+    if (exact) return exact;
+    return TRAIT_BY_NORMALIZED_KEY.get(normalizeTraitKey(name));
+  }
+
+  const trimmed = name.trim();
+  const lower = normalizeTraitKey(trimmed);
+  const directMod = reg.get(trimmed) || reg.get(lower);
+  if (directMod) return directMod;
+  const allModded = reg.getAll();
+  const byNameOrId = allModded.find(
+    (item) =>
+      normalizeTraitKey(item.id) === lower ||
+      (item.name && normalizeTraitKey(item.name) === lower)
+  );
+  if (byNameOrId) return byNameOrId;
+
+  return TRAIT_REGISTRY[trimmed] || TRAIT_BY_NORMALIZED_KEY.get(lower);
 }
 
 export function collectAllCharacterTraits(char: Character | undefined): string[] {

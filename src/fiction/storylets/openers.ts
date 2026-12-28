@@ -2,6 +2,7 @@ import type { GrammarExpanderApi, Storylet, StoryletContext } from '../types';
 import { renderBurgSetting } from '../dictionaries/burgAtmosphere';
 import { pickSacredProp } from '../dictionaries/cultureReligion';
 import { pickTraitGesture, pickTraitThought } from '../dictionaries/traitProse';
+import { lowercaseLeadingWord } from '../../engine/namingEngine';
 
 function childFrameNote(ctx: StoryletContext): string {
   if (ctx.pov.id === ctx.narrator.id) return '';
@@ -105,12 +106,12 @@ export const OPENER_STORYLETS: Storylet[] = [
             : `Even with ${treasury.toLocaleString()} marks tallied in the coffers, every silver penny carried a baron’s tacit condition.`;
 
       const ambitionLine = ctx.pov.ambition
-        ? `${ctx.povFirstName}’s own compass remained stubbornly fixed: *${ctx.pov.ambition.toLowerCase().replace(/[.]+$/, '')}.*`
+        ? `${ctx.povFirstName}’s own compass remained stubbornly fixed: *${lowercaseLeadingWord(ctx.pov.ambition, 'dynastic resolve').replace(/[.]+$/, '')}.*`
         : `${ctx.povFirstName} had bled too long to settle for half-measures.`;
 
       const secretLine =
         !ctx.respectPlayerSafeMode && ctx.pov.darkSecret && ctx.pov.darkSecret.trim().length > 6
-          ? ` Beneath the mail and velvet, one private dread never loosened its grip—the whispered truth of ${ctx.pov.darkSecret.toLowerCase()}.`
+          ? ` Beneath the mail and velvet, one private dread never loosened its grip—the whispered truth of ${lowercaseLeadingWord(ctx.pov.darkSecret)}.`
           : '';
 
       return `${ctx.narratorFirstName} knew well enough that ${thought}. ${fiscalSentence} ${ambitionLine}${secretLine}`;

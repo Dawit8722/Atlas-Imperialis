@@ -203,9 +203,18 @@ export const BuilderPalette: React.FC<BuilderPaletteProps> = ({
   );
   const [editingPinId, setEditingPinId] = useState<string | null>(null);
   const [editingPinLabel, setEditingPinLabel] = useState('');
+  const [routeFilter, setRouteFilter] = useState<'all' | 'custom'>('all');
+  const [confirmAction, setConfirmAction] = useState<
+    'autopop' | 'reset' | 'clear_borders' | 'rand_heraldry' | null
+  >(null);
 
   const seaLevel = world.settings.terrainSim?.seaLevel ?? 0.28;
-  const hasLand = world.cells.some((c) => c.elevation >= seaLevel);
+  const landCount = useMemo(
+    () => world.cells.reduce((acc, c) => acc + (c.elevation >= seaLevel ? 1 : 0), 0),
+    [world.cells, seaLevel]
+  );
+  const hasLand = landCount > 0;
+  const landPct = world.cells.length > 0 ? Math.round((landCount / world.cells.length) * 100) : 0;
   const brushMode = brushConfig.brushMode || 'inspect';
   const isSculptOrPaintBrush =
     !['inspect', 'draw_river', 'draw_route', 'place_burg', 'place_pin'].includes(brushMode) &&
@@ -229,6 +238,8 @@ export const BuilderPalette: React.FC<BuilderPaletteProps> = ({
   }, [world.counties, world.realms]);
 
   const allRoutes = world.tradeNetwork?.routes || [];
+  const customRouteCount = allRoutes.filter((r) => r.isCustom).length;
+  const filteredRoutes = routeFilter === 'custom' ? allRoutes.filter((r) => r.isCustom) : allRoutes;
   const overlandCount = allRoutes.filter((r) => r.type !== 'Maritime Sea Lane').length;
   const maritimeCount = allRoutes.filter((r) => r.type === 'Maritime Sea Lane').length;
   const customBorderCount = (world.customBorders || []).length;
@@ -313,6 +324,35 @@ export const BuilderPalette: React.FC<BuilderPaletteProps> = ({
         >
           <Castle className="w-4 h-4" />
         </button>
+        <button
+          type="button"
+          onClick={() => onUpdateBrushConfig({ brushMode: 'place_pin' })}
+          title="Atlas Pin Marker"
+          className={`p-1.5 rounded-lg cursor-pointer ${
+            brushMode === 'place_pin' ? 'bg-amber-600/30 text-amber-300' : 'text-stone-400 hover:bg-stone-900'
+          }`}
+        >
+          <MapPinIcon className="w-4 h-4" />
+        </button>
+        <div className="w-5 border-t border-stone-800 my-0.5" />
+        <button
+          type="button"
+          onClick={onUndoBrush}
+          disabled={!canUndoBrush}
+          title="Undo Stroke (Ctrl+Z)"
+          className="p-1.5 rounded-lg text-stone-400 hover:text-amber-200 hover:bg-stone-900 disabled:opacity-30 cursor-pointer"
+        >
+          <Undo2 className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={onRedoBrush}
+          disabled={!canRedoBrush}
+          title="Redo Stroke (Ctrl+Y)"
+          className="p-1.5 rounded-lg text-stone-400 hover:text-amber-200 hover:bg-stone-900 disabled:opacity-30 cursor-pointer"
+        >
+          <Redo2 className="w-4 h-4" />
+        </button>
       </div>
     );
   }
@@ -362,7 +402,9 @@ export const BuilderPalette: React.FC<BuilderPaletteProps> = ({
         <div className="px-3.5 py-2.5 border-b border-stone-800 flex items-center justify-between bg-stone-900/70">
           <div>
             <div className="font-cinzel text-xs font-bold text-amber-200">World Builder</div>
-            <div className="text-[10px] text-stone-400">Cartography &amp; Placement</div>
+            <div className="text-[10px] font-mono text-stone-400 tabular-nums">
+              {landPct}% land · {world.realms.length} realms · {world.burgs.length} burgs
+            </div>
           </div>
           <button
             type="button"
@@ -387,33 +429,87 @@ export const BuilderPalette: React.FC<BuilderPaletteProps> = ({
             <span>New / Blank / Heightmap</span>
           </button>
 
-          <button
-            type="button"
-            onClick={onAutoPopulateTerrain}
-            disabled={!hasLand}
-            title={
-              hasLand
-                ? 'Synthesize kingdoms, counties, settlements & trade routes onto sculpted terrain'
-                : 'Sculpt some land above sea level first'
-            }
-            className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-amber-600/20 hover:bg-amber-600/35 disabled:opacity-40 disabled:cursor-not-allowed border border-amber-500/45 text-xs font-semibold text-amber-200 cursor-pointer whitespace-nowrap"
-          >
-            <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <span>Auto-Populate Terrain</span>
-          </button>
-
-          {onRandomizeAllHeraldry && (
+          {confirmAction === 'autopop' ? (
+            <div className="p-2 rounded-xl bg-amber-950/40 border border-amber-500/60 space-y-1.5">
+              <div className="text-[10px] text-amber-200 leading-snug">
+                Re-populate unlocked realms &amp; cities onto this terrain? Locked items stay safe.
+              </div>
+              <div className="grid grid-cols-2 gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmAction(null);
+                    onAutoPopulateTerrain();
+                  }}
+                  className="py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-[10px] font-semibold text-white cursor-pointer"
+                >
+                  Confirm
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmAction(null)}
+                  className="py-1 rounded-lg bg-stone-800 hover:bg-stone-700 text-[10px] text-stone-300 cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          ) : (
             <button
               type="button"
-              onClick={onRandomizeAllHeraldry}
-              disabled={world.realms.length === 0}
-              title="Generate fresh coats of arms for all realms, dynasties, counties & cities"
-              className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-stone-900 hover:bg-stone-800 disabled:opacity-40 disabled:cursor-not-allowed border border-stone-700 text-xs font-semibold text-amber-200 cursor-pointer whitespace-nowrap"
+              onClick={() => {
+                if (world.realms.length > 0) {
+                  setConfirmAction('autopop');
+                } else {
+                  onAutoPopulateTerrain();
+                }
+              }}
+              disabled={!hasLand}
+              title={
+                hasLand
+                  ? 'Synthesize kingdoms, counties, settlements & trade routes onto sculpted terrain'
+                  : 'Sculpt some land above sea level first'
+              }
+              className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-amber-600/20 hover:bg-amber-600/35 disabled:opacity-40 disabled:cursor-not-allowed border border-amber-500/45 text-xs font-semibold text-amber-200 cursor-pointer whitespace-nowrap"
             >
-              <Dices className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span>Randomize All Heraldry</span>
+              <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span>Auto-Populate Terrain</span>
             </button>
           )}
+
+          {onRandomizeAllHeraldry &&
+            (confirmAction === 'rand_heraldry' ? (
+              <div className="grid grid-cols-2 gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmAction(null);
+                    onRandomizeAllHeraldry();
+                  }}
+                  className="py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-[11px] font-semibold text-white cursor-pointer"
+                >
+                  Confirm Reroll
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmAction(null)}
+                  className="py-1.5 rounded-xl bg-stone-800 hover:bg-stone-700 text-[11px] text-stone-300 cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmAction('rand_heraldry')}
+                disabled={world.realms.length === 0}
+                title="Generate fresh coats of arms for all realms, dynasties, counties & cities"
+                className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-stone-900 hover:bg-stone-800 disabled:opacity-40 disabled:cursor-not-allowed border border-stone-700 text-xs font-semibold text-amber-200 cursor-pointer whitespace-nowrap"
+              >
+                <Dices className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>Randomize All Heraldry</span>
+              </button>
+            ))}
 
           {onOpenReligionBuilder && (
             <button
@@ -450,12 +546,27 @@ export const BuilderPalette: React.FC<BuilderPaletteProps> = ({
             </button>
             <button
               type="button"
-              onClick={onResetBrushEdits}
-              className="flex items-center justify-center gap-1 py-1.5 rounded-lg bg-stone-900 border border-stone-800 text-[10px] text-stone-400 hover:text-rose-300 cursor-pointer whitespace-nowrap"
-              title="Reset Sculpted Terrain Overrides"
+              onClick={() => {
+                if (confirmAction === 'reset') {
+                  setConfirmAction(null);
+                  onResetBrushEdits();
+                } else {
+                  setConfirmAction('reset');
+                }
+              }}
+              className={`flex items-center justify-center gap-1 py-1.5 rounded-lg border text-[10px] cursor-pointer whitespace-nowrap ${
+                confirmAction === 'reset'
+                  ? 'bg-rose-900/60 border-rose-500 text-rose-100 font-semibold'
+                  : 'bg-stone-900 border-stone-800 text-stone-400 hover:text-rose-300'
+              }`}
+              title={
+                confirmAction === 'reset'
+                  ? 'Click again to reset sculpted terrain overrides'
+                  : 'Reset Sculpted Terrain Overrides'
+              }
             >
               <RotateCcw className="w-3 h-3 shrink-0" />
-              Reset
+              {confirmAction === 'reset' ? 'Confirm?' : 'Reset'}
             </button>
           </div>
         </div>
@@ -723,13 +834,35 @@ export const BuilderPalette: React.FC<BuilderPaletteProps> = ({
                   ))}
                 </div>
               )}
-              <button
-                type="button"
-                onClick={onClearAllCustomBorders}
-                className="w-full py-1 rounded bg-stone-800 hover:bg-rose-950/60 border border-stone-700 text-[10px] text-stone-300 hover:text-rose-200 cursor-pointer"
-              >
-                Clear All Border Edits
-              </button>
+              {confirmAction === 'clear_borders' ? (
+                <div className="grid grid-cols-2 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmAction(null);
+                      onClearAllCustomBorders();
+                    }}
+                    className="py-1 rounded bg-rose-700 hover:bg-rose-600 text-[10px] font-semibold text-white cursor-pointer"
+                  >
+                    Confirm Clear
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmAction(null)}
+                    className="py-1 rounded bg-stone-800 hover:bg-stone-700 text-[10px] text-stone-300 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmAction('clear_borders')}
+                  className="w-full py-1 rounded bg-stone-800 hover:bg-rose-950/60 border border-stone-700 text-[10px] text-stone-300 hover:text-rose-200 cursor-pointer"
+                >
+                  Clear All Border Edits
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -850,41 +983,78 @@ export const BuilderPalette: React.FC<BuilderPaletteProps> = ({
           )}
 
           {allRoutes.length > 0 && (
-            <div className="divide-y divide-white/[0.06] rounded-lg bg-stone-900/45 border border-white/[0.08] max-h-36 overflow-y-auto">
-              {allRoutes.slice(0, 24).map((rt) => (
-                <div
-                  key={rt.id}
-                  className="flex items-center justify-between gap-1 px-2.5 py-1.5 text-[11px]"
+            <div className="space-y-1.5">
+              <div className="grid grid-cols-2 gap-1">
+                <button
+                  type="button"
+                  onClick={() => setRouteFilter('all')}
+                  className={`py-0.5 rounded text-[10px] border cursor-pointer ${
+                    routeFilter === 'all'
+                      ? 'bg-amber-600/25 border-amber-500/60 text-amber-200'
+                      : 'bg-stone-900 border-stone-800 text-stone-400 hover:text-stone-200'
+                  }`}
                 >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5 truncate">
-                      <span
-                        className={
-                          rt.type === 'Maritime Sea Lane' ? 'text-sky-300 font-medium' : 'text-amber-200 font-medium'
-                        }
-                      >
-                        {rt.type}
-                      </span>
-                      {rt.isCustom && (
-                        <span className="text-amber-400 text-[10px] font-mono">· Custom</span>
-                      )}
-                    </div>
+                  All ({allRoutes.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRouteFilter('custom')}
+                  className={`py-0.5 rounded text-[10px] border cursor-pointer ${
+                    routeFilter === 'custom'
+                      ? 'bg-amber-600/25 border-amber-500/60 text-amber-200'
+                      : 'bg-stone-900 border-stone-800 text-stone-400 hover:text-stone-200'
+                  }`}
+                >
+                  Custom ({customRouteCount})
+                </button>
+              </div>
+              <div className="divide-y divide-white/[0.06] rounded-lg bg-stone-900/45 border border-white/[0.08] max-h-40 overflow-y-auto">
+                {filteredRoutes.length === 0 ? (
+                  <div className="text-[10px] text-stone-500 text-center py-2">
+                    No custom routes drawn yet.
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => onDeleteTradeRoute(rt.id)}
-                    className="p-0.5 text-stone-400 hover:text-rose-400 cursor-pointer shrink-0"
-                    title="Delete Route"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                  </button>
-                </div>
-              ))}
-              {allRoutes.length > 24 && (
-                <div className="text-[10px] text-stone-400 text-center py-1">
-                  +{allRoutes.length - 24} more routes on map
-                </div>
-              )}
+                ) : (
+                  filteredRoutes.slice(0, 30).map((rt) => (
+                    <div
+                      key={rt.id}
+                      className="flex items-center justify-between gap-1 px-2.5 py-1.5 text-[10px]"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1 truncate text-stone-200 font-medium">
+                          <span className="truncate">
+                            {rt.fromBurgName || 'Origin'} → {rt.toBurgName || 'Destination'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1 truncate text-[9.5px]">
+                          <span
+                            className={
+                              rt.type === 'Maritime Sea Lane' ? 'text-sky-300' : 'text-amber-300/85'
+                            }
+                          >
+                            {rt.type}
+                          </span>
+                          {rt.isCustom && (
+                            <span className="text-amber-400 font-mono">· Custom</span>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onDeleteTradeRoute(rt.id)}
+                        className="p-0.5 text-stone-400 hover:text-rose-400 cursor-pointer shrink-0"
+                        title={`Delete ${rt.fromBurgName || ''} → ${rt.toBurgName || ''}`}
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))
+                )}
+                {filteredRoutes.length > 30 && (
+                  <div className="text-[10px] text-stone-400 text-center py-1">
+                    +{filteredRoutes.length - 30} more routes on map
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>

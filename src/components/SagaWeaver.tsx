@@ -190,7 +190,7 @@ export const SagaWeaver: React.FC<SagaWeaverProps> = ({
             onChange={(e) => setCustomPremise(e.target.value)}
             rows={3}
             maxLength={400}
-            placeholder="e.g. A poisoned chalice is discovered during the winter solstice treaty feast..."
+            placeholder="e.g. Forged customs seals are uncovered inside the royal dockyard before winter sailing..."
             className="w-full px-3 py-2 bg-stone-950 border border-stone-800 rounded-lg text-xs text-stone-200 placeholder-stone-500 focus:outline-none focus:border-amber-500 resize-none"
           />
         </div>

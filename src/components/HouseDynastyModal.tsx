@@ -1,4 +1,4 @@
-import React, { useMemo, useState, useEffect } from 'react';
+import React, { useMemo, useState, useEffect, useRef } from 'react';
 import {
   X,
   Search,
@@ -18,8 +18,9 @@ import {
   Plus,
   Check,
   Dices,
+  BookOpen,
 } from 'lucide-react';
-import type { Character, CourtRole, WorldState } from '../types/world';
+import type { CadetHouse, Character, CourtRole, WorldState } from '../types/world';
 import {
   buildHouseDynastyTree,
   computeHouseProfile,
@@ -32,6 +33,8 @@ import { HeraldryShield } from './HeraldryShield';
 import { updateHouse, createCustomCharacter, randomizeEntityHeraldry } from '../engine/worldEditor';
 import { formatCharacterRoleLabel } from '../engine/fantasyTables';
 import { formatCharacterDisplayName, generateAncestorEpitaph } from '../engine/personalityEngine';
+import { sanitizeHouseName } from '../engine/namingEngine';
+import { getHouseChapterId } from '../engine/narrativeCompendiumEngine';
 
 interface HouseDynastyModalProps {
   isOpen: boolean;
@@ -44,6 +47,7 @@ interface HouseDynastyModalProps {
   onNotify?: (msg: string) => void;
   embedded?: boolean;
   onOpenHeraldryStudio?: (target: { kind: 'realm' | 'county' | 'burg' | 'character' | 'house'; id: string; label: string }) => void;
+  onOpenCompendiumForEntity?: (entityId: string) => void;
 }
 
 type ModalTab = 'tree' | 'claims' | 'leverage';
@@ -74,10 +78,16 @@ export const HouseDynastyModal: React.FC<HouseDynastyModalProps> = ({
   onNotify,
   embedded = false,
   onOpenHeraldryStudio,
+  onOpenCompendiumForEntity,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [realmFilterId, setRealmFilterId] = useState<string>('all');
-  const [selectedHouse, setSelectedHouse] = useState<string>('');
+  const [selectedHouse, setSelectedHouse] = useState<string>(() => {
+    const clean = sanitizeHouseName(initialHouseName);
+    return clean && !/^unknown$/i.test(clean) ? clean : '';
+  });
+  const lastAppliedInitialRef = useRef<string | null>(null);
+  const selectedRowRef = useRef<HTMLButtonElement | null>(null);
   const [activeTab, setActiveTab] = useState<ModalTab>('tree');
   const [treeViewMode, setTreeViewMode] = useState<'dynastic' | 'ancestral'>('dynastic');
   const [pedigreeSubjectId, setPedigreeSubjectId] = useState<string>('');
@@ -113,32 +123,64 @@ export const HouseDynastyModal: React.FC<HouseDynastyModalProps> = ({
 
   const allHouses = useMemo(() => getAllHouseProfiles(world), [world]);
 
-  // Sync only when opened or initialHouseName explicitly changes — never override user's manual house selection
+  // Clear stale character/pedigree card whenever switching houses
   useEffect(() => {
-    if (!isOpen && !embedded) return;
-    setDecreeNotice(null);
-    if (initialHouseName) {
-      const normalized = initialHouseName.replace(/^House\s+/i, '').trim().toLowerCase();
-      const matched = allHouses.find((h) => h.houseName.toLowerCase() === normalized);
-      if (matched) {
-        setSelectedHouse(matched.houseName);
-        setSearchQuery('');
-        setRealmFilterId('all');
-      }
-    }
-  }, [isOpen, embedded, initialHouseName, allHouses]);
+    setSelectedTreeCharId('');
+    setPedigreeSubjectId('');
+  }, [selectedHouse]);
 
-  // Ensure a valid default house is selected on initial load or if the world changes
+  // Single deterministic sync: honor explicit initialHouseName without letting fallback overwrite it,
+  // and never snap away from a house the user manually selected when world ticks update allHouses.
   useEffect(() => {
-    if (!isOpen && !embedded) return;
-    if (selectedHouse && allHouses.some((h) => h.houseName === selectedHouse)) return;
+    if (!isOpen && !embedded) {
+      lastAppliedInitialRef.current = null;
+      return;
+    }
+
+    const cleanInitial = sanitizeHouseName(initialHouseName);
+    const hasValidInitial = Boolean(cleanInitial && !/^unknown$/i.test(cleanInitial));
+
+    if (hasValidInitial && lastAppliedInitialRef.current !== cleanInitial.toLowerCase()) {
+      const normalized = cleanInitial.toLowerCase();
+      const matched = allHouses.find((h) => h.houseName.toLowerCase() === normalized);
+      setSelectedHouse(matched ? matched.houseName : cleanInitial);
+      setSearchQuery('');
+      setRealmFilterId('all');
+      setDecreeNotice(null);
+      lastAppliedInitialRef.current = normalized;
+      return;
+    }
+
+    if (selectedHouse) {
+      const inList = allHouses.some((h) => h.houseName.toLowerCase() === selectedHouse.toLowerCase());
+      const hasMembers = (world.characters || []).some(
+        (c) => sanitizeHouseName(c.houseName).toLowerCase() === selectedHouse.toLowerCase()
+      );
+      if (inList || hasMembers) return;
+    }
+
+    // Only fall back to monarch/first house if no valid initialHouseName is already active
+    if (hasValidInitial) {
+      const normalized = cleanInitial.toLowerCase();
+      const matched = allHouses.find((h) => h.houseName.toLowerCase() === normalized);
+      setSelectedHouse(matched ? matched.houseName : cleanInitial);
+      return;
+    }
+
     const monarch = world.characters.find((c) => c.id === world.monarchId);
-    if (monarch?.houseName && allHouses.some((h) => h.houseName === monarch.houseName)) {
-      setSelectedHouse(monarch.houseName);
+    const monarchHouse = sanitizeHouseName(monarch?.houseName);
+    if (monarchHouse && allHouses.some((h) => h.houseName === monarchHouse)) {
+      setSelectedHouse(monarchHouse);
     } else if (allHouses[0]) {
       setSelectedHouse(allHouses[0].houseName);
     }
-  }, [isOpen, embedded, allHouses, selectedHouse, world.characters, world.monarchId]);
+  }, [isOpen, embedded, initialHouseName, allHouses, selectedHouse, world.characters, world.monarchId]);
+
+  // Keep the selected house visible in the directory sidebar when jumping from a character
+  useEffect(() => {
+    if ((!isOpen && !embedded) || !selectedHouse) return;
+    selectedRowRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [isOpen, embedded, selectedHouse]);
 
   const filteredHouses = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -369,10 +411,11 @@ export const HouseDynastyModal: React.FC<HouseDynastyModalProps> = ({
                     : 'No noble houses match the current search filter.'}
                 </div>
               ) : filteredHouses.map((h) => {
-                const isSelected = h.houseName === selectedHouse;
+                const isSelected = h.houseName.toLowerCase() === selectedHouse.toLowerCase();
                 return (
                   <button
                     key={h.houseName}
+                    ref={isSelected ? selectedRowRef : undefined}
                     onClick={() => {
                       setSelectedHouse(h.houseName);
                       setDecreeNotice(null);
@@ -492,6 +535,20 @@ export const HouseDynastyModal: React.FC<HouseDynastyModalProps> = ({
                               Randomize Arms
                             </button>
                           )}
+                          {onOpenCompendiumForEntity && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onOpenCompendiumForEntity(getHouseChapterId(profile.houseName));
+                                if (!embedded) onClose();
+                              }}
+                              className="px-2 py-0.5 rounded bg-amber-950/60 hover:bg-amber-900/70 border border-amber-700/50 text-amber-200 text-[10px] font-medium flex items-center gap-1 cursor-pointer"
+                              title={`Read House ${profile.houseName} folio in Imperial Scriptorium`}
+                            >
+                              <BookOpen className="w-3 h-3" />
+                              Scriptorium Folio
+                            </button>
+                          )}
                         </div>
                         <p className="text-xs italic text-slate-400 mt-0.5">
                           &ldquo;{profile.motto}&rdquo;
@@ -519,7 +576,7 @@ export const HouseDynastyModal: React.FC<HouseDynastyModalProps> = ({
                             <button
                               type="button"
                               onClick={() => {
-                                const trimmed = houseNameDraft.trim() || profile.houseName;
+                                const trimmed = sanitizeHouseName(houseNameDraft) || profile.houseName;
                                 const next = updateHouse(world, profile.houseName, activeRealmId || undefined, {
                                   houseName: trimmed,
                                   motto: houseMottoDraft,
@@ -556,13 +613,23 @@ export const HouseDynastyModal: React.FC<HouseDynastyModalProps> = ({
                             </button>
                           )}
                           {profile.parentDynasty && (
-                            <button
-                              onClick={() => setSelectedHouse(profile.parentDynasty!)}
-                              className="flex items-center gap-1 text-sky-300 hover:text-sky-200"
-                            >
-                              <GitBranch className="w-3 h-3" />
-                              Cadet of House {profile.parentDynasty}
-                            </button>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <button
+                                onClick={() => setSelectedHouse(profile.parentDynasty!)}
+                                className="flex items-center gap-1 text-sky-300 hover:text-sky-200"
+                              >
+                                <GitBranch className="w-3 h-3" />
+                                Cadet of House {profile.parentDynasty}
+                              </button>
+                              {profile.connectedHouse && (
+                                <button
+                                  onClick={() => setSelectedHouse(profile.connectedHouse!)}
+                                  className="text-sky-300 hover:text-sky-200"
+                                >
+                                  &amp; House {profile.connectedHouse}
+                                </button>
+                              )}
+                            </div>
                           )}
                         </div>
                       </div>
@@ -661,6 +728,87 @@ export const HouseDynastyModal: React.FC<HouseDynastyModalProps> = ({
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
+                    </div>
+                  )}
+
+                  {(profile.cadetRecord || profile.parentDynasty) && (
+                    <div className="p-3.5 rounded-lg bg-sky-950/30 border border-sky-500/35 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-[11px] font-bold uppercase tracking-wider text-sky-300 flex items-center gap-1.5">
+                          <GitBranch className="w-3.5 h-3.5" />
+                          Cadet Branch Origins &amp; Founding Charter
+                        </div>
+                        {profile.cadetRecord?.foundedYear && (
+                          <span className="text-[11px] font-mono tabular-nums text-sky-200/80">
+                            Chartered {profile.cadetRecord.foundedYear} AC
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-300">
+                        {profile.parentDynasty && (
+                          <span>
+                            Parent Line:{' '}
+                            <button
+                              type="button"
+                              onClick={() => setSelectedHouse(profile.parentDynasty!)}
+                              className="text-sky-300 hover:text-sky-200 underline decoration-sky-500/40 font-semibold cursor-pointer"
+                            >
+                              House {profile.parentDynasty}
+                            </button>
+                          </span>
+                        )}
+                        {profile.connectedHouse && (
+                          <span>
+                            Connected House:{' '}
+                            <button
+                              type="button"
+                              onClick={() => setSelectedHouse(profile.connectedHouse!)}
+                              className="text-sky-300 hover:text-sky-200 underline decoration-sky-500/40 font-semibold cursor-pointer"
+                            >
+                              House {profile.connectedHouse}
+                            </button>
+                          </span>
+                        )}
+                        {profile.cadetRecord?.formationCause && (
+                          <span>
+                            Cause: <strong className="text-amber-200">{profile.cadetRecord.formationCause}</strong>
+                          </span>
+                        )}
+                        {(profile.cadetRecord?.founderName || profile.cadetRecord?.founderId) && (() => {
+                          const founderObj = profile.cadetRecord?.founderId
+                            ? charById.get(profile.cadetRecord.founderId)
+                            : undefined;
+                          const fLabel = profile.cadetRecord?.founderName || founderObj?.name || 'Noble Scion';
+                          return (
+                            <span>
+                              Founder:{' '}
+                              {founderObj ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onSelectCharacter(founderObj);
+                                    if (!embedded) onClose();
+                                  }}
+                                  className="text-amber-300 hover:text-amber-200 underline decoration-amber-500/40 font-medium cursor-pointer"
+                                >
+                                  {fLabel}
+                                </button>
+                              ) : (
+                                <strong className="text-slate-100">{fLabel}</strong>
+                              )}
+                            </span>
+                          );
+                        })()}
+                        {profile.cadetRecord?.seatName && (
+                          <span>
+                            Founding Seat: <strong className="text-slate-100">{profile.cadetRecord.seatName}</strong>
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-slate-200 leading-relaxed">
+                        {profile.cadetRecord?.formationSummary ||
+                          `Chartered as a junior cadet branch descending from House ${profile.parentDynasty}${profile.connectedHouse ? ` and House ${profile.connectedHouse}` : ''}, bearing differenced heraldic arms in its own right.`}
+                      </p>
                     </div>
                   )}
 
@@ -782,7 +930,7 @@ export const HouseDynastyModal: React.FC<HouseDynastyModalProps> = ({
                             </div>
                             <div className="grid grid-cols-2 gap-1.5">
                               <div>
-                                <label className="block text-[10px] text-slate-400 mb-0.5">Gender</label>
+                                <label className="block text-[10px] text-slate-400 mb-0.5">Sex</label>
                                 <select
                                   value={newNobleDraft.gender}
                                   onChange={(e) => setNewNobleDraft((d) => ({ ...d, gender: e.target.value as 'male' | 'female' }))}
@@ -969,6 +1117,7 @@ export const HouseDynastyModal: React.FC<HouseDynastyModalProps> = ({
                                     </div>
                                     <div className="mt-1.5 pt-1 border-t border-slate-800/80 flex items-center justify-between text-[10px] text-slate-400 tabular-nums">
                                       <span>
+                                        {member.gender === 'female' ? 'Female' : 'Male'} ·{' '}
                                         {isDeceased
                                           ? `${member.birthYear ?? '?'}–${member.deathYear ?? '?'} AC`
                                           : `Age ${member.age}`}
@@ -1160,6 +1309,7 @@ export const HouseDynastyModal: React.FC<HouseDynastyModalProps> = ({
                                     </div>
                                   </div>
                                   <div className="mt-1 text-[10px] text-slate-400 tabular-nums">
+                                    {person.gender === 'female' ? 'Female' : 'Male'} ·{' '}
                                     {isDeceased
                                       ? `${person.birthYear ?? '?'}–${person.deathYear ?? '?'} AC · ${person.causeOfDeath || 'Deceased'}`
                                       : `Age ${person.age} · ${formatCharacterRoleLabel(person, world)}`}
@@ -1299,6 +1449,7 @@ export const HouseDynastyModal: React.FC<HouseDynastyModalProps> = ({
                                   </div>
                                 )}
                                 <div className="text-[11px] text-slate-400 mt-1 tabular-nums">
+                                  {inspected.gender === 'female' ? 'Female' : 'Male'} ·{' '}
                                   {inspected.title || formatCharacterRoleLabel(inspected, world)} ·{' '}
                                   {isInspectedDeceased
                                     ? `${inspected.birthYear ?? '?'}–${inspected.deathYear ?? '?'} AC · ${inspected.causeOfDeath || 'Deceased'}`
@@ -1343,23 +1494,52 @@ export const HouseDynastyModal: React.FC<HouseDynastyModalProps> = ({
                         );
                       })()}
 
-                      {profile.cadetBranchNames.length > 0 && (
+                      {(profile.childCadetBranches.length > 0 || profile.cadetBranchNames.length > 0) && (
                         <div className="pt-3 border-t border-slate-800">
                           <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2 flex items-center gap-1.5">
                             <GitBranch className="w-3.5 h-3.5 text-sky-400" />
-                            Cadet Branches
+                            Cadet Branches ({profile.childCadetBranches.length || profile.cadetBranchNames.length})
                           </div>
-                          <div className="flex flex-wrap gap-2">
-                            {profile.cadetBranchNames.map((cadet) => (
-                              <button
-                                key={cadet}
-                                onClick={() => setSelectedHouse(cadet)}
-                                className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 hover:border-sky-400/60 text-xs text-sky-200 flex items-center gap-1.5 transition-colors cursor-pointer"
-                              >
-                                House {cadet}
-                                <ChevronRight className="w-3 h-3 text-slate-500" />
-                              </button>
-                            ))}
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                            {(profile.childCadetBranches.length > 0
+                              ? profile.childCadetBranches
+                              : profile.cadetBranchNames.map((name): CadetHouse => ({
+                                  name,
+                                  parentDynasty: profile.houseName,
+                                  founderId: '',
+                                  prestige: 0,
+                                }))
+                            ).map((cadet: CadetHouse) => {
+                              const founderObj = cadet.founderId ? charById.get(cadet.founderId) : undefined;
+                              return (
+                                <button
+                                  key={cadet.name}
+                                  type="button"
+                                  onClick={() => setSelectedHouse(cadet.name)}
+                                  className="text-left p-3 rounded-lg bg-slate-900 border border-slate-700/80 hover:border-sky-400/60 transition-colors cursor-pointer space-y-1"
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-xs font-bold text-sky-200 flex items-center gap-1.5">
+                                      House {cadet.name}
+                                    </span>
+                                    <span className="text-[10px] text-slate-400 flex items-center gap-1">
+                                      {cadet.foundedYear ? `${cadet.foundedYear} AC` : 'Chartered'}
+                                      <ChevronRight className="w-3 h-3 text-slate-500" />
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] text-slate-400">
+                                    {cadet.formationCause || 'Cadet Enfeoffment'}
+                                    {cadet.founderName || founderObj?.name ? ` · Founder: ${cadet.founderName || founderObj?.name}` : ''}
+                                    {cadet.seatName ? ` · Seat: ${cadet.seatName}` : ''}
+                                  </div>
+                                  {cadet.formationSummary && (
+                                    <p className="text-[11px] text-slate-300/85 line-clamp-2 leading-snug">
+                                      {cadet.formationSummary}
+                                    </p>
+                                  )}
+                                </button>
+                              );
+                            })}
                           </div>
                         </div>
                       )}

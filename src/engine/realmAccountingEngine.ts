@@ -43,7 +43,7 @@ export interface RealmFinancialStatements {
   inflationPct: number;
   hasSettledHistory: boolean;
 
-  // Balance Sheet
+  // Balance Sheet (Sovereign Crown)
   balanceSheetLines: StatementLineItem[];
   currentAssetsTotal: number;
   fixedAssetsTotal: number;
@@ -54,8 +54,15 @@ export interface RealmFinancialStatements {
   totalEquity: number;
   crownCash: number;
   privyCash: number;
+
+  // Memorandum: National & Municipal Market Wealth (Non-Crown Private/Guild Economy)
+  marketWealthLines: StatementLineItem[];
   municipalCash: number;
   inventoryValue: number;
+  tradeReceivables: number;
+  domesticBankCapital: number;
+  nationalMarketWealth: number;
+
   creditLimit: number;
   domesticDebt: number;
   externalBankDebt: number;
@@ -100,6 +107,7 @@ export interface RealmFinancialOverviewRow {
   sovereignName: string;
   crownCash: number;
   municipalCash: number;
+  nationalMarketWealth: number;
   totalAssets: number;
   totalDebt: number;
   netEquity: number;
@@ -156,18 +164,30 @@ function estimateBaselineReportForNewWorld(
   const mintingIncome = round1(realmBurgs.length === 0 ? 0 : Math.min(14 + gdp * 0.004, 1.5 + gdp * 0.012));
 
   const grossIn = domainTax + vassalTax + customsTariffs + mintingIncome;
-  const civilListStipend = round1(grossIn * 0.12);
+  const isCityStateOrSingleBurg = realmBurgs.length <= 1 || realm.government === 'City-State';
+  const isMicroPolity =
+    realmBurgs.length <= 2 || realm.government === 'City-State' || realm.government === 'Sovereign County';
+  const civilListRate = isCityStateOrSingleBurg ? 0.07 : isMicroPolity ? 0.09 : 0.12;
+  const civilListStipend = round1(grossIn * civilListRate);
   const maintRate = realm.budget?.armyMaintenanceRate ?? 1.0;
-  const monarchMaA = monarch?.menAtArms ?? 450;
+  const monarchMaA = monarch?.menAtArms ?? (isCityStateOrSingleBurg ? 32 : isMicroPolity ? 80 : 320);
   const armyMaintenance = round1(monarchMaA * 0.015 * maintRate);
   const fortCastles = realmBurgs.filter(
     (b) => b.type === 'Capital Citadel' || b.type === 'Border Fortress' || b.type === 'Royal Metropolis'
   ).length;
-  const castleAndGarrisonUpkeep = round1((fortCastles * 0.4 + realmBurgs.length * 0.25) * (0.7 + 0.3 * maintRate));
+  const garrisonMicroScale = realmBurgs.length <= 1 ? 0.45 : isMicroPolity ? 0.65 : 1.0;
+  const castleAndGarrisonUpkeep = round1(
+    (fortCastles * 0.4 + realmBurgs.length * 0.25) * garrisonMicroScale * (0.7 + 0.3 * maintRate)
+  );
   const armsAndSuppliesUpkeep = round1(monarchMaA * 0.003);
-  const administrationAndJustice = round1(0.75 + realmBurgs.length * 0.22 + (realm.countyIds?.length || 2) * 0.18);
-  const diplomacyAndPatronage = round1(0.55 + (realm.alliedRealmIds?.length || 0) * 0.35);
-  const religiousPatronage = round1(0.45 + realmBurgs.length * 0.12);
+  const adminBaseFloor = isCityStateOrSingleBurg ? 0.25 : isMicroPolity ? 0.45 : 0.75;
+  const dipBaseFloor = isCityStateOrSingleBurg ? 0.20 : isMicroPolity ? 0.35 : 0.55;
+  const relBaseFloor = isCityStateOrSingleBurg ? 0.15 : isMicroPolity ? 0.30 : 0.45;
+  const administrationAndJustice = round1(
+    adminBaseFloor + realmBurgs.length * 0.22 + (realm.countyIds?.length || 1) * 0.18
+  );
+  const diplomacyAndPatronage = round1(dipBaseFloor + (realm.alliedRealmIds?.length || 0) * 0.35);
+  const religiousPatronage = round1(relBaseFloor + realmBurgs.length * 0.12);
   const loanInterest = round1((realm.budget?.domesticDebtOwed || 0) * 0.006);
 
   const totalOut =
@@ -236,6 +256,110 @@ function classifyAccountCategory(account: string): TrialBalanceAccount['category
     return 'Revenue';
   }
   return 'Expense';
+}
+
+export function computeCrownBalanceSheetSnapshot(realm: Realm, world: WorldState): {
+  crownCash: number;
+  privyCash: number;
+  municipalCash: number;
+  landedEstatesValue: number;
+  infrastructureValue: number;
+  militaryArsenalValue: number;
+  totalAssets: number;
+  domesticDebt: number;
+  externalBankDebt: number;
+  totalLiabilities: number;
+  netEquity: number;
+} {
+  const monarch = (world.characters || []).find((c) => c.id === realm.rulerId && c.isAlive !== false);
+  const realmBurgs = (world.burgs || []).filter((b) => b.stateId === realm.id);
+  const realmCounties = (world.counties || []).filter((c) => c.realmId === realm.id);
+  const realmCharIds = new Set(
+    (world.characters || []).filter((c) => c.realmId === realm.id).map((c) => c.id)
+  );
+  const realmProvinces = new Set(
+    (world.provinces || []).filter((p) => p.realmId === realm.id).map((p) => p.id)
+  );
+  const burgMarkets: Record<string, BurgMarket> = world.economy?.burgMarkets || world.burgMarkets || {};
+
+  const crownCash = round1(Math.max(0, realm.treasury ?? 0));
+  const privyCash = round1(Math.max(0, monarch?.treasury ?? 0));
+  const municipalCash = round1(
+    realmBurgs.reduce((sum, b) => sum + Math.max(0, b.treasury ?? burgMarkets[b.id]?.treasury ?? 0), 0)
+  );
+
+  const realmHoldings = (world.holdings || []).filter(
+    (h) => realmProvinces.has(h.provinceId) || realmCharIds.has(h.ownerId)
+  );
+  const landedEstatesValue =
+    realmHoldings.length > 0
+      ? round1(realmHoldings.reduce((s, h) => s + (h.baseTax || 4) * 24 + (h.dev || 25) * 6, 0))
+      : round1(realmCounties.reduce((s, ct) => s + (ct.development || 30) * 18 + 260, 0));
+
+  let infrastructureValue = 0;
+  for (const b of realmBurgs) {
+    const tierBase =
+      b.type === 'Capital Citadel' || b.type === 'Royal Metropolis'
+        ? 420
+        : b.type === 'Border Fortress' || b.type === 'Trade Port'
+          ? 280
+          : b.type === 'Market Town'
+            ? 160
+            : 95;
+    let slotLevels = 0;
+    for (const sl of Object.values(b.buildingSlots || {})) {
+      slotLevels += sl?.dilapidated ? (sl.level || 0) * 0.45 : sl?.level || 0;
+    }
+    infrastructureValue += (tierBase + slotLevels * 55) * (1 + (b.developmentLevel || 25) / 100);
+  }
+  infrastructureValue = round1(infrastructureValue);
+
+  const fieldedArmies = (world.armies || []).filter(
+    (a) => (a.realmId === realm.id || a.attackerId === realm.id) && !a.isGarrison
+  );
+  const standingForceStrength =
+    (monarch?.menAtArms || 0) + fieldedArmies.reduce((s, a) => s + Math.max(0, a.strength || 0), 0);
+  const charteredShips = fieldedArmies.reduce((s, a) => s + (a.shipsChartered || 0), 0);
+  const militaryArsenalValue = round1(standingForceStrength * 0.65 + charteredShips * 38);
+
+  const domesticDebt = round1(Math.max(0, realm.budget?.domesticDebtOwed ?? 0));
+  const seenLoanIds = new Set<string>();
+  let externalBankDebt = 0;
+  for (const bk of world.economy?.bankInstitutions || []) {
+    for (const ln of bk.activeLoans || []) {
+      if (ln.isDefaulted || (ln.remainingBalance || 0) <= 0 || seenLoanIds.has(ln.id)) continue;
+      if (ln.realmId === realm.id || realmCharIds.has(ln.borrowerId)) {
+        seenLoanIds.add(ln.id);
+        externalBankDebt += ln.remainingBalance;
+      }
+    }
+  }
+  for (const ln of world.bankLoans || []) {
+    if (ln.isDefaulted || (ln.remainingBalance || 0) <= 0 || seenLoanIds.has(ln.id)) continue;
+    if (ln.realmId === realm.id || realmCharIds.has(ln.borrowerId)) {
+      seenLoanIds.add(ln.id);
+      externalBankDebt += ln.remainingBalance;
+    }
+  }
+  externalBankDebt = round1(externalBankDebt);
+
+  const totalAssets = round1(
+    crownCash + privyCash + landedEstatesValue + infrastructureValue + militaryArsenalValue
+  );
+  const totalLiabilities = round1(domesticDebt + externalBankDebt);
+  return {
+    crownCash,
+    privyCash,
+    municipalCash,
+    landedEstatesValue,
+    infrastructureValue,
+    militaryArsenalValue,
+    totalAssets,
+    domesticDebt,
+    externalBankDebt,
+    totalLiabilities,
+    netEquity: round1(totalAssets - totalLiabilities),
+  };
 }
 
 export function computeRealmFinancialStatements(realmId: string, world: WorldState): RealmFinancialStatements | null {
@@ -328,13 +452,15 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
       .reduce((s, bk) => s + Math.max(0, bk.treasury || 0), 0)
   );
 
-  const currentAssetsTotal = round1(
-    crownCash + privyCash + municipalCash + inventoryValue + tradeReceivables
-  );
-  const fixedAssetsTotal = round1(
-    landedEstatesValue + infrastructureValue + militaryArsenalValue + domesticBankCapital
-  );
+  // Sovereign Balance Sheet includes ONLY Crown & Feudal State wealth;
+  // private merchant inventories (Account 1200), municipal floats, transit cargo, and patrician bank capital
+  // are disclosed separately under National & Municipal Market Wealth.
+  const currentAssetsTotal = round1(crownCash + privyCash);
+  const fixedAssetsTotal = round1(landedEstatesValue + infrastructureValue + militaryArsenalValue);
   const totalAssets = round1(currentAssetsTotal + fixedAssetsTotal);
+  const nationalMarketWealth = round1(
+    municipalCash + inventoryValue + tradeReceivables + domesticBankCapital
+  );
 
   // Liabilities
   const domesticDebt = round1(Math.max(0, realm.budget?.domesticDebtOwed ?? 0));
@@ -386,7 +512,7 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
   const longTermLiabilitiesTotal = round1(domesticDebt + externalBankDebt);
   const totalLiabilities = round1(currentLiabilitiesTotal + longTermLiabilitiesTotal);
 
-  // Sovereign Equity (reconciled identically: Equity = Assets - Liabilities)
+  // Sovereign Equity (reconciled identically: Equity = Sovereign Assets - Sovereign Liabilities)
   const totalEquity = round1(totalAssets - totalLiabilities);
   const crownPatrimony = round1(landedEstatesValue + infrastructureValue);
   const retainedSovereignReserves = round1(totalEquity - crownPatrimony);
@@ -394,7 +520,7 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
   const balanceSheetLines: StatementLineItem[] = [
     {
       id: 'bs-curr-cash-crown',
-      section: 'Current Assets',
+      section: 'Current Crown Assets',
       code: '1010',
       account: 'Crown Fisc Cash Vault',
       note: 'Liquid gold reserves in royal exchequer',
@@ -402,48 +528,24 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
     },
     {
       id: 'bs-curr-cash-privy',
-      section: 'Current Assets',
+      section: 'Current Crown Assets',
       code: '1020',
       account: 'Sovereign Privy Purse',
       note: monarch ? `Personal liquid holdings of ${monarch.name}` : 'Vacant throne privy reserve',
       amount: privyCash,
     },
     {
-      id: 'bs-curr-cash-muni',
-      section: 'Current Assets',
-      code: '1030',
-      account: 'Municipal & Market Treasuries',
-      note: `Across ${realmBurgs.length} realm settlements`,
-      amount: municipalCash,
-    },
-    {
-      id: 'bs-curr-inv',
-      section: 'Current Assets',
-      code: '1200',
-      account: 'Market Commodity Inventories',
-      note: 'Mark-to-market stockpiles across domestic burgs',
-      amount: inventoryValue,
-    },
-    {
-      id: 'bs-curr-rec',
-      section: 'Current Assets',
-      code: '1300',
-      account: 'Caravan & Trade Receivables',
-      note: 'Unsettled cargo in transit from domestic ports & roads',
-      amount: tradeReceivables,
-    },
-    {
       id: 'bs-curr-total',
-      section: 'Current Assets',
+      section: 'Current Crown Assets',
       code: '1999',
-      account: 'Total Current Assets',
-      note: 'Liquid coin, municipal floats & working inventory',
+      account: 'Total Current Crown Assets',
+      note: 'Liquid royal exchequer & privy reserves',
       amount: currentAssetsTotal,
       isSubtotal: true,
     },
     {
       id: 'bs-fix-land',
-      section: 'Fixed & Capital Assets',
+      section: 'Fixed & Capital Crown Assets',
       code: '1510',
       account: 'Crown & Feudal Estates',
       note: `${realmCounties.length} counties / ${realmHoldings.length || realmBurgs.length} capitalized seats`,
@@ -451,7 +553,7 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
     },
     {
       id: 'bs-fix-infra',
-      section: 'Fixed & Capital Assets',
+      section: 'Fixed & Capital Crown Assets',
       code: '1520',
       account: 'Civic Infrastructure & Fortifications',
       note: 'Walls, keeps, guild halls, markets & ports',
@@ -459,35 +561,27 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
     },
     {
       id: 'bs-fix-arsenal',
-      section: 'Fixed & Capital Assets',
+      section: 'Fixed & Capital Crown Assets',
       code: '1540',
       account: 'Standing Forces & Chartered Fleet',
       note: `${standingForceStrength.toLocaleString()} arms & ${charteredShips} chartered vessels`,
       amount: militaryArsenalValue,
     },
     {
-      id: 'bs-fix-bank',
-      section: 'Fixed & Capital Assets',
-      code: '1600',
-      account: 'Domestic Patrician Banking Equity',
-      note: 'Capital base of banking houses headquartered in realm',
-      amount: domesticBankCapital,
-    },
-    {
       id: 'bs-fix-total',
-      section: 'Fixed & Capital Assets',
+      section: 'Fixed & Capital Crown Assets',
       code: '1899',
-      account: 'Total Fixed & Capital Assets',
-      note: 'Real estate, fortifications, arms & banking holdings',
+      account: 'Total Fixed & Capital Crown Assets',
+      note: 'Real estate, fortifications & standing martial assets',
       amount: fixedAssetsTotal,
       isSubtotal: true,
     },
     {
       id: 'bs-assets-total',
-      section: 'Total Assets',
+      section: 'Total Sovereign Assets',
       code: '1000',
-      account: 'TOTAL ASSETS',
-      note: 'Current + Fixed & Capital Assets',
+      account: 'TOTAL SOVEREIGN ASSETS',
+      note: 'Crown Liquid + Capital Assets (excludes private merchant wealth)',
       amount: totalAssets,
       isTotal: true,
       tone: 'highlight',
@@ -566,8 +660,8 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
       id: 'bs-eq-retained',
       section: 'Sovereign Equity',
       code: '3020',
-      account: 'Accumulated Reserves & Net Treasury Capital',
-      note: 'Retained surplus, working inventories & net financial cushion',
+      account: 'Accumulated Reserves & Martial Capital',
+      note: 'Liquid treasury, martial arsenal & net financial cushion',
       amount: retainedSovereignReserves,
       tone: retainedSovereignReserves >= 0 ? 'positive' : 'negative',
     },
@@ -576,7 +670,7 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
       section: 'Sovereign Equity',
       code: '3000',
       account: 'TOTAL SOVEREIGN EQUITY',
-      note: 'Assets minus Liabilities (Net Worth)',
+      note: 'Crown Assets minus Crown Liabilities (Sovereign Net Worth)',
       amount: totalEquity,
       isTotal: true,
       tone: 'positive',
@@ -586,8 +680,53 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
       section: 'Accounting Identity',
       code: '3999',
       account: 'TOTAL LIABILITIES & EQUITY',
-      note: 'Balances identically with Total Assets',
+      note: 'Balances identically with Total Sovereign Assets',
       amount: round1(totalLiabilities + totalEquity),
+      isTotal: true,
+      tone: 'highlight',
+    },
+  ];
+
+  const marketWealthLines: StatementLineItem[] = [
+    {
+      id: 'mw-muni-cash',
+      section: 'Municipal & Merchant Economy (Non-Crown)',
+      code: 'M1030',
+      account: 'Municipal & Burgh Treasuries',
+      note: `Civic coffers across ${realmBurgs.length} realm settlements`,
+      amount: municipalCash,
+    },
+    {
+      id: 'mw-inv',
+      section: 'Municipal & Merchant Economy (Non-Crown)',
+      code: 'M1200',
+      account: 'Private Market Commodity Inventories',
+      note: 'Mark-to-market merchant & guild stockpiles (excluded from Crown Equity)',
+      amount: inventoryValue,
+    },
+    {
+      id: 'mw-rec',
+      section: 'Municipal & Merchant Economy (Non-Crown)',
+      code: 'M1300',
+      account: 'Caravan & Merchant Receivables',
+      note: 'Private cargo in transit from domestic ports & roads',
+      amount: tradeReceivables,
+    },
+    {
+      id: 'mw-bank',
+      section: 'Municipal & Merchant Economy (Non-Crown)',
+      code: 'M1600',
+      account: 'Private Patrician Banking Capital',
+      note: 'Capital base of merchant banking houses headquartered in realm',
+      amount: domesticBankCapital,
+    },
+    {
+      id: 'mw-total',
+      section: 'National Market Wealth Total',
+      code: 'M1999',
+      account: 'TOTAL NATIONAL & MUNICIPAL MARKET WEALTH',
+      note: 'Private commercial & municipal capital (tax base only; not Crown assets)',
+      amount: nationalMarketWealth,
       isTotal: true,
       tone: 'highlight',
     },
@@ -598,10 +737,11 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
   // =========================================================================
   const domainTax = round1(report.domainTax || 0);
   const vassalTax = round1(report.vassalTax || 0);
+  const tributeIncome = round1(report.tributeIncome || 0);
   const scutageIncome = round1(report.scutageAndAidsIncome || 0);
   const customsTariffs = round1(report.customsTariffs || 0);
   const mintingIncome = round1(report.mintingIncome || 0);
-  const operatingRevenue = round1(domainTax + vassalTax + scutageIncome + customsTariffs);
+  const operatingRevenue = round1(domainTax + vassalTax + tributeIncome + scutageIncome + customsTariffs);
   const totalRevenue = round1(operatingRevenue + mintingIncome);
 
   const armyMaintenance = round1(report.armyMaintenance || 0);
@@ -614,9 +754,10 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
   const adminJustice = round1(report.administrationAndJustice || 0);
   const diplomacyPatronage = round1(report.diplomacyAndPatronage || 0);
   const religiousPatronage = round1(report.religiousPatronage || 0);
+  const tributePaid = round1(report.tributePaid || 0);
   const ransomsPaid = round1(report.ransomsPaid || 0);
   const operatingExpenseTotal = round1(
-    civilList + adminJustice + diplomacyPatronage + religiousPatronage + ransomsPaid
+    civilList + adminJustice + diplomacyPatronage + religiousPatronage + tributePaid + ransomsPaid
   );
   const operatingIncome = round1(grossSurplus - operatingExpenseTotal);
 
@@ -655,6 +796,9 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
   const incomeStatementLines: StatementLineItem[] = [
     makePnLLine('is-rev-dom', 'Operating Revenues', '4010', 'Crown Domain Taxation', 'Direct taxes collected from royal demesne settlements', domainTax, { tone: 'positive' }),
     makePnLLine('is-rev-vas', 'Operating Revenues', '4020', 'Vassal Feudal Tribute', 'Obligations remitted by ducal & comital vassals', vassalTax, { tone: 'positive' }),
+    ...(tributeIncome > 0
+      ? [makePnLLine('is-rev-trib', 'Operating Revenues', '4025', 'Foreign Tributary Receipts', 'Treaty tribute paid by subjugated tributary realms', tributeIncome, { tone: 'positive' })]
+      : []),
     makePnLLine('is-rev-sct', 'Operating Revenues', '4030', 'Scutage, Feudal Aids & Reliefs', 'Commuted levy fees & succession reliefs', scutageIncome, { tone: 'positive' }),
     makePnLLine('is-rev-cus', 'Operating Revenues', '4040', 'Trade Node Customs & Tolls', 'Port duties, river tolls & trade node collections', customsTariffs, { tone: 'positive' }),
     makePnLLine('is-rev-op', 'Operating Revenues', '4099', 'Total Operating Sovereign Revenue', 'Recurring fiscal receipts excluding minting', operatingRevenue, { isSubtotal: true, tone: 'positive' }),
@@ -670,6 +814,9 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
     makePnLLine('is-opx-adm', 'Operating Expenses', '6020', 'Administration, Sheriffs & Justice', 'Chancery writs, assizes, judges & royal progresses', -adminJustice, { tone: 'negative' }),
     makePnLLine('is-opx-dip', 'Operating Expenses', '6030', 'Diplomacy & Noble Patronage', 'Foreign envoys, vassal favors & court gifts', -diplomacyPatronage, { tone: 'negative' }),
     makePnLLine('is-opx-rel', 'Operating Expenses', '6040', 'Ecclesiastical & Abbey Patronage', 'Monastic endowments & sacred tithes', -religiousPatronage, { tone: 'negative' }),
+    ...(tributePaid > 0
+      ? [makePnLLine('is-opx-trib', 'Operating Expenses', '6045', 'Suzerain Tribute Remittances', 'Treaty tribute remitted to foreign suzerain crown', -tributePaid, { tone: 'negative' })]
+      : []),
     makePnLLine('is-opx-ran', 'Operating Expenses', '6050', 'Royal Ransoms Disbursed', 'Captive noble & commander ransoms paid', -ransomsPaid, { tone: ransomsPaid > 0 ? 'negative' : 'neutral' }),
     makePnLLine('is-opx-tot', 'Operating Expenses', '6099', 'Total Administrative & Court Expenses', 'Civil governance, patronage & diplomatic overhead', -operatingExpenseTotal, { isSubtotal: true, tone: 'negative' }),
     makePnLLine('is-ebit', 'Operating Income', '6999', 'Operating Fiscal Income (EBIT)', 'Core recurring fiscal performance before minting & debt', operatingIncome, { isSubtotal: true, tone: operatingIncome >= 0 ? 'positive' : 'negative' }),
@@ -1062,8 +1209,12 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
     totalEquity,
     crownCash,
     privyCash,
+    marketWealthLines,
     municipalCash,
     inventoryValue,
+    tradeReceivables,
+    domesticBankCapital,
+    nationalMarketWealth,
     creditLimit,
     domesticDebt,
     externalBankDebt,
@@ -1112,6 +1263,7 @@ export function buildAllRealmsFinancialOverview(world: WorldState): RealmFinanci
       sovereignName: sov?.name || 'Vacant Throne',
       crownCash: stmt.crownCash,
       municipalCash: stmt.municipalCash,
+      nationalMarketWealth: stmt.nationalMarketWealth,
       totalAssets: stmt.totalAssets,
       totalDebt: round1(stmt.domesticDebt + stmt.externalBankDebt),
       netEquity: stmt.totalEquity,
@@ -1125,4 +1277,587 @@ export function buildAllRealmsFinancialOverview(world: WorldState): RealmFinanci
     });
   }
   return rows.sort((a, b) => b.totalAssets - a.totalAssets);
+}
+
+export const MAX_FISCAL_ARCHIVE_MONTHS = 240; // 20 years (Two Decades)
+
+export interface ConsolidatedArchivePeriodRow {
+  id: string;
+  year: number;
+  month: number;
+  periodLabel: string;
+  realmsReporting: number;
+  openingCrownCash: number;
+  totalRevenue: number;
+  totalExpense: number;
+  netIncome: number;
+  operatingCashFlow: number;
+  investingCashFlow: number;
+  financingCashFlow: number;
+  netCashChange: number;
+  closingCrownCash: number;
+  totalAssets: number;
+  totalLiabilities: number;
+  netEquity: number;
+}
+
+export interface ConsolidatedTwoDecadeArchive {
+  fromYear: number;
+  toYear: number;
+  monthsTracked: number;
+  yearsTracked: number;
+  monthlyRows: ConsolidatedArchivePeriodRow[];
+  annualRows: ConsolidatedArchivePeriodRow[];
+  realmStatements: RealmFinancialStatements[];
+}
+
+export function buildConsolidatedTwoDecadeArchive(
+  world: WorldState,
+  filterRealmId?: string
+): ConsolidatedTwoDecadeArchive {
+  const curYear = world.currentYear || 1042;
+  const minYear = curYear - 20; // Aligned with economyEngine periodHistory retention
+  const targetRealms =
+    filterRealmId && filterRealmId !== 'all'
+      ? (world.realms || []).filter((r) => r.id === filterRealmId)
+      : world.realms || [];
+
+  const realmStatements = targetRealms
+    .map((r) => computeRealmFinancialStatements(r.id, world))
+    .filter((s): s is RealmFinancialStatements => Boolean(s));
+
+  const monthlyMap = new Map<string, ConsolidatedArchivePeriodRow>();
+
+  for (const stmt of realmStatements) {
+    for (const p of stmt.periodHistory || []) {
+      if (p.year < minYear) continue;
+      const key = `${p.year}-${String(p.month).padStart(2, '0')}`;
+      const existing = monthlyMap.get(key) || {
+        id: key,
+        year: p.year,
+        month: p.month,
+        periodLabel: `Y${p.year} M${String(p.month).padStart(2, '0')}`,
+        realmsReporting: 0,
+        openingCrownCash: 0,
+        totalRevenue: 0,
+        totalExpense: 0,
+        netIncome: 0,
+        operatingCashFlow: 0,
+        investingCashFlow: 0,
+        financingCashFlow: 0,
+        netCashChange: 0,
+        closingCrownCash: 0,
+        totalAssets: 0,
+        totalLiabilities: 0,
+        netEquity: 0,
+      };
+      existing.realmsReporting += 1;
+      existing.openingCrownCash = round1(existing.openingCrownCash + (p.openingCrownCash || 0));
+      existing.totalRevenue = round1(existing.totalRevenue + (p.totalRevenue || 0));
+      existing.totalExpense = round1(existing.totalExpense + (p.totalExpense || 0));
+      existing.netIncome = round1(existing.netIncome + (p.netIncome || 0));
+      existing.operatingCashFlow = round1(existing.operatingCashFlow + (p.operatingCashFlow || 0));
+      existing.investingCashFlow = round1(existing.investingCashFlow + (p.investingCashFlow || 0));
+      existing.financingCashFlow = round1(existing.financingCashFlow + (p.financingCashFlow || 0));
+      existing.netCashChange = round1(existing.netCashChange + (p.netCashChange || 0));
+      existing.closingCrownCash = round1(existing.closingCrownCash + (p.closingCrownCash || 0));
+      existing.totalAssets = round1(existing.totalAssets + (p.totalAssets || 0));
+      existing.totalLiabilities = round1(existing.totalLiabilities + (p.totalLiabilities || 0));
+      existing.netEquity = round1(existing.netEquity + (p.netEquity || 0));
+      monthlyMap.set(key, existing);
+    }
+  }
+
+  const monthlyRows = Array.from(monthlyMap.values())
+    .sort((a, b) => b.year - a.year || b.month - a.month)
+    .slice(0, MAX_FISCAL_ARCHIVE_MONTHS);
+
+  const annualMap = new Map<number, ConsolidatedArchivePeriodRow>();
+  // Sort ascending briefly so year-end closing balances overwrite cleanly with the latest month in each year
+  for (const row of [...monthlyRows].sort((a, b) => a.year - b.year || a.month - b.month)) {
+    const existing = annualMap.get(row.year) || {
+      id: `yr-${row.year}`,
+      year: row.year,
+      month: row.month,
+      periodLabel: `Year ${row.year} AC`,
+      realmsReporting: row.realmsReporting,
+      openingCrownCash: row.openingCrownCash,
+      totalRevenue: 0,
+      totalExpense: 0,
+      netIncome: 0,
+      operatingCashFlow: 0,
+      investingCashFlow: 0,
+      financingCashFlow: 0,
+      netCashChange: 0,
+      closingCrownCash: row.closingCrownCash,
+      totalAssets: row.totalAssets,
+      totalLiabilities: row.totalLiabilities,
+      netEquity: row.netEquity,
+    };
+    existing.month = row.month;
+    existing.realmsReporting = Math.max(existing.realmsReporting, row.realmsReporting);
+    existing.totalRevenue = round1(existing.totalRevenue + row.totalRevenue);
+    existing.totalExpense = round1(existing.totalExpense + row.totalExpense);
+    existing.netIncome = round1(existing.netIncome + row.netIncome);
+    existing.operatingCashFlow = round1(existing.operatingCashFlow + row.operatingCashFlow);
+    existing.investingCashFlow = round1(existing.investingCashFlow + row.investingCashFlow);
+    existing.financingCashFlow = round1(existing.financingCashFlow + row.financingCashFlow);
+    existing.netCashChange = round1(existing.netCashChange + row.netCashChange);
+    existing.closingCrownCash = row.closingCrownCash;
+    existing.totalAssets = row.totalAssets;
+    existing.totalLiabilities = row.totalLiabilities;
+    existing.netEquity = row.netEquity;
+    annualMap.set(row.year, existing);
+  }
+
+  const annualRows = Array.from(annualMap.values()).sort((a, b) => b.year - a.year);
+  const fromYear = monthlyRows.length > 0 ? monthlyRows[monthlyRows.length - 1].year : curYear;
+  const toYear = monthlyRows.length > 0 ? monthlyRows[0].year : curYear;
+
+  return {
+    fromYear,
+    toYear,
+    monthsTracked: monthlyRows.length,
+    yearsTracked: annualRows.length,
+    monthlyRows,
+    annualRows,
+    realmStatements,
+  };
+}
+
+export function buildConsolidatedRealmsStatements(world: WorldState): RealmFinancialStatements {
+  const year = world.currentYear || 1042;
+  const month = world.month || 1;
+  const allStatements = (world.realms || [])
+    .map((r) => computeRealmFinancialStatements(r.id, world))
+    .filter((s): s is RealmFinancialStatements => Boolean(s));
+
+  const sumLineSeries = (seriesList: StatementLineItem[][]): StatementLineItem[] => {
+    const base = seriesList[0] || [];
+    return base.map((template, idx) => {
+      const amount = round1(seriesList.reduce((sum, list) => sum + (list[idx]?.amount || 0), 0));
+      return {
+        ...template,
+        note: template.isTotal || template.isSubtotal ? template.note : `Aggregated across ${allStatements.length} sovereign realms`,
+        amount,
+        annualized: template.annualized !== undefined ? round1(amount * 12) : undefined,
+      };
+    });
+  };
+
+  const totalAssets = round1(allStatements.reduce((s, st) => s + st.totalAssets, 0));
+  const currentAssetsTotal = round1(allStatements.reduce((s, st) => s + st.currentAssetsTotal, 0));
+  const fixedAssetsTotal = round1(allStatements.reduce((s, st) => s + st.fixedAssetsTotal, 0));
+  const currentLiabilitiesTotal = round1(allStatements.reduce((s, st) => s + st.currentLiabilitiesTotal, 0));
+  const longTermLiabilitiesTotal = round1(allStatements.reduce((s, st) => s + st.longTermLiabilitiesTotal, 0));
+  const totalLiabilities = round1(allStatements.reduce((s, st) => s + st.totalLiabilities, 0));
+  const totalEquity = round1(allStatements.reduce((s, st) => s + st.totalEquity, 0));
+  const crownCash = round1(allStatements.reduce((s, st) => s + st.crownCash, 0));
+  const privyCash = round1(allStatements.reduce((s, st) => s + st.privyCash, 0));
+  const municipalCash = round1(allStatements.reduce((s, st) => s + st.municipalCash, 0));
+  const inventoryValue = round1(allStatements.reduce((s, st) => s + st.inventoryValue, 0));
+  const tradeReceivables = round1(allStatements.reduce((s, st) => s + st.tradeReceivables, 0));
+  const domesticBankCapital = round1(allStatements.reduce((s, st) => s + st.domesticBankCapital, 0));
+  const nationalMarketWealth = round1(allStatements.reduce((s, st) => s + st.nationalMarketWealth, 0));
+  const creditLimit = round1(allStatements.reduce((s, st) => s + st.creditLimit, 0));
+  const domesticDebt = round1(allStatements.reduce((s, st) => s + st.domesticDebt, 0));
+  const externalBankDebt = round1(allStatements.reduce((s, st) => s + st.externalBankDebt, 0));
+
+  const totalRevenue = round1(allStatements.reduce((s, st) => s + st.totalRevenue, 0));
+  const defenseCostTotal = round1(allStatements.reduce((s, st) => s + st.defenseCostTotal, 0));
+  const grossSurplus = round1(allStatements.reduce((s, st) => s + st.grossSurplus, 0));
+  const operatingExpenseTotal = round1(allStatements.reduce((s, st) => s + st.operatingExpenseTotal, 0));
+  const operatingIncome = round1(allStatements.reduce((s, st) => s + st.operatingIncome, 0));
+  const netNonOperating = round1(allStatements.reduce((s, st) => s + st.netNonOperating, 0));
+  const netIncome = round1(allStatements.reduce((s, st) => s + st.netIncome, 0));
+  const gdpMonthly = round1(allStatements.reduce((s, st) => s + st.gdpMonthly, 0));
+
+  const operatingCashFlow = round1(allStatements.reduce((s, st) => s + st.operatingCashFlow, 0));
+  const investingCashFlow = round1(allStatements.reduce((s, st) => s + st.investingCashFlow, 0));
+  const financingCashFlow = round1(allStatements.reduce((s, st) => s + st.financingCashFlow, 0));
+  const netCashChange = round1(allStatements.reduce((s, st) => s + st.netCashChange, 0));
+  const openingCrownCash = round1(allStatements.reduce((s, st) => s + st.openingCrownCash, 0));
+  const closingCrownCash = round1(allStatements.reduce((s, st) => s + st.closingCrownCash, 0));
+
+  const archive = buildConsolidatedTwoDecadeArchive(world);
+  const extrasByYm = new Map<
+    string,
+    {
+      debtIssued: number;
+      debtRepaid: number;
+      buildingCapex: number;
+      fleetCharterOutflow: number;
+      militaryCapex: number;
+      unreconciledMovement: number;
+      privyOpening: number;
+      privyTransfer: number;
+    }
+  >();
+  for (const st of archive.realmStatements) {
+    for (const p of st.periodHistory || []) {
+      const k = `${p.year}-${String(p.month).padStart(2, '0')}`;
+      const cur = extrasByYm.get(k) || {
+        debtIssued: 0,
+        debtRepaid: 0,
+        buildingCapex: 0,
+        fleetCharterOutflow: 0,
+        militaryCapex: 0,
+        unreconciledMovement: 0,
+        privyOpening: 0,
+        privyTransfer: 0,
+      };
+      cur.debtIssued = round1(cur.debtIssued + (p.debtIssued || 0));
+      cur.debtRepaid = round1(cur.debtRepaid + (p.debtRepaid || 0));
+      cur.buildingCapex = round1(cur.buildingCapex + (p.buildingCapex || 0));
+      cur.fleetCharterOutflow = round1(cur.fleetCharterOutflow + (p.fleetCharterOutflow || 0));
+      cur.militaryCapex = round1(cur.militaryCapex + (p.militaryCapex || 0));
+      cur.unreconciledMovement = round1(cur.unreconciledMovement + (p.unreconciledMovement || 0));
+      cur.privyOpening = round1(cur.privyOpening + (p.privyOpening || 0));
+      cur.privyTransfer = round1(cur.privyTransfer + (p.privyTransfer || 0));
+      extrasByYm.set(k, cur);
+    }
+  }
+  const consolidatedPeriodHistory: RealmFinancialPeriodSnapshot[] = [...archive.monthlyRows]
+    .sort((a, b) => a.year - b.year || a.month - b.month)
+    .map((r) => {
+      const ex = extrasByYm.get(r.id);
+      return {
+        year: r.year,
+        month: r.month,
+        openingCrownCash: r.openingCrownCash,
+        closingCrownCash: r.closingCrownCash,
+        operatingCashFlow: r.operatingCashFlow,
+        investingCashFlow: r.investingCashFlow,
+        financingCashFlow: r.financingCashFlow,
+        netCashChange: r.netCashChange,
+        totalRevenue: r.totalRevenue,
+        totalExpense: r.totalExpense,
+        netIncome: r.netIncome,
+        totalAssets: r.totalAssets,
+        totalLiabilities: r.totalLiabilities,
+        netEquity: r.netEquity,
+        debtIssued: ex?.debtIssued ?? 0,
+        debtRepaid: ex?.debtRepaid ?? 0,
+        buildingCapex: ex?.buildingCapex ?? 0,
+        fleetCharterOutflow: ex?.fleetCharterOutflow ?? 0,
+        militaryCapex: ex?.militaryCapex ?? 0,
+        unreconciledMovement: ex?.unreconciledMovement ?? 0,
+        privyOpening: ex?.privyOpening ?? 0,
+        privyClosing: privyCash,
+        privyTransfer: ex?.privyTransfer ?? 0,
+      };
+    });
+
+  const mergedJournal = allStatements
+    .flatMap((st) =>
+      st.journalEntries.map((je) => ({
+        ...je,
+        counterparty: je.counterparty ? `${st.realm.name} · ${je.counterparty}` : st.realm.name,
+      }))
+    )
+    .sort((a, b) => b.year - a.year || b.month - a.month)
+    .slice(0, 600);
+
+  const trialMap = new Map<string, TrialBalanceAccount>();
+  let trialDebitTotal = 0;
+  let trialCreditTotal = 0;
+  for (const st of allStatements) {
+    for (const tb of st.trialBalance) {
+      const cur = trialMap.get(tb.account) || {
+        account: tb.account,
+        category: tb.category,
+        debitTotal: 0,
+        creditTotal: 0,
+        netBalance: 0,
+        postingsCount: 0,
+      };
+      cur.debitTotal = round1(cur.debitTotal + tb.debitTotal);
+      cur.creditTotal = round1(cur.creditTotal + tb.creditTotal);
+      cur.netBalance = round1(cur.debitTotal - cur.creditTotal);
+      cur.postingsCount += tb.postingsCount;
+      trialMap.set(tb.account, cur);
+    }
+    trialDebitTotal = round1(trialDebitTotal + st.trialDebitTotal);
+    trialCreditTotal = round1(trialCreditTotal + st.trialCreditTotal);
+  }
+
+  const avgPurity =
+    allStatements.length > 0
+      ? Math.round(allStatements.reduce((s, st) => s + st.coinPurityPct, 0) / allStatements.length)
+      : 100;
+  const revDenom = Math.max(0.1, totalRevenue);
+  const incomeLines = sumLineSeries(allStatements.map((st) => st.incomeStatementLines)).map((l) => ({
+    ...l,
+    sharePct: round1((Math.abs(l.amount) / revDenom) * 100),
+  }));
+
+  const syntheticRealm: Realm = {
+    ...(world.realms?.[0] || {
+      id: 'consolidated_all',
+      name: 'All Realms Consolidated',
+      color: '#d97706',
+      capitalBurgId: '',
+      rulerId: '',
+      government: 'Imperial Confederation',
+      culture: 'Cosmopolitan',
+      religion: 'Pluralist',
+      treasury: crownCash,
+      taxRate: 0.1,
+      population: 0,
+      burgCount: 0,
+      countyIds: [],
+      lawPolicy: {},
+      relations: {},
+      alliedRealmIds: [],
+      enemyRealmIds: [],
+      truceUntilYearByRealm: {},
+    }),
+    id: 'consolidated_all',
+    name: `All Realms Consolidated (${allStatements.length} Crowns)`,
+    treasury: crownCash,
+  };
+
+  const annualGdp = Math.max(1, gdpMonthly * 12);
+  const opMargin = totalRevenue > 0 ? round1((operatingIncome / totalRevenue) * 100) : 0;
+
+  return {
+    realm: syntheticRealm,
+    asOfYear: year,
+    asOfMonth: month,
+    currencyName: 'Multi-Realm Imperial Ledger Standard',
+    currencyStandard: 'Composite Gold',
+    coinPurityPct: avgPurity,
+    inflationPct:
+      allStatements.length > 0
+        ? round1(allStatements.reduce((s, st) => s + st.inflationPct, 0) / allStatements.length)
+        : 0,
+    hasSettledHistory: allStatements.some((st) => st.hasSettledHistory),
+
+    balanceSheetLines: sumLineSeries(allStatements.map((st) => st.balanceSheetLines)),
+    currentAssetsTotal,
+    fixedAssetsTotal,
+    totalAssets,
+    currentLiabilitiesTotal,
+    longTermLiabilitiesTotal,
+    totalLiabilities,
+    totalEquity,
+    crownCash,
+    privyCash,
+
+    marketWealthLines: sumLineSeries(allStatements.map((st) => st.marketWealthLines)),
+    municipalCash,
+    inventoryValue,
+    tradeReceivables,
+    domesticBankCapital,
+    nationalMarketWealth,
+
+    creditLimit,
+    domesticDebt,
+    externalBankDebt,
+
+    incomeStatementLines: incomeLines,
+    totalRevenue,
+    defenseCostTotal,
+    grossSurplus,
+    operatingExpenseTotal,
+    operatingIncome,
+    netNonOperating,
+    netIncome,
+    gdpMonthly,
+
+    cashFlowLines: sumLineSeries(allStatements.map((st) => st.cashFlowLines)),
+    operatingCashFlow,
+    investingCashFlow,
+    financingCashFlow,
+    netCashChange,
+    openingCrownCash,
+    closingCrownCash,
+    periodHistory: consolidatedPeriodHistory,
+
+    currentRatio: currentLiabilitiesTotal > 0 ? round2(currentAssetsTotal / currentLiabilitiesTotal) : round2(currentAssetsTotal),
+    debtToAssetsPct: totalAssets > 0 ? round1((totalLiabilities / totalAssets) * 100) : 0,
+    debtToAnnualGdpPct: round1(((domesticDebt + externalBankDebt) / annualGdp) * 100),
+    operatingMarginPct: opMargin,
+    runwayMonthsLabel:
+      netIncome >= 0 ? 'Net Fiscal Surplus' : `${Math.max(0, round1(crownCash / Math.max(0.1, Math.abs(netIncome))))} mo`,
+
+    journalEntries: mergedJournal,
+    trialBalance: Array.from(trialMap.values()).sort(
+      (a, b) => a.category.localeCompare(b.category) || Math.abs(b.netBalance) - Math.abs(a.netBalance)
+    ),
+    trialDebitTotal,
+    trialCreditTotal,
+  };
+}
+
+function csvCell(v: unknown): string {
+  const s = v === null || v === undefined ? '' : String(v);
+  if (/[",\n\r]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  return s;
+}
+
+export function buildAllRealmsConsolidatedFinancialsCsv(world: WorldState): {
+  filename: string;
+  content: string;
+} {
+  const year = world.currentYear || 1042;
+  const month = world.month || 1;
+  const overview = buildAllRealmsFinancialOverview(world);
+  const consolidated = buildConsolidatedRealmsStatements(world);
+  const archive = buildConsolidatedTwoDecadeArchive(world);
+
+  const rows: Array<Array<string | number>> = [];
+
+  rows.push(['ATLAS IMPERIALIS — CONSOLIDATED MULTI-REALM FINANCIAL LEDGER', `Year ${year} AC Month ${month}`, `Archive Window: ${archive.fromYear}-${archive.toYear} AC (up to 20 Years / 240 Months)`]);
+  rows.push([]);
+
+  // Section 1: Executive Comparison Summary Across All Realms
+  rows.push(['SECTION 1: ALL-REALMS EXECUTIVE SUMMARY']);
+  rows.push([
+    'Realm',
+    'Sovereign',
+    'Crown Cash',
+    'Crown Assets',
+    'Crown Debt',
+    'Crown Equity',
+    'Market Wealth',
+    'Monthly Revenue',
+    'Monthly Expense',
+    'Net Income',
+    'Operating Cash Flow',
+    'Debt / Annual GDP %',
+    'Coin Purity %',
+    'Status',
+  ]);
+  for (const r of overview) {
+    rows.push([
+      r.realm.name,
+      r.sovereignName,
+      r.crownCash,
+      r.totalAssets,
+      r.totalDebt,
+      r.netEquity,
+      r.nationalMarketWealth,
+      r.monthlyRevenue,
+      r.monthlyExpense,
+      r.netIncome,
+      r.operatingCashFlow,
+      r.debtToGdpPct,
+      r.coinPurityPct,
+      r.isBankrupt ? 'Bankrupt' : 'Solvent',
+    ]);
+  }
+  rows.push([
+    'CONSOLIDATED TOTALS',
+    `${overview.length} Crowns`,
+    consolidated.crownCash,
+    consolidated.totalAssets,
+    round1(consolidated.domesticDebt + consolidated.externalBankDebt),
+    consolidated.totalEquity,
+    consolidated.nationalMarketWealth,
+    consolidated.totalRevenue,
+    round1(consolidated.totalRevenue - consolidated.netIncome),
+    consolidated.netIncome,
+    consolidated.operatingCashFlow,
+    consolidated.debtToAnnualGdpPct,
+    consolidated.coinPurityPct,
+    'Consolidated',
+  ]);
+  rows.push([]);
+
+  // Section 2: Consolidated Financial Statements
+  rows.push(['SECTION 2: CONSOLIDATED BALANCE SHEET, INCOME STATEMENT & CASH FLOW (ALL REALMS)']);
+  rows.push(['Realm Scope', 'Statement', 'Code', 'Section', 'Account', 'Amount (Gold)', 'Annualized 12x (Gold)', 'Note']);
+  for (const line of consolidated.balanceSheetLines) {
+    rows.push([consolidated.realm.name, 'Balance Sheet', line.code, line.section, line.account, line.amount, '', line.note]);
+  }
+  for (const line of consolidated.incomeStatementLines) {
+    rows.push([consolidated.realm.name, 'Income Statement', line.code, line.section, line.account, line.amount, line.annualized ?? '', line.note]);
+  }
+  for (const line of consolidated.cashFlowLines) {
+    rows.push([consolidated.realm.name, 'Cash Flow Statement', line.code, line.section, line.account, line.amount, '', line.note]);
+  }
+  rows.push([]);
+
+  // Section 3: Individual Realm Financial Statements
+  rows.push(['SECTION 3: PER-REALM DETAILED FINANCIAL STATEMENTS']);
+  rows.push(['Realm', 'Statement', 'Code', 'Section', 'Account', 'Amount (Gold)', 'Annualized 12x (Gold)', 'Note']);
+  for (const st of archive.realmStatements) {
+    for (const line of st.balanceSheetLines) {
+      rows.push([st.realm.name, 'Balance Sheet', line.code, line.section, line.account, line.amount, '', line.note]);
+    }
+    for (const line of st.incomeStatementLines) {
+      rows.push([st.realm.name, 'Income Statement', line.code, line.section, line.account, line.amount, line.annualized ?? '', line.note]);
+    }
+    for (const line of st.cashFlowLines) {
+      rows.push([st.realm.name, 'Cash Flow Statement', line.code, line.section, line.account, line.amount, '', line.note]);
+    }
+  }
+  rows.push([]);
+
+  // Section 4: Two-Decade (20-Year / 240-Month) Historical Archive
+  rows.push(['SECTION 4: TWO-DECADE (20-YEAR) HISTORICAL ARCHIVE — CONSOLIDATED ANNUAL SUMMARY']);
+  rows.push(['Year AC', 'Realms Reporting', 'Opening Cash', 'Revenue', 'Expense', 'Net Income', 'Operating CF', 'Investing CF', 'Financing CF', 'Net Cash Change', 'Year-End Cash', 'Year-End Assets', 'Year-End Debt', 'Year-End Equity']);
+  for (const yr of archive.annualRows) {
+    rows.push([
+      yr.year,
+      yr.realmsReporting,
+      yr.openingCrownCash,
+      yr.totalRevenue,
+      yr.totalExpense,
+      yr.netIncome,
+      yr.operatingCashFlow,
+      yr.investingCashFlow,
+      yr.financingCashFlow,
+      yr.netCashChange,
+      yr.closingCrownCash,
+      yr.totalAssets,
+      yr.totalLiabilities,
+      yr.netEquity,
+    ]);
+  }
+  rows.push([]);
+
+  rows.push(['SECTION 5: TWO-DECADE (20-YEAR / 240-MONTH) PER-REALM MONTHLY LEDGER HISTORY']);
+  rows.push(['Realm', 'Year AC', 'Month', 'Opening Cash', 'Revenue', 'Expense', 'Net Income', 'Operating CF', 'Investing CF', 'Financing CF', 'Net Cash Change', 'Closing Cash', 'Total Assets', 'Total Debt', 'Net Equity']);
+  for (const st of archive.realmStatements) {
+    const sortedHist = [...st.periodHistory].sort((a, b) => b.year - a.year || b.month - a.month);
+    for (const p of sortedHist) {
+      rows.push([
+        st.realm.name,
+        p.year,
+        p.month,
+        p.openingCrownCash,
+        p.totalRevenue,
+        p.totalExpense,
+        p.netIncome,
+        p.operatingCashFlow,
+        p.investingCashFlow,
+        p.financingCashFlow,
+        p.netCashChange,
+        p.closingCrownCash,
+        p.totalAssets,
+        p.totalLiabilities,
+        p.netEquity,
+      ]);
+    }
+  }
+
+  return {
+    filename: `atlas-consolidated-all-realms-ledger-20y-year-${year}.csv`,
+    content: rows.map((r) => r.map(csvCell).join(',')).join('\n'),
+  };
+}
+
+export function downloadAllRealmsConsolidatedFinancialsCsv(world: WorldState): void {
+  const { filename, content } = buildAllRealmsConsolidatedFinancialsCsv(world);
+  const blob = new Blob([content], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
 }

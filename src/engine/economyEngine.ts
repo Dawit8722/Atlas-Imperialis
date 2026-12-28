@@ -20,6 +20,7 @@ import {
   SocialStratum,
   PopulationStratumData,
   StratumSentiment,
+  CollateralPledge,
 } from '../types/economy';
 export type { CommodityType };
 import {
@@ -31,12 +32,16 @@ import {
   RealmBudgetState,
   RealmBudgetReport,
 } from '../types/world';
-import { computeV17StatModifier, getHookMultiplier } from './v17TraitDB';
+import { getV17Trait } from './v17TraitDB';
 import { generateUniqueId } from './v17GrandStrategyEngine';
 import { classifyClimateFlags } from './geographyExportsEngine';
 import { calculateBurgEconomicLedger } from './feudalEngine';
+import { ReligionEngine } from './religion/religionEngine';
+import { CultureEngine } from './culture/cultureEngine';
+import { counterUnit, worldRand } from './proceduralDepthCore';
 import {
   computeBurgBuildingMaintenance,
+  computeSettlementEconomicProfile,
   ensureBurgBuildingSlots,
   advanceSettlementDevelopmentYear,
   constructOrUpgradeBespokeSlot,
@@ -47,6 +52,18 @@ import { stepBurgTavernsMonthly } from './tavernEngine';
 import { getActiveOptionalPlugins } from './optionalModules/pluginHost';
 import { recordCharacterMemory, maybeAwardEpithet } from './personalityEngine';
 import { buildWorldIndex, resolveCellByIndex, WorldTickIndex } from '../utils/worldIndex';
+import { getBurgMiningSummary } from './miningEngine';
+import { generateCultureAwareFirstName, generateCultureAwareHouseName } from './namingEngine';
+import { PRNG } from '../utils/proceduralNoise';
+import { isReligionMilitantForOrder } from './religion/religionDynamicsEngine';
+import {
+  calculateRealmScholarAnnualStipends,
+  getRealmEffectiveMasteries,
+  settleRealmScholarsAnnualOutcome,
+} from './lifestyleEngine';
+import { hasBurgTech, realmHasTech } from './techEngine';
+import { computeCrownBalanceSheetSnapshot } from './realmAccountingEngine';
+import { registerDopplerWave } from './consequenceDensityEngine';
 
 // ============================================================================
 // 1. MASTER 52-COMMODITY CATALOG & METADATA (BY GEOGRAPHY, PURPOSE, ACCESSIBILITY, DURABILITY)
@@ -1059,9 +1076,24 @@ export function calculateMarketPrice(
 export function updateBurgFoodSecurity(burgMarket: BurgMarket, worldBurg?: Burg): void {
   const grain = burgMarket.markets['Grain'];
   const livestock = burgMarket.markets['Livestock'];
+  const fish = burgMarket.markets['Dried Fish'];
+  const cheese = burgMarket.markets['Cheese'];
 
-  const totalFoodStock = (grain?.stockpile || 0) + (livestock?.stockpile || 0);
-  const monthlyDemand = (grain?.monthlyConsumption || 0) + (livestock?.monthlyConsumption || 0) || 12;
+  const totalFoodStock =
+    (grain?.stockpile || 0) +
+    (livestock?.stockpile || 0) +
+    (fish?.stockpile || 0) * 0.7 +
+    (cheese?.stockpile || 0) * 0.5;
+  const monthlyDemand =
+    (grain?.monthlyConsumption || 0) +
+      (livestock?.monthlyConsumption || 0) +
+      (fish?.monthlyConsumption || 0) * 0.7 +
+      (cheese?.monthlyConsumption || 0) * 0.5 || 12;
+  const monthlySupply =
+    (grain?.monthlyProduction || 0) +
+    (livestock?.monthlyProduction || 0) +
+    (fish?.monthlyProduction || 0) * 0.7 +
+    (cheese?.monthlyProduction || 0) * 0.5;
 
   const monthsRemaining = Math.round((totalFoodStock / monthlyDemand) * 10) / 10;
   burgMarket.monthsOfFoodReserves = monthsRemaining;
@@ -1070,7 +1102,11 @@ export function updateBurgFoodSecurity(burgMarket: BurgMarket, worldBurg?: Burg)
   if (monthsRemaining >= 6.0) state = 'SECURE';
   else if (monthsRemaining >= 3.0) state = 'STRAINED';
   else if (monthsRemaining >= 1.0) state = 'RATIONED';
-  else state = 'FAMINE';
+  else if (monthlySupply >= monthlyDemand * 1.15 && (grain?.currentPrice ?? 10) < getFamineGrainPriceThreshold()) {
+    state = 'RATIONED';
+  } else {
+    state = 'FAMINE';
+  }
 
   burgMarket.foodSecurity = state;
   burgMarket.isStarving = state === 'FAMINE';
@@ -1101,10 +1137,10 @@ export function createDefaultBurgMarket(
       basePrice: meta.basePrice,
       currentPrice: meta.basePrice,
       lastMonthPrice: meta.basePrice,
-      stockpile: 40 + Math.floor(Math.random() * 25),
+      stockpile: 40 + Math.floor(counterUnit('market_init', 'economy_market', burgId, 0, `stock:${comm}`) * 25),
       maxStockpileCapacity: 1200,
-      monthlyProduction: 8 + Math.floor(Math.random() * 6),
-      monthlyConsumption: 8 + Math.floor(Math.random() * 5),
+      monthlyProduction: 8 + Math.floor(counterUnit('market_init', 'economy_market', burgId, 0, `prod:${comm}`) * 6),
+      monthlyConsumption: 8 + Math.floor(counterUnit('market_init', 'economy_market', burgId, 0, `cons:${comm}`) * 5),
       elasticity: meta.defaultElasticity,
       priceFloor: meta.priceFloor,
       priceCeiling: meta.priceCeiling,
@@ -1112,8 +1148,8 @@ export function createDefaultBurgMarket(
   }
 
   // Ensure food stockpiles start healthy
-  markets['Grain'].stockpile = 80 + Math.floor(Math.random() * 40);
-  markets['Livestock'].stockpile = 50 + Math.floor(Math.random() * 30);
+  markets['Grain'].stockpile = 80 + Math.floor(counterUnit('market_init', 'economy_market', burgId, 0, 'grain_init') * 40);
+  markets['Livestock'].stockpile = 50 + Math.floor(counterUnit('market_init', 'economy_market', burgId, 0, 'livestock_init') * 30);
 
   const floatVal = Math.max(120, Math.round(initialWorkingCapital));
 
@@ -1142,10 +1178,18 @@ export function createDefaultBanks(): BankInstitution[] {
       id: 'bank_vane',
       name: 'House of Vane Bank & Bourse',
       headquartersBurgId: 'burg_1',
-      treasury: 2500,
-      baseInterestRate: 0.08,
+      treasury: 3200,
+      baseInterestRate: 0.075,
       activeLoans: [],
       isSolvent: true,
+      specialty: 'merchant_bourse',
+      liquidityRatio: 1.0,
+      syndicateShares: [
+        { syndicateHouse: 'House of Vane', capitalPledged: 2100, dividendShare: 0.65 },
+        { syndicateHouse: 'Harbor Draper Syndicate', capitalPledged: 1100, dividendShare: 0.35 },
+      ],
+      pledgedCollaterals: [],
+      hostileRealmIds: [],
       opinionOfCrown: 25,
       patricianCharacterId: 'patrician_1',
       patricianName: 'Lord Lorenzo Vane',
@@ -1157,10 +1201,18 @@ export function createDefaultBanks(): BankInstitution[] {
       id: 'bank_ironweavers',
       name: 'The Iron Guild Creditors',
       headquartersBurgId: 'burg_2',
-      treasury: 2000,
-      baseInterestRate: 0.12,
+      treasury: 2400,
+      baseInterestRate: 0.105,
       activeLoans: [],
       isSolvent: true,
+      specialty: 'mining_consortium',
+      liquidityRatio: 1.0,
+      syndicateShares: [
+        { syndicateHouse: 'The Ironweavers', capitalPledged: 1450, dividendShare: 0.6 },
+        { syndicateHouse: 'Deep-Vein Smelters', capitalPledged: 950, dividendShare: 0.4 },
+      ],
+      pledgedCollaterals: [],
+      hostileRealmIds: [],
       opinionOfCrown: 10,
       patricianCharacterId: 'patrician_2',
       patricianName: 'Master Jakob Ironweaver',
@@ -1171,30 +1223,370 @@ export function createDefaultBanks(): BankInstitution[] {
   ];
 }
 
+export function createWorldBanks(world: WorldState): BankInstitution[] {
+  const burgs = world.burgs || [];
+  const realms = world.realms || [];
+  const religions = world.religions || [];
+  const seed = world.settings?.seed || 'realmsmith';
+  const rng = new PRNG(`world_banks_${seed}`);
+
+  const ports = [...burgs]
+    .filter((b) => b.type === 'Trade Port' || b.type === 'Fishing Port' || b.tier === 'port')
+    .sort((a, b) => (b.population || 0) - (a.population || 0));
+  const metropolises = [...burgs].sort(
+    (a, b) => ((b.population || 0) + (b.developmentLevel || 0) * 180) - ((a.population || 0) + (a.developmentLevel || 0) * 180)
+  );
+  const miningHubs = [...burgs]
+    .filter((b) => (b.mines || []).some((m) => !m.exhausted))
+    .sort((a, b) => (b.mineRoyaltyBonus || 0) - (a.mineRoyaltyBonus || 0));
+  const holyHubs = [...burgs]
+    .filter((b) => b.isHolySite || b.type === 'Ancient Sanctuary')
+    .sort((a, b) => (b.population || 0) - (a.population || 0));
+  const inlandTowns = [...burgs]
+    .filter((b) => b.type === 'Market Town' || b.type === 'Royal Metropolis')
+    .sort((a, b) => (b.tradeVolume || 0) - (a.tradeVolume || 0));
+
+  const primaryBourseBurg = ports[0] || metropolises[0] || burgs[0];
+  const miningBurg = miningHubs[0] || metropolises.find((b) => b.id !== primaryBourseBurg?.id) || burgs[1] || primaryBourseBurg;
+  const maritimeBurg =
+    ports.find((b) => b.id !== primaryBourseBurg?.id && b.id !== miningBurg?.id) ||
+    metropolises.find((b) => b.id !== primaryBourseBurg?.id && b.id !== miningBurg?.id) ||
+    primaryBourseBurg;
+  const holyBurg =
+    holyHubs[0] ||
+    metropolises.find((b) => b.id !== primaryBourseBurg?.id && b.id !== maritimeBurg?.id) ||
+    primaryBourseBurg;
+  const inlandBurg =
+    inlandTowns.find((b) => b.id !== primaryBourseBurg?.id && b.id !== miningBurg?.id && b.id !== maritimeBurg?.id) ||
+    burgs.find((b) => b.id !== primaryBourseBurg?.id) ||
+    primaryBourseBurg;
+
+  const usedHouses = new Set<string>();
+  const usedFirsts = new Set<string>();
+
+  const pickChar = (cult: string | undefined, tag: string, preferredGender?: 'male' | 'female') => {
+    const gender: 'male' | 'female' = preferredGender || (rng.next() < 0.42 ? 'female' : 'male');
+    const first = generateCultureAwareFirstName(cult, gender, usedFirsts, `${seed}_bank_f_${tag}`);
+    const house = generateCultureAwareHouseName(cult, usedHouses, undefined, `${seed}_bank_h_${tag}`);
+    usedFirsts.add(first.toLowerCase());
+    usedHouses.add(house.toLowerCase());
+    return { first, house, gender };
+  };
+
+  const randTreasury = (min: number, max: number) => Math.round((min + rng.next() * (max - min)) / 50) * 50;
+  const randRate = (min: number, max: number) => Number((min + rng.next() * (max - min)).toFixed(3));
+  const pickFrom = <T>(arr: readonly T[]): T => arr[Math.floor(rng.next() * arr.length)];
+
+  const banks: BankInstitution[] = [];
+
+  // 1. Primary Merchant Bourse
+  {
+    const cult = primaryBourseBurg?.culture || realms[0]?.culture;
+    const founder = pickChar(cult, 'bourse_lead');
+    const partner = pickChar(cult, 'bourse_partner');
+    const treasury = randTreasury(2450, 3950);
+    const leadShare = Number((0.55 + rng.next() * 0.16).toFixed(2));
+    const leadCap = Math.round(treasury * leadShare);
+    const titleStr = founder.gender === 'female' ? 'Lady' : 'Lord';
+    const bourseName = rng.next() < 0.55
+      ? `House ${founder.house} Bank & Bourse`
+      : `${primaryBourseBurg?.name || founder.house} Grand Bourse`;
+    banks.push({
+      id: 'bank_vane',
+      name: bourseName,
+      headquartersBurgId: primaryBourseBurg?.id || 'burg_1',
+      regionalFocusRealmId: primaryBourseBurg?.stateId,
+      treasury,
+      baseInterestRate: randRate(0.062, 0.088),
+      activeLoans: [],
+      isSolvent: true,
+      specialty: 'merchant_bourse',
+      liquidityRatio: 1.0,
+      syndicateShares: [
+        { syndicateHouse: `House ${founder.house}`, capitalPledged: leadCap, dividendShare: leadShare },
+        { syndicateHouse: `${partner.house} Draper Syndicate`, capitalPledged: treasury - leadCap, dividendShare: Number((1 - leadShare).toFixed(2)) },
+      ],
+      pledgedCollaterals: [],
+      hostileRealmIds: [],
+      opinionOfCrown: Math.round(14 + rng.next() * 20),
+      patricianCharacterId: 'patrician_1',
+      patricianName: `${titleStr} ${founder.first} ${founder.house}`,
+      houseName: founder.house,
+      patricianTitle: pickFrom(['Grand Prior of Coin', 'Chancellor of Bills', 'High Bursar']),
+      reputationDescription: 'Calculating and merciless with delinquent sovereigns; generous to loyal crowns.',
+    });
+  }
+
+  // 2. Mining Consortium Bank
+  {
+    const cult = miningBurg?.culture || realms[0]?.culture;
+    const founder = pickChar(cult, 'mining_lead');
+    const partner = pickChar(cult, 'mining_partner');
+    const treasury = randTreasury(1900, 3100);
+    const leadShare = Number((0.54 + rng.next() * 0.14).toFixed(2));
+    const leadCap = Math.round(treasury * leadShare);
+    const miningNames = [
+      `The ${founder.house} Ore-Guild Creditors`,
+      `${miningBurg?.name || founder.house} Smelters Bank`,
+      `${founder.house} Deep-Vein Syndicate`,
+    ];
+    const honorific = founder.gender === 'female' ? 'Mistress' : 'Master';
+    banks.push({
+      id: 'bank_ironweavers',
+      name: pickFrom(miningNames),
+      headquartersBurgId: miningBurg?.id || primaryBourseBurg?.id || 'burg_2',
+      regionalFocusRealmId: miningBurg?.stateId,
+      treasury,
+      baseInterestRate: randRate(0.086, 0.118),
+      activeLoans: [],
+      isSolvent: true,
+      specialty: 'mining_consortium',
+      liquidityRatio: 1.0,
+      syndicateShares: [
+        { syndicateHouse: `House ${founder.house}`, capitalPledged: leadCap, dividendShare: leadShare },
+        { syndicateHouse: `${partner.house} Deep-Vein Smelters`, capitalPledged: treasury - leadCap, dividendShare: Number((1 - leadShare).toFixed(2)) },
+      ],
+      pledgedCollaterals: [],
+      hostileRealmIds: [],
+      opinionOfCrown: Math.round(6 + rng.next() * 16),
+      patricianCharacterId: 'patrician_2',
+      patricianName: `${honorific} ${founder.first} ${founder.house}`,
+      houseName: founder.house,
+      patricianTitle: pickFrom(['High Syndic', 'Warden of Bullion', 'Chief Assayer']),
+      reputationDescription: 'Backed by mining conglomerates; holds vast mortgage rights across ore-rich marches.',
+    });
+  }
+
+  // 3. Maritime Exchange Bank
+  if (maritimeBurg) {
+    const marActor = pickChar(maritimeBurg.culture, 'maritime');
+    const partner = pickChar(maritimeBurg.culture, 'maritime_p');
+    const treasury = randTreasury(1750, 2850);
+    const leadShare = Number((0.56 + rng.next() * 0.12).toFixed(2));
+    const leadCap = Math.round(treasury * leadShare);
+    banks.push({
+      id: 'bank_maritime_compass',
+      name: rng.next() < 0.6 ? `${marActor.house} Maritime Exchange` : `${maritimeBurg.name} Harbor Compass`,
+      headquartersBurgId: maritimeBurg.id,
+      regionalFocusRealmId: maritimeBurg.stateId,
+      treasury,
+      baseInterestRate: randRate(0.07, 0.102),
+      activeLoans: [],
+      isSolvent: true,
+      specialty: 'maritime_exchange',
+      liquidityRatio: 1.0,
+      syndicateShares: [
+        { syndicateHouse: `House ${marActor.house}`, capitalPledged: leadCap, dividendShare: leadShare },
+        { syndicateHouse: `House ${partner.house}`, capitalPledged: treasury - leadCap, dividendShare: Number((1 - leadShare).toFixed(2)) },
+      ],
+      pledgedCollaterals: [],
+      hostileRealmIds: [],
+      opinionOfCrown: Math.round(10 + rng.next() * 18),
+      patricianCharacterId: 'patrician_maritime',
+      patricianName: `Syndic ${marActor.first} ${marActor.house}`,
+      houseName: marActor.house,
+      patricianTitle: marActor.gender === 'female' ? 'Mistress of Bills' : 'Admiral of Bills',
+      reputationDescription: 'Underwrites maritime charters, harbor warehouses, and port customs notes.',
+    });
+  }
+
+  // 4. Sacred Order Treasury (only militant if at least one faith sponsors Sacred Military Orders; otherwise Monastic Almonry Endowment)
+  const militantFaith = religions.find((rel) => isReligionMilitantForOrder(world, rel));
+  const patronFaith = militantFaith || religions[0];
+  if (holyBurg || patronFaith) {
+    const orderCult = holyBurg?.culture || realms[0]?.culture;
+    const preceptor = pickChar(orderCult, 'order', militantFaith ? 'male' : undefined);
+    const faithLabel = patronFaith?.name || 'Sacred Crown';
+    const preceptoryBurgIds = holyHubs.slice(0, 4).map((b) => b.id);
+    if (holyBurg && !preceptoryBurgIds.includes(holyBurg.id)) preceptoryBurgIds.unshift(holyBurg.id);
+    const treasury = randTreasury(1950, 3150);
+    const leadCap = Math.round(treasury * 0.72);
+    if (militantFaith) {
+      banks.push({
+        id: 'bank_sacred_order',
+        name: `Preceptory Treasury of ${faithLabel}`,
+        headquartersBurgId: holyBurg?.id || primaryBourseBurg?.id || 'burg_1',
+        regionalFocusRealmId: holyBurg?.stateId,
+        treasury,
+        baseInterestRate: randRate(0.056, 0.082),
+        activeLoans: [],
+        isSolvent: true,
+        specialty: 'military_order',
+        isMilitaryOrder: true,
+        orderPatronFaithId: militantFaith.id,
+        preceptoryBurgIds,
+        liquidityRatio: 1.0,
+        syndicateShares: [
+          { syndicateHouse: `Order of ${faithLabel}`, capitalPledged: leadCap, dividendShare: 0.72 },
+          { syndicateHouse: `Chapter of ${preceptor.house}`, capitalPledged: treasury - leadCap, dividendShare: 0.28 },
+        ],
+        pledgedCollaterals: [],
+        hostileRealmIds: [],
+        opinionOfCrown: Math.round(10 + rng.next() * 16),
+        patricianCharacterId: 'patrician_order',
+        patricianName: `Grand Treasurer ${preceptor.first} ${preceptor.house}`,
+        houseName: preceptor.house,
+        patricianTitle: 'Grand Preceptor',
+        reputationDescription: 'Pious knightly treasury offering low rates to orthodox crowns while boycotting heretics.',
+      });
+    } else {
+      banks.push({
+        id: 'bank_sacred_order',
+        name: `Abbey Endowment of ${holyBurg?.name || faithLabel}`,
+        headquartersBurgId: holyBurg?.id || primaryBourseBurg?.id || 'burg_1',
+        regionalFocusRealmId: holyBurg?.stateId,
+        treasury,
+        baseInterestRate: randRate(0.06, 0.085),
+        activeLoans: [],
+        isSolvent: true,
+        specialty: 'regional_clearinghouse',
+        isMilitaryOrder: false,
+        orderPatronFaithId: patronFaith?.id,
+        liquidityRatio: 1.0,
+        syndicateShares: [
+          { syndicateHouse: `Sanctuary of ${faithLabel}`, capitalPledged: leadCap, dividendShare: 0.72 },
+          { syndicateHouse: `Chapter of ${preceptor.house}`, capitalPledged: treasury - leadCap, dividendShare: 0.28 },
+        ],
+        pledgedCollaterals: [],
+        hostileRealmIds: [],
+        opinionOfCrown: Math.round(12 + rng.next() * 14),
+        patricianCharacterId: 'patrician_order',
+        patricianName: `${preceptor.gender === 'female' ? 'Abbess' : 'Abbot'} ${preceptor.first} ${preceptor.house}`,
+        houseName: preceptor.house,
+        patricianTitle: 'Almoner-Bursar',
+        reputationDescription: 'Monastic endowment extending modest reconstruction credit and parish granary bonds.',
+      });
+    }
+  }
+
+  // 5. Lombard Pledge-House
+  if (inlandBurg) {
+    const lombard = pickChar(inlandBurg.culture, 'lombard');
+    const coSyndic = pickChar(inlandBurg.culture, 'lombard_co');
+    const treasury = randTreasury(1400, 2350);
+    const leadShare = Number((0.55 + rng.next() * 0.14).toFixed(2));
+    const leadCap = Math.round(treasury * leadShare);
+    const lombardStyle = rng.next() < 0.55
+      ? `${inlandBurg.name} Lombard & Pledge-House`
+      : `${lombard.house} Granary & Pawn-House`;
+    const honorific = lombard.gender === 'female' ? 'Lady' : 'Lord';
+    banks.push({
+      id: 'bank_lombard_granary',
+      name: lombardStyle,
+      headquartersBurgId: inlandBurg.id,
+      regionalFocusRealmId: inlandBurg.stateId,
+      treasury,
+      baseInterestRate: randRate(0.102, 0.138),
+      activeLoans: [],
+      isSolvent: true,
+      specialty: 'lombard_broker',
+      liquidityRatio: 1.0,
+      syndicateShares: [
+        { syndicateHouse: `House ${lombard.house}`, capitalPledged: leadCap, dividendShare: leadShare },
+        { syndicateHouse: `House ${coSyndic.house}`, capitalPledged: treasury - leadCap, dividendShare: Number((1 - leadShare).toFixed(2)) },
+      ],
+      pledgedCollaterals: [],
+      hostileRealmIds: [],
+      opinionOfCrown: Math.round(2 + rng.next() * 14),
+      patricianCharacterId: 'patrician_lombard',
+      patricianName: `${honorific} ${lombard.first} ${lombard.house}`,
+      houseName: lombard.house,
+      patricianTitle: lombard.gender === 'female' ? 'Mistress of Pawns' : 'Master of Pawns',
+      reputationDescription: 'Finances high-risk border campaigns and distress bonds in exchange for steep collateral.',
+    });
+  }
+
+  // 6-7. Regional Clearinghouses anchored to distinct kingdoms not yet hosting a bank HQ
+  const hostedRealmIds = new Set(banks.map((b) => b.regionalFocusRealmId).filter(Boolean));
+  const candidateRealms = realms.filter(
+    (r) => !hostedRealmIds.has(r.id) && burgs.some((b) => b.stateId === r.id)
+  );
+  const regionalLimit = realms.length >= 6 ? 2 : realms.length >= 4 ? 1 : 0;
+  for (let i = 0; i < Math.min(regionalLimit, candidateRealms.length); i++) {
+    const regRealm = candidateRealms[i];
+    const seat =
+      burgs.find((b) => b.id === regRealm.capitalBurgId) ||
+      burgs.find((b) => b.stateId === regRealm.id);
+    if (!seat) continue;
+    const broker = pickChar(regRealm.culture, `reg_${i}`);
+    const junior = pickChar(regRealm.culture, `reg_jr_${i}`);
+    const treasury = randTreasury(1550, 2550);
+    const leadShare = Number((0.56 + rng.next() * 0.14).toFixed(2));
+    const leadCap = Math.round(treasury * leadShare);
+    banks.push({
+      id: `bank_regional_${regRealm.id}`,
+      name: `${broker.house} Clearinghouse of ${seat.name}`,
+      headquartersBurgId: seat.id,
+      regionalFocusRealmId: regRealm.id,
+      treasury,
+      baseInterestRate: randRate(0.074, 0.106),
+      activeLoans: [],
+      isSolvent: true,
+      specialty: 'regional_clearinghouse',
+      liquidityRatio: 1.0,
+      syndicateShares: [
+        { syndicateHouse: `House ${broker.house}`, capitalPledged: leadCap, dividendShare: leadShare },
+        { syndicateHouse: `House ${junior.house}`, capitalPledged: treasury - leadCap, dividendShare: Number((1 - leadShare).toFixed(2)) },
+      ],
+      pledgedCollaterals: [],
+      hostileRealmIds: [],
+      opinionOfCrown: Math.round(12 + rng.next() * 16),
+      patricianCharacterId: `patrician_reg_${i + 1}`,
+      patricianName: `Factor ${broker.first} ${broker.house}`,
+      houseName: broker.house,
+      patricianTitle: broker.gender === 'female' ? 'Mistress of the Clearinghouse' : 'Master of the Clearinghouse',
+      reputationDescription: `Regional mercantile consortium financing caravans and royal charters across ${regRealm.name}.`,
+    });
+  }
+
+  return banks;
+}
+
 // ============================================================================
 // 4. FISCAL PROFILES & MONETARY POLICY
 // ============================================================================
+
+export interface FiscalLookupContext {
+  siegedBurgIds?: Set<string>;
+  siegedBurgNames?: string[];
+  ownActiveArmiesByLeader?: Map<string, NonNullable<WorldState['armies']>>;
+  econProfilesByBurgId?: Map<string, ReturnType<typeof computeSettlementEconomicProfile>>;
+  ledgerByBurgId?: Map<string, ReturnType<typeof calculateBurgEconomicLedger>>;
+  occupiedBurgIds?: Set<string>;
+  livingChildrenByParentId?: Map<string, Character[]>;
+  atWarRealmIds?: Set<string>;
+}
 
 export function calculateFiscalProfile(
   ruler: Character,
   world: WorldState,
   economy: EconomyState,
-  idx?: WorldTickIndex
+  idx?: WorldTickIndex,
+  fiscalCtx?: FiscalLookupContext
 ): FiscalProfile {
-  const traits = Array.from(
-    new Set([
-      ...(ruler.v17Traits || []),
-      ...(ruler.personalityTraits || []),
-      ...(ruler.congenitalTraits || []),
-      ...(ruler.physicalHealthTraits || []),
-      ...(ruler.commanderTraits || []),
-      ...(ruler.lifestyleTraits || []),
-      ...(ruler.educationTrait ? [ruler.educationTrait] : []),
-      ...(ruler.statusTrait ? [ruler.statusTrait] : []),
-    ])
-  );
-  const stewBonus = computeV17StatModifier(traits, 'STEWARDSHIP');
-  const econMultiplier = getHookMultiplier(traits, 'ECONOMY');
+  let stewBonus = 0.0;
+  let econMultiplier = 1.0;
+  const seenTraits = new Set<string>();
+  const applyTrait = (t: string | undefined) => {
+    if (!t || seenTraits.has(t)) return;
+    seenTraits.add(t);
+    const def = getV17Trait(t);
+    if (!def) return;
+    if (def.stats?.STEWARDSHIP !== undefined) stewBonus += def.stats.STEWARDSHIP;
+    if (def.hooks?.ECONOMY !== undefined) econMultiplier *= def.hooks.ECONOMY;
+  };
+  const applyTraitList = (list: string[] | undefined) => {
+    if (!list) return;
+    for (let i = 0; i < list.length; i++) applyTrait(list[i]);
+  };
+  applyTraitList(ruler.v17Traits);
+  applyTraitList(ruler.personalityTraits);
+  applyTraitList(ruler.congenitalTraits);
+  applyTraitList(ruler.physicalHealthTraits);
+  applyTraitList(ruler.commanderTraits);
+  applyTraitList(ruler.lifestyleTraits);
+  applyTrait(ruler.educationTrait);
+  applyTrait(ruler.statusTrait);
 
   // 1. REAL DEMESNE EXTRACTION (Capped workingFloat so large capitals never zero out taxes)
   const personallyHeld = idx
@@ -1203,6 +1595,29 @@ export function calculateFiscalProfile(
 
   let demesne = 0;
   let totalFiefCoffers = 0;
+  const activeSieges = world.activeSieges || [];
+  const siegedBurgNames = fiscalCtx?.siegedBurgNames;
+  const hasSiegedBurgNames = Boolean(siegedBurgNames && siegedBurgNames.length > 0);
+  const resolveEconProfile = (b: Burg) => {
+    let ep = fiscalCtx?.econProfilesByBurgId?.get(b.id);
+    if (!ep) {
+      ep = computeSettlementEconomicProfile(b);
+      fiscalCtx?.econProfilesByBurgId?.set(b.id, ep);
+    }
+    return ep;
+  };
+  const resolveLedger = (b: Burg) => {
+    if (b.economicLedger) return b.economicLedger;
+    const cached = fiscalCtx?.ledgerByBurgId?.get(b.id);
+    if (cached) return cached;
+    const computed = calculateBurgEconomicLedger(b, world, {
+      realm: idx?.realmById.get(b.stateId),
+      isOccupied: fiscalCtx?.occupiedBurgIds ? fiscalCtx.occupiedBurgIds.has(b.id) : undefined,
+      econProfile: resolveEconProfile(b),
+    });
+    fiscalCtx?.ledgerByBurgId?.set(b.id, computed);
+    return computed;
+  };
 
   for (const b of personallyHeld) {
     const bMkt = economy.burgMarkets?.[b.id];
@@ -1213,19 +1628,25 @@ export function calculateFiscalProfile(
     const workingFloat = Math.min(480, bMkt?.workingCapitalFloat ?? defaultFloat);
     totalFiefCoffers += b.treasury;
 
-    const isUnderSiege = (world.activeSieges || []).some(
-      (s) => s.holdingId === b.id || s.holdingName.includes(b.name)
-    );
+    const isUnderSiege = fiscalCtx?.siegedBurgIds
+      ? fiscalCtx.siegedBurgIds.has(b.id) ||
+        (hasSiegedBurgNames && siegedBurgNames!.some((hn) => hn.includes(b.name)))
+      : activeSieges.some((s) => s.holdingId === b.id || s.holdingName.includes(b.name));
     const siegeFactor = isUnderSiege ? 0.35 : 1.0;
     const famineFactor = b.isStarving || b.foodSecurity === 'FAMINE' ? 0.60 : 1.0;
     const strikeFactor = (b.unrest || 0) >= 75 ? 0.35 : 1.0;
-    const devastationFactor = Math.max(0.25, 1 - (b.devastation || 0) * 0.0065);
+    // Note: calculateBurgEconomicLedger already incorporates SettlementEconomicProfile taxBonus,
+    // taxEfficiencyMult, tradeVolumeMult, and devastationMult — avoid double-counting.
+    const severeDevastationExtra = (b.devastation || 0) >= 55 ? 0.85 : 1.0;
 
-    const ledger = b.economicLedger || calculateBurgEconomicLedger(b, world);
-    const bMaint = computeBurgBuildingMaintenance(b);
-    const baseRev = ledger.totalRevenue + bMaint.taxBonus * 1.15;
-    const townRev = baseRev * siegeFactor * famineFactor * strikeFactor * devastationFactor;
-    const targetTax = townRev * 0.20 * (1.0 + stewBonus) * econMultiplier;
+    const bRealm = idx ? idx.realmById.get(b.stateId) : world.realms?.find((r) => r.id === b.stateId);
+    const bAuthority = bRealm?.realmLaws?.authority || world.realmLaws?.authority;
+    const authorityTaxMult =
+      bAuthority === 'Absolute' ? 1.15 : bAuthority === 'High' ? 1.08 : bAuthority === 'Autonomous' ? 0.85 : 0.95;
+
+    const ledger = resolveLedger(b);
+    const townRev = ledger.totalRevenue * siegeFactor * famineFactor * strikeFactor * severeDevastationExtra;
+    const targetTax = townRev * 0.20 * (1.0 + stewBonus) * econMultiplier * authorityTaxMult;
     const minFloorTax = Math.min(Math.max(0, b.treasury) * 0.12, targetTax * 0.35);
 
     const taxableSurplus = Math.max(0, b.treasury - workingFloat);
@@ -1241,7 +1662,7 @@ export function calculateFiscalProfile(
     if (vBurgs.length === 0) return 0;
     let vFiefYield = 0;
     for (const vb of vBurgs) {
-      const vl = vb.economicLedger || calculateBurgEconomicLedger(vb, world);
+      const vl = resolveLedger(vb);
       vFiefYield += vl.totalRevenue * 0.22;
     }
     const vTierFloor =
@@ -1276,13 +1697,17 @@ export function calculateFiscalProfile(
   const liegeChar = rawLiege && rawLiege.isAlive !== false ? rawLiege : undefined;
   const tributeOwedToLiege = liegeChar ? computeSingleVassalTribute(ruler, liegeChar.id) : 0;
 
-  // 3. MUNICIPAL TARIFFS & CUSTOMS
+  // 3. MUNICIPAL TARIFFS & CUSTOMS (scaled by bespoke trade & commercial development)
   let tariffs = 0;
   if (!ruler.isImprisoned && !ruler.isBanished && economy.burgMarkets) {
     for (const b of personallyHeld) {
       const m = economy.burgMarkets[b.id];
       if (!m) continue;
-      const localTariff = Math.min(18, m.totalMarketVolume * (m.tariffRate || 0.05) * 0.015);
+      const bProf = resolveEconProfile(b);
+      const localTariff = Math.min(
+        24,
+        m.totalMarketVolume * (m.tariffRate || 0.05) * 0.015 * Math.min(1.6, bProf.tradeVolumeMult)
+      );
       tariffs += Math.min(Math.max(0, (b.treasury || 0) * 0.18), localTariff);
     }
     if (ruler.role === 'Monarch' && ruler.realmId) {
@@ -1294,9 +1719,13 @@ export function calculateFiscalProfile(
       for (const b of realmBurgsList) {
         if (heldIds.has(b.id)) continue;
         const m = economy.burgMarkets[b.id];
-        if (m) nonHeldCustoms += m.totalMarketVolume * (m.tariffRate || 0.05) * 0.006;
+        if (m) {
+          const bProf = resolveEconProfile(b);
+          nonHeldCustoms +=
+            m.totalMarketVolume * (m.tariffRate || 0.05) * 0.006 * Math.min(1.5, bProf.tradeVolumeMult);
+        }
       }
-      tariffs += Math.min(28, nonHeldCustoms);
+      tariffs += Math.min(34, nonHeldCustoms);
     }
   }
 
@@ -1344,16 +1773,19 @@ export function calculateFiscalProfile(
 
   // 4. MILITARY, NAVAL TRANSPORT & COURT EXPENSES
   const hasRaisedLevies = personallyHeld.some((b) => b.leviesRaised);
-  const baseMaAUpkeep = (ruler.menAtArms ?? 0) * 0.008;
-  const ownActiveArmies = (world.armies || []).filter(
-    (a) =>
-      !a.isReturning &&
-      (a.attackerId === ruler.id || (!a.attackerId && a.commanderId === ruler.id))
-  );
+  const baseMaAUpkeep = (ruler.menAtArms ?? 0) * 0.011;
+  const ownActiveArmies = fiscalCtx?.ownActiveArmiesByLeader
+    ? fiscalCtx.ownActiveArmiesByLeader.get(ruler.id) || []
+    : (world.armies || []).filter(
+        (a) =>
+          !a.isReturning &&
+          (a.attackerId === ruler.id || (!a.attackerId && a.commanderId === ruler.id))
+      );
   const fieldedSoldiers = ownActiveArmies.reduce((acc, a) => acc + Math.max(0, a.strength || 0), 0);
-  const activeFieldUpkeep = fieldedSoldiers * 0.009;
+  const largeHostSurcharge = fieldedSoldiers > 20000 ? (fieldedSoldiers - 20000) * 0.006 : 0;
+  const activeFieldUpkeep = fieldedSoldiers * 0.011 + largeHostSurcharge;
   const armyUpkeep =
-    ((hasRaisedLevies ? baseMaAUpkeep * 1.35 : baseMaAUpkeep) + activeFieldUpkeep) *
+    ((hasRaisedLevies ? baseMaAUpkeep * 1.45 : baseMaAUpkeep) + activeFieldUpkeep) *
     expenseInflationMult;
 
   const navalTransportUpkeep =
@@ -1388,6 +1820,7 @@ export function calculateFiscalProfile(
     personallyHeld.length === 0 && vassals.length === 0 && ruler.role !== 'Monarch'
       ? Math.min(baseTierCourt, 0.8)
       : baseTierCourt;
+  const wealthDrain = currentReserves > 40000 ? (currentReserves - 40000) * 0.0012 : 0;
   const courtSplendorCost =
     ruler.isImprisoned || ruler.isBanished
       ? 0.3
@@ -1397,7 +1830,8 @@ export function calculateFiscalProfile(
             stanceMult *
             traitSpendMult *
             austerityCourtMult *
-            expenseInflationMult
+            expenseInflationMult +
+            wealthDrain
         );
 
   const season = world.currentSeason || 'Spring';
@@ -1425,8 +1859,10 @@ export function calculateFiscalProfile(
       ? 0
       : (0.2 + personallyHeld.length * 0.25 + Math.min(1.4, demesne * 0.035)) * expenseInflationMult;
 
-  const allLivingChildren: Character[] = [];
-  if (idx && ruler.children && ruler.children.length > 0) {
+  let allLivingChildren: Character[] = [];
+  if (fiscalCtx?.livingChildrenByParentId) {
+    allLivingChildren = fiscalCtx.livingChildrenByParentId.get(ruler.id) || [];
+  } else if (idx && ruler.children && ruler.children.length > 0) {
     for (const cid of ruler.children) {
       const ch = idx.charById.get(cid);
       if (ch && ch.isAlive) allLivingChildren.push(ch);
@@ -1471,15 +1907,19 @@ export function calculateFiscalProfile(
         expenseInflationMult;
 
   const isVassalOfRealm =
-    Boolean(liegeChar) && ruler.role !== 'Monarch' && !(world.realms || []).some((r) => r.rulerId === ruler.id);
+    Boolean(liegeChar) &&
+    ruler.role !== 'Monarch' &&
+    !(idx ? idx.realmByRulerId.has(ruler.id) : (world.realms || []).some((r) => r.rulerId === ruler.id));
   const rulerRealmAtWar = Boolean(
     ruler.realmId &&
-      (world.activeWars || []).some(
-        (w) =>
-          w.attackerRealmId === ruler.realmId ||
-          w.defenderRealmId === ruler.realmId ||
-          (w.alliedRealmIds || []).includes(ruler.realmId!)
-      )
+      (fiscalCtx?.atWarRealmIds
+        ? fiscalCtx.atWarRealmIds.has(ruler.realmId)
+        : (world.activeWars || []).some(
+            (w) =>
+              w.attackerRealmId === ruler.realmId ||
+              w.defenderRealmId === ruler.realmId ||
+              (w.alliedRealmIds || []).includes(ruler.realmId!)
+          ))
   );
   const attendingCourtCost =
     isVassalOfRealm && !ruler.isImprisoned && !ruler.isBanished
@@ -1746,9 +2186,10 @@ export function disburseTreasuryAction(
       }
     }
     char.prestige = (char.prestige || 100) + 22;
+    const fiefCount = heldBurgs.length || 1;
     return {
       success: true,
-      summary: `${char.name} invested ${cost}g in Civic Public Works across ${heldBurgs.length || 1} fief(s) (+1 Dev, -8 Unrest).`,
+      summary: `${char.name} invested ${cost}g in Civic Public Works across ${fiefCount} ${fiefCount === 1 ? 'fief' : 'fiefs'} (+1 Dev, -8 Unrest).`,
     };
   }
 
@@ -1863,7 +2304,14 @@ export function getRealmChanceryEfficiency(
   }
 
   const paperCoverage = totalWeight > 0 ? Math.max(0, Math.min(1.0, weightedCov / totalWeight)) : 0.6;
-  const taxEfficiency = Math.round((0.78 + (1.15 - 0.78) * paperCoverage) * 1000) / 1000;
+  const realm = idx ? idx.realmById.get(realmId) : (world.realms || []).find((r) => r.id === realmId);
+  const eff = realm ? getRealmEffectiveMasteries(realm, world) : null;
+  const doubleEntryBonus = realmHasTech(realmId, 'double_entry_ledgers', world, realmBurgs) ? 0.12 : 0;
+  const auditorBonus =
+    (eff?.has('cadastral_auditor') ? 0.08 * eff.strength('cadastral_auditor') : 0) +
+    (eff?.has('royal_estate_surveyor') ? 0.1 * eff.strength('royal_estate_surveyor') : 0) +
+    (eff?.has('golden_age_treasurer') ? 0.15 * eff.strength('golden_age_treasurer') : 0);
+  const taxEfficiency = Math.round((0.78 + (1.15 - 0.78) * paperCoverage + doubleEntryBonus + auditorBonus) * 1000) / 1000;
   const reformSpeedMult =
     paperCoverage >= 0.65
       ? 1.25
@@ -1960,8 +2408,10 @@ export function recordRealmJournalEntry(
     memo: entry.memo,
     counterparty: entry.counterparty,
   });
-  if (budget.financialJournal.length > 140) {
-    budget.financialJournal = budget.financialJournal.slice(-140);
+  const cutoffYear = (world.currentYear || 1042) - 20;
+  if (budget.financialJournal.length > 2600) {
+    const filtered = budget.financialJournal.filter((je) => je.year >= cutoffYear);
+    budget.financialJournal = filtered.length > 2400 ? filtered.slice(-2400) : filtered;
   }
 }
 
@@ -1969,8 +2419,10 @@ export function recordRealmBudgetExtra(
   realm: Realm | undefined,
   world: WorldState,
   field:
+    | 'domainTax'
     | 'scutageAndAidsIncome'
     | 'customsTariffs'
+    | 'mintingIncome'
     | 'ransomsPaid'
     | 'administrationAndJustice'
     | 'diplomacyAndPatronage'
@@ -2093,20 +2545,26 @@ export function executeCrownBudgetAction(
     memo: 'Bestowed Royal Patronage & Warhorse Gifts',
     counterparty: `${vassals.length || 'Court'} Vassals`,
   });
+  const nobleTargetText =
+    vassals.length === 0
+      ? 'court nobles'
+      : vassals.length === 1
+      ? '1 noble'
+      : `${vassals.length} nobles`;
   return {
     success: true,
-    message: `Bestowed ${cost}g in Royal Patronage, Warhorses & Favors upon ${vassals.length || 'court'} noble(s) (+10 Loyalty, +14 Opinion).`,
+    message: `Bestowed ${cost}g in Royal Patronage, Warhorses & Favors upon ${nobleTargetText} (+10 Loyalty, +14 Opinion).`,
   };
 }
 
 export function getTaxPolicyMultipliers(policy: TaxPolicy): { taxMult: number; unrestDelta: number; opinionDelta: number } {
   switch (policy) {
     case 'Low':
-      return { taxMult: 0.72, unrestDelta: -1.2, opinionDelta: 0.4 };
+      return { taxMult: 0.72, unrestDelta: -1.6, opinionDelta: 0.8 };
     case 'High':
-      return { taxMult: 1.28, unrestDelta: 1.2, opinionDelta: -0.5 };
+      return { taxMult: 1.24, unrestDelta: 2.2, opinionDelta: -1.4 };
     case 'Extortionate':
-      return { taxMult: 1.55, unrestDelta: 2.8, opinionDelta: -1.4 };
+      return { taxMult: 1.45, unrestDelta: 6.0, opinionDelta: -3.8 };
     case 'Normal':
     default:
       return { taxMult: 1.0, unrestDelta: 0, opinionDelta: 0 };
@@ -2308,7 +2766,7 @@ export function initEconomyState(world: WorldState): EconomyState {
     updateSocioeconomicStrata(burg, bMarket, world);
   }
 
-  const bankInstitutions = createDefaultBanks();
+  const bankInstitutions = createWorldBanks(world);
   const fiscalProfiles: Record<string, FiscalProfile> = {};
 
   const tempEconomy: EconomyState = {
@@ -2382,7 +2840,7 @@ export function ensureEconomy(world: WorldState): EconomyState {
           basePrice: meta.basePrice,
           currentPrice: meta.basePrice,
           lastMonthPrice: meta.basePrice,
-          stockpile: 24 + Math.floor(Math.random() * 14),
+          stockpile: 24 + Math.floor(worldRand(world, 'economy_market', burg.id, `backfill:${comm}`) * 14),
           maxStockpileCapacity: 1200,
           monthlyProduction: 4,
           monthlyConsumption: 4,
@@ -2394,12 +2852,177 @@ export function ensureEconomy(world: WorldState): EconomyState {
     }
   }
 
+  // Backfill bank consortia risk, real HQ anchors, & expanded banking houses on legacy saves
+  const existingBankIds = new Set((world.economy.bankInstitutions || []).map((b) => b.id));
+  if ((world.economy.bankInstitutions || []).length < 4 && (world.burgs?.length || 0) >= 3) {
+    const generatedBanks = createWorldBanks(world);
+    for (const gb of generatedBanks) {
+      if (!existingBankIds.has(gb.id)) {
+        world.economy.bankInstitutions.push(gb);
+        existingBankIds.add(gb.id);
+      }
+    }
+  }
+  const burgIdsSet = new Set((world.burgs || []).map((b) => b.id));
+  for (const bank of world.economy.bankInstitutions || []) {
+    if (!bank.pledgedCollaterals) bank.pledgedCollaterals = [];
+    if (!bank.syndicateShares) bank.syndicateShares = [];
+    if (!bank.hostileRealmIds) bank.hostileRealmIds = [];
+    if (!bank.specialty) {
+      bank.specialty = bank.id === 'bank_ironweavers'
+        ? 'mining_consortium'
+        : bank.isMilitaryOrder
+        ? 'military_order'
+        : 'merchant_bourse';
+    }
+    if (bank.headquartersBurgId && !burgIdsSet.has(bank.headquartersBurgId) && world.burgs?.length) {
+      bank.headquartersBurgId = world.burgs[0].id;
+    }
+    const activePrincipal = (bank.activeLoans || [])
+      .filter((l) => !l.isDefaulted && l.remainingBalance > 0)
+      .reduce((s, l) => s + l.remainingBalance, 0);
+    bank.liquidityRatio = Math.round((bank.treasury / Math.max(1, bank.treasury + activePrincipal)) * 100) / 100;
+  }
+
   return world.economy;
 }
 
 // ============================================================================
 // 5. BANK LOANS, DEFAULTS & PATRICIAN LEVERAGE
 // ============================================================================
+
+export function computeBankLiquidityRatio(bank: BankInstitution): number {
+  const activePrincipal = (bank.activeLoans || [])
+    .filter((l) => !l.isDefaulted && l.remainingBalance > 0)
+    .reduce((sum, l) => sum + l.remainingBalance, 0);
+  const ratio = bank.treasury / Math.max(1, bank.treasury + activePrincipal);
+  return Math.round(ratio * 100) / 100;
+}
+
+export function triggerBankInsolvencyAndFreeze(
+  bank: BankInstitution,
+  world: WorldState,
+  defaultingRealmId?: string,
+  reasonNote?: string
+): void {
+  const curYear = world.currentYear || 1042;
+  const alreadyFrozenFreshly =
+    !bank.isSolvent &&
+    bank.lastInsolvencyYear === curYear &&
+    (bank.creditFreezeUntilYear || 0) >= curYear + 5;
+
+  bank.isSolvent = false;
+  bank.lastInsolvencyYear = curYear;
+  bank.creditFreezeUntilYear = Math.max(bank.creditFreezeUntilYear || 0, curYear + 5);
+  bank.liquidityRatio = computeBankLiquidityRatio(bank);
+
+  if (defaultingRealmId) {
+    if (!bank.hostileRealmIds) bank.hostileRealmIds = [];
+    if (!bank.hostileRealmIds.includes(defaultingRealmId)) {
+      bank.hostileRealmIds.push(defaultingRealmId);
+    }
+    const defaultingRealm = world.realms?.find((r) => r.id === defaultingRealmId);
+    const defaultingRuler = defaultingRealm?.rulerId
+      ? world.characters?.find((c) => c.id === defaultingRealm.rulerId)
+      : undefined;
+    if (defaultingRuler) {
+      defaultingRuler.prestige = Math.max(0, (defaultingRuler.prestige || 100) - 35);
+    }
+    for (const b of world.burgs || []) {
+      if (b.stateId === defaultingRealmId) {
+        const mkt = world.economy?.burgMarkets?.[b.id];
+        if (mkt) {
+          mkt.tariffRate = Math.min(0.35, Math.round(((mkt.tariffRate || 0.05) + 0.04) * 100) / 100);
+          mkt.tradeConnectivity = Math.max(0.45, Math.round(((mkt.tradeConnectivity || 1.0) * 0.9) * 100) / 100);
+        }
+        b.unrest = Math.min(100, (b.unrest || 0) + 6);
+      }
+    }
+  }
+
+  if (!alreadyFrozenFreshly) {
+    if (!world.history) world.history = [];
+    world.history.push({
+      id: generateUniqueId('hist_bank_freeze'),
+      year: curYear,
+      title: `Banking Insolvency & Credit Freeze: ${bank.name}`,
+      category: 'Great Cataclysm',
+      description: `${bank.name} fell below the 20% bullion reserve floor (${reasonNote || 'sovereign default contagion'}) and suspended all continental underwriting until ${bank.creditFreezeUntilYear} AC.`,
+      realmId: defaultingRealmId,
+      rootCauseTag: 'credit_freeze',
+    });
+  }
+}
+
+export function recapitalizeInsolventBank(
+  bankId: string,
+  sponsorRealmId: string,
+  world: WorldState
+): { success: boolean; message: string } {
+  const economy = ensureEconomy(world);
+  const bank = economy.bankInstitutions.find((b) => b.id === bankId);
+  const sponsorRealm = world.realms?.find((r) => r.id === sponsorRealmId);
+  const sponsorRuler = sponsorRealm?.rulerId
+    ? world.characters?.find((c) => c.id === sponsorRealm.rulerId && c.isAlive !== false)
+    : undefined;
+  if (!bank || !sponsorRealm) {
+    return { success: false, message: 'Bank or sponsoring realm not found.' };
+  }
+  const bailoutGold = 500;
+  if ((sponsorRealm.treasury || 0) < bailoutGold) {
+    return {
+      success: false,
+      message: `${sponsorRealm.name} lacks ${bailoutGold}g in the Crown Fisc to recapitalize ${bank.name}.`,
+    };
+  }
+  sponsorRealm.treasury = Math.round(((sponsorRealm.treasury || 0) - bailoutGold) * 10) / 10;
+  recordRealmBudgetExtra(sponsorRealm, world, 'buildingSubsidies', bailoutGold);
+  recordRealmJournalEntry(sponsorRealm, world, {
+    statementScope: 'Investing',
+    debitAccount: 'Civic Infrastructure & Municipal CapEx',
+    creditAccount: 'Crown Fisc Cash Vault',
+    amount: bailoutGold,
+    memo: `Crown recapitalization bailout for ${bank.name}`,
+    counterparty: bank.name,
+  });
+
+  bank.treasury = Math.round((bank.treasury + bailoutGold) * 10) / 10;
+  bank.isSolvent = true;
+  bank.creditFreezeUntilYear = undefined;
+  bank.liquidityRatio = computeBankLiquidityRatio(bank);
+  bank.opinionOfCrown = Math.min(100, (bank.opinionOfCrown || 0) + 35);
+  if (bank.hostileRealmIds) {
+    bank.hostileRealmIds = bank.hostileRealmIds.filter((id) => id !== sponsorRealm.id);
+  }
+  if (sponsorRuler && bank.patricianCharacterId) {
+    sponsorRuler.hooksHeld = sponsorRuler.hooksHeld || [];
+    sponsorRuler.hooksHeld.push({
+      targetId: bank.patricianCharacterId,
+      targetName: bank.patricianName || bank.name,
+      holderId: sponsorRuler.id,
+      holderName: sponsorRuler.name,
+      type: 'Strong',
+      reason: `Underwrote ${bailoutGold}g Crown recapitalization of ${bank.name}`,
+    });
+    sponsorRuler.prestige = (sponsorRuler.prestige || 100) + 60;
+  }
+
+  if (!world.history) world.history = [];
+  world.history.push({
+    id: generateUniqueId('hist_bank_bailout'),
+    year: world.currentYear || 1042,
+    title: `${sponsorRealm.name} Recapitalizes ${bank.name}`,
+    category: 'Diplomacy',
+    description: `${sponsorRuler?.name || sponsorRealm.name} injected ${bailoutGold}g of hard bullion into ${bank.name}, lifting the continental credit freeze and binding ${bank.patricianName} by a Strong Hook.`,
+    realmId: sponsorRealm.id,
+    primaryActorId: sponsorRuler?.id,
+  });
+
+  return {
+    success: true,
+    message: `Recapitalized ${bank.name} with ${bailoutGold}g and lifted its credit freeze.`,
+  };
+}
 
 export function takeBankLoan(
   world: WorldState,
@@ -2415,7 +3038,20 @@ export function takeBankLoan(
     return { success: false, message: 'Invalid bank or borrower entity.' };
   }
 
+  if (bank.creditFreezeUntilYear && bank.creditFreezeUntilYear >= (world.currentYear || 1042)) {
+    return {
+      success: false,
+      message: `Credit Freeze: ${bank.name} has suspended new underwriting until ${bank.creditFreezeUntilYear} AC.`,
+    };
+  }
+
   const borrowerRealm = world.realms?.find((r) => r.rulerId === borrower.id);
+  if (borrowerRealm && bank.hostileRealmIds?.includes(borrowerRealm.id)) {
+    return {
+      success: false,
+      message: `Credit Denied: ${bank.name} maintains a merchant boycott against ${borrowerRealm.name}.`,
+    };
+  }
   const borrowerRealmBudget = borrowerRealm ? ensureRealmBudget(borrowerRealm, world) : undefined;
   if (borrowerRealmBudget && borrowerRealmBudget.bankruptcyUntilYear > world.currentYear) {
     return {
@@ -2425,6 +3061,7 @@ export function takeBankLoan(
   }
 
   let activeBorrowerLoans = 0;
+  let borrowerExistingBankDebt = 0;
   for (const bk of economy.bankInstitutions) {
     for (const l of bk.activeLoans) {
       const sameAccount =
@@ -2433,7 +3070,10 @@ export function takeBankLoan(
       if (l.isDefaulted) {
         return { success: false, message: `Credit Denied: ${borrower.name} has an unresolved loan default on record.` };
       }
-      if (l.remainingBalance > 0) activeBorrowerLoans += 1;
+      if (l.remainingBalance > 0) {
+        activeBorrowerLoans += 1;
+        borrowerExistingBankDebt += l.remainingBalance;
+      }
     }
   }
   if (activeBorrowerLoans >= 2) {
@@ -2444,11 +3084,81 @@ export function takeBankLoan(
     return { success: false, message: `${bank.name} does not hold sufficient vault bullion to underwrite this indenture.` };
   }
 
+  // Risk-adjusted interest formula & mandatory asset-backed collateral pledge
+  const coinPurity = borrowerRealm ? (economy.realmCoinPurity?.[borrowerRealm.id] ?? 1.0) : 1.0;
+  const debasementRisk = Math.max(0, (1.0 - coinPurity) * 0.40);
+  const realmGdp = borrowerRealm ? getRealmGDP(borrowerRealm.id, world) : 250;
+  const totalLeverage = (borrowerRealmBudget?.domesticDebtOwed || 0) + borrowerExistingBankDebt + principal;
+  const debtToGdp = totalLeverage / Math.max(100, realmGdp);
+  const sovereignLeverage = Math.max(0, (debtToGdp - 0.45) * 0.12);
+  const politicalStigma =
+    (borrowerRealm?.clericalDossier?.isExcommunicated ? 0.04 : 0) +
+    ((bank.opinionOfCrown || 0) < -15 ? 0.03 : 0);
+
+  let createdCollateral: CollateralPledge | undefined;
+  const requiresCollateral = Boolean(borrowerRealm && (coinPurity < 0.90 || debtToGdp > 0.80));
+  if (requiresCollateral && borrowerRealm) {
+    const existingPledgedBurgIds = new Set(
+      (bank.pledgedCollaterals || []).filter((p) => !p.foreclosed).map((p) => p.burgId)
+    );
+    const realmBurgs = (world.burgs || []).filter((b) => b.stateId === borrowerRealm.id && !existingPledgedBurgIds.has(b.id));
+    const portTarget = realmBurgs.find((b) => b.type === 'Trade Port' || b.type === 'Fishing Port' || b.tier === 'port');
+    const mineTarget = realmBurgs.find((b) => (b.mines && b.mines.length > 0) || b.type === 'Mountain Hamlet');
+  const collateralTarget =
+    bank.specialty === 'mining_consortium'
+      ? mineTarget || portTarget || realmBurgs[0]
+      : portTarget || mineTarget || realmBurgs[0];
+    if (collateralTarget) {
+      const isPort = Boolean(portTarget && collateralTarget.id === portTarget.id);
+      createdCollateral = {
+        loanId: '',
+        realmId: borrowerRealm.id,
+        burgId: collateralTarget.id,
+        pledgeType: isPort ? 'port_customs' : 'mine_royalty',
+        pledgedSharePct: isPort ? 0.40 : 0.50,
+        foreclosed: false,
+      };
+    }
+  }
+  const collateralDiscount = createdCollateral ? 0.02 : 0;
+  const homeAffinityDiscount =
+    borrowerRealm &&
+    ((bank.regionalFocusRealmId && bank.regionalFocusRealmId === borrowerRealm.id) ||
+      (bank.isMilitaryOrder &&
+        (!bank.orderPatronFaithId || bank.orderPatronFaithId === (borrowerRealm.religionId || borrowerRealm.religion)) &&
+        !borrowerRealm.clericalDossier?.isExcommunicated &&
+        !borrowerRealm.clericalDossier?.isSchismatic))
+      ? 0.01
+      : 0;
+  const borrowerEff = borrowerRealm ? getRealmEffectiveMasteries(borrowerRealm, world) : null;
+  const billsDiscount = realmHasTech(borrowerRealm?.id, 'bills_of_exchange', world) ? 0.015 : 0;
+  const guildFactorDiscount =
+    (borrowerEff?.has('guild_factor') ? 0.012 * borrowerEff.strength('guild_factor') : 0) +
+    (borrowerEff?.has('golden_age_treasurer') ? 0.02 * borrowerEff.strength('golden_age_treasurer') : 0);
+  const effectiveInterestRate = Math.max(
+    0.04,
+    Math.min(
+      0.35,
+      Math.round(
+        ((bank.baseInterestRate || 0.07) +
+          debasementRisk +
+          sovereignLeverage +
+          politicalStigma -
+          collateralDiscount -
+          homeAffinityDiscount -
+          billsDiscount -
+          guildFactorDiscount) *
+          1000
+      ) / 1000
+    )
+  );
+
   bank.treasury = Math.round((bank.treasury - principal) * 10) / 10;
   if (borrowerRealm) {
     borrowerRealm.treasury = Math.round(((borrowerRealm.treasury || 0) + principal) * 10) / 10;
     const budget = borrowerRealmBudget || ensureRealmBudget(borrowerRealm, world);
     budget.lastLoanMonth = world.month || 1;
+    recordRealmBudgetExtra(borrowerRealm, world, 'debtIssued', principal);
   } else {
     borrower.treasury = Math.round(((borrower.treasury || 0) + principal) * 10) / 10;
     borrower.lastLoanMonth = world.month || 1;
@@ -2462,17 +3172,23 @@ export function takeBankLoan(
     realmId: borrowerRealm?.id,
     principal,
     remainingBalance: principal,
-    annualInterestRate: bank.baseInterestRate,
+    annualInterestRate: effectiveInterestRate,
     monthsRemaining: 36,
     isDefaulted: false,
     patricianHookGranted: false,
   };
 
   bank.activeLoans.push(loan);
+  if (createdCollateral) {
+    createdCollateral.loanId = loan.id;
+    if (!bank.pledgedCollaterals) bank.pledgedCollaterals = [];
+    bank.pledgedCollaterals.push(createdCollateral);
+  }
+  bank.liquidityRatio = computeBankLiquidityRatio(bank);
 
   return {
     success: true,
-    message: `DEBT INDENTURE SEALED: Borrowed ${principal} gold from ${bank.name} at ${(bank.baseInterestRate * 100).toFixed(0)}% annual interest.`,
+    message: `DEBT INDENTURE SEALED: Borrowed ${principal} gold from ${bank.name} at ${(effectiveInterestRate * 100).toFixed(1)}% annual interest${createdCollateral ? ` (collateralized on ${createdCollateral.pledgeType === 'port_customs' ? 'port customs' : 'mineral royalties'})` : ''}.`,
     loan,
   };
 }
@@ -2493,6 +3209,7 @@ export function calculateStructuralSupplyAndDemand(
     siegedBurgIds: Set<string>;
     armyColors: Set<string>;
     infectedCountyIds: Set<string>;
+    blockadedBurgIds?: Set<string>;
   }
 ): Record<CommodityType, SupplyDemandResult> {
   const result = {} as Record<CommodityType, SupplyDemandResult>;
@@ -2515,18 +3232,43 @@ export function calculateStructuralSupplyAndDemand(
     burg.cachedExtractionProfile = cli;
   }
 
-  const dev = burg.developmentLevel || 30;
+  const econProfile = computeSettlementEconomicProfile(burg);
+  const dev = econProfile.developmentLevel;
   const pop = burg.population < 50 ? Math.round(burg.population * 1000) : (burg.population || 2500);
   const popK = Math.max(0.25, pop / 1000);
   const buildings = burg.buildings || [];
+  const slotMap = burg.buildingSlots || {};
   const hasBuildingFamily = (keywords: string[]) =>
     buildings.some((b) => keywords.some((kw) => b.toLowerCase().includes(kw)));
 
-  const hasGuild = hasBuildingFamily(['guild', 'bourse', 'exchange', 'bank']);
-  const hasMill = hasBuildingFamily(['mill', 'granary', 'silo']);
-  const hasFoundry = hasBuildingFamily(['foundry', 'armory', 'smithy', 'forge']);
-  const hasKeep = hasBuildingFamily(['keep', 'citadel', 'bastion', 'wall']);
-  const hasWonder = hasBuildingFamily(['wonder', 'cathedral', 'monastery']);
+  const hasGuild =
+    hasBuildingFamily(['guild', 'bourse', 'exchange', 'bank']) ||
+    (slotMap.mt_guilds?.level || 0) > 0 ||
+    (slotMap.mt_bourse?.level || 0) > 0 ||
+    (slotMap.rm_bourse?.level || 0) > 0 ||
+    (slotMap.rm_manufactories?.level || 0) > 0 ||
+    (slotMap.tp_bank?.level || 0) > 0;
+  const hasMill =
+    hasBuildingFamily(['mill', 'granary', 'silo']) ||
+    (slotMap.fv_mill?.level || 0) > 0 ||
+    (slotMap.fv_tillage?.level || 0) > 0 ||
+    (slotMap.mt_cisterns?.level || 0) > 0;
+  const hasFoundry =
+    hasBuildingFamily(['foundry', 'armory', 'smithy', 'forge']) ||
+    (slotMap.mh_smelter?.level || 0) > 0 ||
+    (slotMap.bf_arsenal?.level || 0) > 0 ||
+    (slotMap.rm_manufactories?.level || 0) > 0;
+  const hasKeep =
+    hasBuildingFamily(['keep', 'citadel', 'bastion', 'wall']) ||
+    (slotMap.bf_keep?.level || 0) > 0 ||
+    (slotMap.cc_palace?.level || 0) > 0 ||
+    (slotMap.mt_walls?.level || 0) > 0;
+  const hasWonder =
+    hasBuildingFamily(['wonder', 'cathedral', 'monastery']) ||
+    (slotMap.as_cathedral?.level || 0) > 0 ||
+    (slotMap.rm_wonder?.level || 0) > 0 ||
+    (slotMap.tp_pharos?.level || 0) > 0 ||
+    (slotMap.cc_monument?.level || 0) > 0;
 
   const season = world.currentSeason || 'Summer';
   const leviesRaised = Boolean(burg.leviesRaised);
@@ -2579,8 +3321,9 @@ export function calculateStructuralSupplyAndDemand(
     )
   );
 
-  // Winter Fuel Surge (+65% on heating & spirits)
-  const winterHeatMult = season === 'Winter' ? 1.65 : 1.0;
+  // Winter Fuel Surge (+65% on heating & spirits) modulated by climate epoch
+  const climateHeatMult = world.climateEpoch?.winterHeatMult ?? 1.0;
+  const winterHeatMult = (season === 'Winter' ? 1.65 : 1.0) * climateHeatMult;
 
   // Helper setter supporting climate-locked zero extraction
   const setFlow = (comm: CommodityType, prod: number, cons: number, minProd: number = 0.2) => {
@@ -2595,10 +3338,11 @@ export function calculateStructuralSupplyAndDemand(
   // ==========================================================================
   const seasonHarvest =
     season === 'Winter' ? 0.35 : season === 'Autumn' ? 1.45 : season === 'Spring' ? 0.95 : 1.15;
-  const laborMult = (leviesRaised ? 0.65 : 1.0) * (isUnderSiege ? 0.30 : 1.0);
+  const laborScarcityOutFactor = (burg.laborScarcityMult || 1.0) > 1.05 ? Math.max(0.84, 1 / Math.sqrt(burg.laborScarcityMult!)) : 1.0;
+  const laborMult = (leviesRaised ? 0.65 : 1.0) * (isUnderSiege ? 0.30 : 1.0) * laborScarcityOutFactor;
   const millBoost = hasMill ? 1.22 : 1.0;
   const agrarianAreaBoost = isAgrarian ? 1.55 : isUrbanHub ? 0.72 : 1.1;
-  const weatherHarvest = world.activeWeatherMod?.harvestMult ?? 1.0;
+  const weatherHarvest = (world.activeWeatherMod?.harvestMult ?? 1.0) * (world.climateEpoch?.harvestMult ?? 1.0);
   const weatherLivestock = world.activeWeatherMod?.livestockMult ?? 1.0;
   const harvestMult = seasonHarvest * laborMult * millBoost * weatherHarvest;
 
@@ -2621,23 +3365,27 @@ export function calculateStructuralSupplyAndDemand(
     biomeGrainMult *
     harvestMult *
     agrarianAreaBoost *
-    (0.65 + dev / 45) *
+    econProfile.primaryOutputMult *
     hinterlandBoost;
   const effectivePopLoad = popK <= 24 ? popK : 24 + (popK - 24) * 0.36;
   const foodCons = Math.max(1.2, effectivePopLoad * (isUrbanHub ? 0.92 : 0.72) + (leviesRaised ? 1.5 : 0));
 
   setFlow('Grain', baseFoodProd * 1.35, foodCons * 1.15);
   setFlow('Livestock', (cli.isSteppe || cli.isSavanna ? 12.0 : isAgrarian ? 9.5 : cli.isTundra ? 4.5 : 6.0) * harvestMult * weatherLivestock, foodCons * 0.48);
+  const isPortBlockaded = tickCtx?.blockadedBurgIds
+    ? tickCtx.blockadedBurgIds.has(burg.id)
+    : (world.activeWars || []).some((w) => (w.blockadedBurgIds || []).includes(burg.id));
   const fishSeaIcePenalty = world.activeWeather?.frozenSeaLanes ? 0.45 : 1.0;
+  const fishBlockadePenalty = isPortBlockaded ? 0.15 : 1.0;
   setFlow(
     'Dried Fish',
-    isCoastal || isRiver ? (cli.isCold ? 18.0 : 14.5) * (season === 'Winter' ? 0.65 : 1.2) * fishSeaIcePenalty : 0,
+    isCoastal || isRiver ? (cli.isCold ? 18.0 : 14.5) * (season === 'Winter' ? 0.65 : 1.2) * fishSeaIcePenalty * fishBlockadePenalty : 0,
     isCoastal ? foodCons * 0.38 : foodCons * 0.16,
     0
   );
   setFlow('Salt', isCoastal ? 14 : cli.isDesert ? 11.5 : isMountain ? 7 : 0.4, foodCons * 0.32 + (season === 'Autumn' ? 5.5 : 1.8));
   setFlow('Olive Oil', !isMountain && !cli.isCold && !cli.isDesert && !cli.isRainforest && !isWetland && isWarm ? 9.5 * harvestMult : 0, Math.min(12, popK * 0.16), 0);
-  setFlow('Ale & Beer', (isCapital ? 26.0 : hasGuild || isUrbanHub ? 17.5 : 7.5) * Math.max(0.55, harvestMult), Math.min(18, popK * 0.24));
+  setFlow('Ale & Beer', (isCapital ? 15.0 : hasGuild || isUrbanHub ? 11.0 : 5.5) * Math.max(0.55, harvestMult), Math.min(18, popK * 0.24));
   setFlow('Cheese', (isMountain || isArid || isAgrarian ? 10.5 : 5.5) * Math.max(0.45, harvestMult * weatherLivestock), foodCons * 0.24);
   setFlow('Orchard Fruit', !isMountain && !cli.isTundra && !cli.isDesert ? 9.5 * (season === 'Autumn' ? 1.9 : season === 'Winter' ? 0.08 : 0.85) : 0, Math.min(12, popK * 0.18), 0);
   setFlow('Honey', isForest || (!isMountain && !cli.isTundra && !cli.isDesert) ? 8.0 * (season === 'Winter' ? 0.15 : 1.15) : 0.3, Math.min(9, popK * 0.12));
@@ -2660,7 +3408,9 @@ export function calculateStructuralSupplyAndDemand(
   // ==========================================================================
   // B. STRATEGIC METALLURGY, TOOLS, ARMS & GUNPOWDER (14 Commodities)
   // ==========================================================================
-  const mineMult = isMountain ? 2.4 : isHillsOrHighland ? 1.25 : isUrbanHub ? 0.45 : 0.25;
+  const devExtractionScale =
+    1.0 + (dev >= 70 ? 0.22 : 0) + (dev >= 85 ? 0.22 : 0) + (dev >= 100 ? 0.28 : 0);
+  const mineMult = (isMountain ? 2.4 : isHillsOrHighland ? 1.25 : isUrbanHub ? 0.45 : 0.25) * devExtractionScale;
   const warDemandMult = atWar || isUnderSiege || leviesRaised ? 2.4 : 1.0;
 
   setFlow(
@@ -2677,7 +3427,7 @@ export function calculateStructuralSupplyAndDemand(
   );
   setFlow(
     'Coal',
-    isHillsOrHighland ? 12.5 * mineMult : isForest ? 3.5 : 0.5,
+    (isHillsOrHighland ? 12.5 * mineMult : isForest ? 3.5 * devExtractionScale : 0.5),
     (4.5 + (hasFoundry ? 7 : 1.5) + dev * 0.08) * winterHeatMult
   );
   setFlow('Sulfur', isMountain ? 7.5 : 0, isUnderSiege ? 11 : atWar ? 5.5 : 1.4, 0);
@@ -2694,7 +3444,7 @@ export function calculateStructuralSupplyAndDemand(
   );
   setFlow(
     'Tools & Ironware',
-    hasFoundry || isUrbanHub || isCapital ? 14.0 : 4.5,
+    (hasFoundry || isUrbanHub || isCapital ? 17.5 : 6.5) * devExtractionScale,
     Math.max(2.0, Math.min(16, popK * 0.28) + dev * 0.14 + (isMountain ? 3.5 : 1.2))
   );
   setFlow(
@@ -2715,16 +3465,17 @@ export function calculateStructuralSupplyAndDemand(
   // ==========================================================================
   // C. CIVIC CONSTRUCTION, MASONRY & ROPE (8 Commodities)
   // ==========================================================================
+  const reconBoost = (burg.reconstructionBoostUntilYear || 0) >= (world.currentYear || 1042) ? 1.45 : 1.0;
   setFlow(
     'Timber',
-    isForest ? 22 : isRiver ? 5.0 : 1.5,
-    (Math.min(14, popK * 0.25) + dev * 0.22 + (isUnderSiege ? 10 : 0)) * winterHeatMult
+    (isForest ? 22 : isRiver ? 5.0 : 1.5) * devExtractionScale,
+    (Math.min(14, popK * 0.25) + dev * 0.22 + (isUnderSiege ? 10 : 0)) * winterHeatMult * reconBoost
   );
-  setFlow('Stone', isMountain ? 20 : isHillsOrHighland ? 9 : 2.5, dev * 0.32 + buildings.length * 2.2);
+  setFlow('Stone', isMountain ? 20 : isHillsOrHighland ? 9 : 2.5, (dev * 0.32 + buildings.length * 2.2) * reconBoost);
   setFlow('Marble', isMountain && dev > 35 ? 6.5 : 0, (isCapital ? 5.5 : 0.8) + (hasWonder ? 7.5 : 0), 0);
-  setFlow('Quarried Slate', isHillsOrHighland ? 12.5 : 0, dev * 0.22 + (hasKeep ? 4.5 : 1), 0);
-  setFlow('Bricks & Mortar', isRiver || isUrbanHub ? 15 : 4.5, dev * 0.26 + Math.min(8, popK * 0.14));
-  setFlow('Clay & Pottery', isRiver ? 15 : 5.5, Math.min(12, popK * 0.22));
+  setFlow('Quarried Slate', isHillsOrHighland ? 12.5 : 0, (dev * 0.22 + (hasKeep ? 4.5 : 1)) * reconBoost, 0);
+  setFlow('Bricks & Mortar', isRiver || isUrbanHub ? 15 : 4.5, (dev * 0.26 + Math.min(8, popK * 0.14)) * reconBoost);
+  setFlow('Clay & Pottery', (isRiver ? 15 : 5.5) * devExtractionScale, Math.min(12, popK * 0.22));
   setFlow('Rope & Cordage', isCoastal ? 13.5 : 4.5, (isCoastal ? 9.5 : 2.5) + (atWar ? 4.5 : 0.8));
   setFlow(
     'Beeswax Candles',
@@ -2736,7 +3487,7 @@ export function calculateStructuralSupplyAndDemand(
   // D. TEXTILES, CHANCERY & CODICES (7 Commodities)
   // ==========================================================================
   setFlow('Wool', !isForest ? 14 * Math.max(0.5, harvestMult) : 3.5, Math.min(14, popK * 0.25) + (season === 'Winter' ? 7 : 1.8));
-  setFlow('Linen & Flax', isRiver ? 12.5 * Math.max(0.5, harvestMult) : 3.0, Math.min(11, popK * 0.20));
+  setFlow('Linen & Flax', (isRiver ? 12.5 : 3.0) * Math.max(0.5, harvestMult) * devExtractionScale, Math.min(11, popK * 0.20));
   setFlow('Fine Woolen Cloth', isCapital ? 24.0 : hasGuild || isUrbanHub ? 16.5 : 2.8, Math.min(12, popK * 0.15) + (prestige > 450 ? 3.5 : 1.0));
   setFlow(
     'Parchment & Vellum',
@@ -2823,6 +3574,85 @@ export function calculateStructuralSupplyAndDemand(
   setFlow('Silver', isMountain ? 2.0 : isHillsOrHighland ? 0.6 : 0, 2.5 + Math.min(8, popK * 0.12) + (dev > 45 ? 3.5 : 1.0), 0);
   setFlow('Gold', isMountain && (dev > 38 || isCapital) ? 0.85 : isMountain ? 0.4 : isHillsOrHighland && dev > 48 ? 0.2 : 0, 1.5 + (isCapital ? 3.8 : 0.8), 0);
 
+  // Apply SettlementEconomicProfile multipliers across primary, artisan, and urban/luxury demand tiers
+  // (Grain already scaled via baseFoodProd; avoid double-scaling Grain)
+  const ARTISAN_GOODS = new Set<CommodityType>([
+    'Ale & Beer',
+    'Distilled Spirits',
+    'Blackpowder',
+    'Tools & Ironware',
+    'Steel Arms & Armor',
+    'Bronze & Brassware',
+    'Crossbow Bolts',
+    'Tanned Leather',
+    'Bricks & Mortar',
+    'Rope & Cordage',
+    'Fine Woolen Cloth',
+    'Parchment & Vellum',
+    'Paper & Codices',
+    'Glassware',
+    'Apothecary Remedies',
+    'Fine Porcelain',
+    'Tapestries',
+    'Jewelry & Regalia',
+  ]);
+  const LUXURY_GOODS = new Set<CommodityType>([
+    'Wine',
+    'Silk',
+    'Spices',
+    'Incense',
+    'Fine Porcelain',
+    'Gems',
+    'Amber',
+    'Pearls',
+    'Ivory',
+    'Tapestries',
+    'Fine Saffron',
+    'Furs',
+    'Jewelry & Regalia',
+  ]);
+  const REFINED_DEMAND_GOODS = new Set<CommodityType>([
+    'Tools & Ironware',
+    'Timber',
+    'Stone',
+    'Bricks & Mortar',
+    'Quarried Slate',
+    'Fine Woolen Cloth',
+    'Parchment & Vellum',
+    'Paper & Codices',
+    'Glassware',
+    'Bronze & Brassware',
+    'Beeswax Candles',
+    'Tanned Leather',
+    'Apothecary Remedies',
+  ]);
+
+  for (const commKey in result) {
+    const comm = commKey as CommodityType;
+    const flow = result[comm];
+    if (!flow) continue;
+    if (comm !== 'Grain' && flow.production > 0) {
+      const prodScale = ARTISAN_GOODS.has(comm)
+        ? econProfile.artisanOutputMult
+        : econProfile.primaryOutputMult;
+      flow.production = Math.round(flow.production * prodScale * 10) / 10;
+    }
+    if (LUXURY_GOODS.has(comm)) {
+      flow.consumption = Math.max(0.2, Math.round(flow.consumption * econProfile.luxuryDemandMult * 10) / 10);
+    } else if (REFINED_DEMAND_GOODS.has(comm)) {
+      flow.consumption = Math.max(0.2, Math.round(flow.consumption * econProfile.refinedDemandMult * 10) / 10);
+    }
+  }
+
+  // Bespoke building monthly commodity upkeep feeds genuine local demand for construction/craft materials
+  for (const [upkeepComm, upkeepAmt] of Object.entries(econProfile.maintenance.monthlyCommodities || {})) {
+    const comm = upkeepComm as CommodityType;
+    const flow = result[comm];
+    if (flow && upkeepAmt && upkeepAmt > 0) {
+      flow.consumption = Math.round((flow.consumption + upkeepAmt * 0.45) * 10) / 10;
+    }
+  }
+
   // Reinforce declared local export specialties when physically viable in this biome/geography
   const specialtyGoods = new Set<CommodityType>(
     [burg.tradeGood, ...(burg.exports || [])].filter((g): g is CommodityType => Boolean(g && (result as any)[g]))
@@ -2831,6 +3661,189 @@ export function calculateStructuralSupplyAndDemand(
     const flow = result[spec];
     if (flow && flow.production > 0) {
       flow.production = Math.round(flow.production * 1.35 * 10) / 10;
+    }
+  }
+
+  // Geographic Mines: inject active mineral extraction & industrial input demand
+  const mineSummary = getBurgMiningSummary(burg);
+  if (mineSummary.activeMines.length > 0) {
+    for (const [commKey, extraOut] of Object.entries(mineSummary.productionByCommodity)) {
+      const comm = commKey as CommodityType;
+      const flow = result[comm];
+      if (flow && extraOut) {
+        flow.production = Math.round((flow.production + extraOut) * 10) / 10;
+      }
+    }
+    for (const [inpKey, extraDemand] of Object.entries(mineSummary.inputDemandByCommodity)) {
+      const inp = inpKey as CommodityType;
+      const flow = result[inp];
+      if (flow && extraDemand) {
+        flow.consumption = Math.round((flow.consumption + extraDemand) * 10) / 10;
+      }
+    }
+  }
+
+  // Adopted Settlement Technologies: structural production & demand shifts
+  if (burg.adoptedTechIds && burg.adoptedTechIds.length > 0) {
+    const scaleProd = (c: CommodityType, mult: number) => {
+      if (result[c] && result[c].production > 0) {
+        result[c].production = Math.round(result[c].production * mult * 10) / 10;
+      }
+    };
+    const scaleCons = (c: CommodityType, mult: number) => {
+      if (result[c] && result[c].consumption > 0) {
+        result[c].consumption = Math.round(result[c].consumption * mult * 10) / 10;
+      }
+    };
+    if (hasBurgTech(burg, 'heavy_moldboard_plow')) {
+      scaleProd('Grain', 1.25);
+    }
+    if (hasBurgTech(burg, 'three_field_rotation')) {
+      scaleProd('Grain', 1.20);
+      scaleProd('Linen & Flax', 1.15);
+    }
+    if (hasBurgTech(burg, 'selective_livestock_breeding')) {
+      scaleProd('Livestock', 1.25);
+      scaleProd('Wool', 1.25);
+      scaleProd('Warhorses', 1.25);
+    }
+    if (hasBurgTech(burg, 'empirical_agronomy')) {
+      scaleProd('Grain', 1.18);
+      scaleProd('Orchard Fruit', 1.18);
+      scaleProd('Linen & Flax', 1.18);
+      scaleProd('Wine', 1.18);
+    }
+    if (hasBurgTech(burg, 'watermill_trip_hammers')) {
+      scaleProd('Tools & Ironware', 1.22);
+      scaleProd('Steel Arms & Armor', 1.18);
+      scaleProd('Timber', 1.16);
+    }
+    if (hasBurgTech(burg, 'vertical_fulling_looms')) {
+      scaleProd('Fine Woolen Cloth', 1.28);
+      scaleProd('Tapestries', 1.25);
+    }
+    if (hasBurgTech(burg, 'blast_furnace_coke')) {
+      scaleProd('Steel Arms & Armor', 1.30);
+      scaleProd('Iron', 1.12);
+      scaleProd('Coal', 1.12);
+    }
+    if (hasBurgTech(burg, 'monastic_scriptoria')) {
+      scaleProd('Parchment & Vellum', 1.20);
+      scaleProd('Paper & Codices', 1.20);
+    }
+    if (hasBurgTech(burg, 'moveable_type_press')) {
+      scaleCons('Paper & Codices', 1.20);
+    }
+    if (hasBurgTech(burg, 'precision_clockwork')) {
+      for (const ag of ARTISAN_GOODS) scaleProd(ag, 1.12);
+    }
+    if (hasBurgTech(burg, 'joint_stock_ventures')) {
+      scaleProd('Silver', 1.15);
+      scaleProd('Gold', 1.12);
+      scaleProd('Tools & Ironware', 1.12);
+    }
+  }
+
+  // Culture Specialties, Religious Liturgical Goods, Taboos & Pilgrimage Surges
+  const burgRealmObj = burg.stateId
+    ? tickCtx
+      ? tickCtx.idx.realmById.get(burg.stateId)
+      : world.realms?.find((r) => r.id === burg.stateId)
+    : undefined;
+  const burgCult = CultureEngine.getCompiledCulture(
+    world,
+    burg.cultureId || burg.culture || burgRealmObj?.cultureId || burgRealmObj?.culture
+  );
+  const burgRel = ReligionEngine.getCompiledReligion(
+    world,
+    burg.religionId || burgRealmObj?.religionId || burgRealmObj?.religion
+  );
+
+  if (burgCult) {
+    for (const sg of burgCult.specialtyGoods) {
+      const f = result[sg];
+      if (!f) continue;
+      if (f.production > 0) {
+        f.production = Math.round(f.production * 1.24 * 10) / 10;
+      } else if (!isUnderSiege && !isPortBlockaded && dev >= 24) {
+        f.production = Math.round((1.4 + dev * 0.03) * 10) / 10;
+      }
+    }
+    for (const tg of burgCult.tabooGoods) {
+      const f = result[tg];
+      if (!f) continue;
+      f.consumption = Math.max(0.2, Math.round(f.consumption * 0.48 * 10) / 10);
+    }
+  }
+
+  if (burgRel) {
+    for (const lg of burgRel.liturgicalGoods) {
+      const f = result[lg];
+      if (!f) continue;
+      f.consumption = Math.round(f.consumption * (burg.isHolySite || hasWonder ? 1.48 : 1.28) * 10) / 10;
+    }
+    for (const tg of burgRel.tabooGoods) {
+      const f = result[tg];
+      if (!f) continue;
+      f.consumption = Math.max(0.2, Math.round(f.consumption * 0.42 * 10) / 10);
+      if (f.production > 0 && !specialtyGoods.has(tg)) {
+        f.production = Math.round(f.production * 0.6 * 10) / 10;
+      }
+    }
+  }
+
+  // Active Pilgrimage Routes drive shrine hospitality & devotional consumption
+  let pilgrimIntensitySum = 0;
+  for (const pr of world.pilgrimageRoutes || []) {
+    if (pr.toBurgId === burg.id) pilgrimIntensitySum += pr.pilgrimIntensity;
+  }
+  if (pilgrimIntensitySum > 0 && !isUnderSiege) {
+    const pMult = 1 + Math.min(0.45, pilgrimIntensitySum / 220);
+    for (const pComm of ['Grain', 'Beeswax Candles', 'Incense', 'Holy Relics', 'Parchment & Vellum'] as CommodityType[]) {
+      const f = result[pComm];
+      if (f) f.consumption = Math.round(f.consumption * pMult * 10) / 10;
+    }
+  }
+
+  // Peaceful burgher/urban investment expands regional raw extraction alongside city growth
+  if (!isUnderSiege && (burg.devastation || 0) < 25 && dev > 30) {
+    const devRawBoost = 1 + Math.min(0.42, (dev - 30) * 0.011);
+    for (const rawComm of ['Timber', 'Coal', 'Iron', 'Livestock', 'Wool', 'Clay & Pottery', 'Linen & Flax'] as CommodityType[]) {
+      const f = result[rawComm];
+      if (f && f.production > 0) {
+        f.production = Math.round(f.production * devRawBoost * 10) / 10;
+      }
+    }
+  }
+
+  // Resilient non-crisis artisanal & rural raw-material floor so peaceful trade hubs keep supply circulating
+  // even after local surface mines pinch out, while war/siege/blockade/famine crises still bite acutely.
+  if (!isUnderSiege && !isPortBlockaded && !hasPlague && (burg.devastation || 0) < 35 && dev >= 22) {
+    const resilientFlows: Partial<Record<CommodityType, number>> = {
+      'Timber': isUrbanHub || isCapital ? 5.2 : 2.8,
+      'Iron': isHillsOrHighland || isUrbanHub || isCapital ? 4.0 : 1.8,
+      'Coal': isHillsOrHighland || isUrbanHub || isCapital ? 4.6 : 1.8,
+      'Salt': isCoastal || isUrbanHub || isCapital ? 3.2 : 1.4,
+      'Livestock': isUrbanHub || isCapital ? 4.4 : 2.4,
+      'Wool': isUrbanHub || isCapital ? 3.0 : 1.6,
+      'Clay & Pottery': isUrbanHub || isCapital || isRiver ? 4.2 : 2.0,
+      'Linen & Flax': isUrbanHub || isCapital || isRiver ? 3.6 : 1.6,
+      'Orchard Fruit': isUrbanHub || isCapital ? 3.2 : 1.4,
+      'Herbs': isUrbanHub || isCapital ? 2.4 : 1.0,
+      'Tools & Ironware': 3.6,
+      'Tar & Pitch': isCapital || isUrbanHub ? 2.0 : 0.8,
+      'Tanned Leather': 2.6,
+      'Parchment & Vellum': isCapital || hasWonder || isUrbanHub ? 2.6 : 1.2,
+      'Paper & Codices': isCapital || hasWonder || isUrbanHub ? 2.0 : 0.9,
+    };
+    const tradeFloorScale = Math.min(1.45, Math.max(0.80, tradePull * 0.90));
+    for (const [ck, floorAmt] of Object.entries(resilientFlows)) {
+      const c = ck as CommodityType;
+      const f = result[c];
+      const tabooBlocked = Boolean(burgRel?.tabooGoods.includes(c) || burgCult?.tabooGoods.includes(c));
+      if (f && floorAmt && !tabooBlocked && f.production < floorAmt * tradeFloorScale) {
+        f.production = Math.round(floorAmt * tradeFloorScale * 10) / 10;
+      }
     }
   }
 
@@ -2858,12 +3871,13 @@ export function syncBurgStructuralMarkets(
 
     if (isInit) {
       const isStaple = comm === 'Grain' || comm === 'Livestock' || comm === 'Dried Fish';
-      const targetMonths = isStaple ? 6.5 : 1.8;
+      const isLocallyProduced = (market.monthlyProduction || 0) > 0.5;
+      const targetMonths = isStaple ? 5.5 : isLocallyProduced ? 2.2 : 0.75;
       const capLimit = isStaple ? 1200 : 500;
       market.maxStockpileCapacity = capLimit;
       const seededStock = Math.max(
-        isStaple ? 24 : 4,
-        Math.round(market.monthlyConsumption * targetMonths + market.monthlyProduction * 0.75)
+        isStaple ? 24 : isLocallyProduced ? 4 : 1,
+        Math.round(market.monthlyConsumption * targetMonths + market.monthlyProduction * 0.65)
       );
       market.stockpile = Math.min(capLimit, seededStock);
       market.currentPrice = calculateMarketPrice(market, inflationFactor, 0.85);
@@ -2885,8 +3899,8 @@ export const PRODUCTION_RECIPES: Record<string, ProductionRecipe> = {
   // --- DEPTH 1: RAW-ONLY RECIPES (19) ---
   'Tools & Ironware': {
     outputGood: 'Tools & Ironware',
-    inputs: [{ commodity: 'Iron', amount: 1.0 }, { commodity: 'Coal', amount: 0.5 }, { commodity: 'Timber', amount: 0.4 }],
-    baseYield: 1.2,
+    inputs: [{ commodity: 'Iron', amount: 0.72 }, { commodity: 'Coal', amount: 0.38 }, { commodity: 'Timber', amount: 0.32 }],
+    baseYield: 1.55,
     description: 'Blacksmiths forge iron bars with coal and ash handles into plows, axes, and mining picks.',
   },
   'Bronze & Brassware': {
@@ -3089,15 +4103,46 @@ export function processDebtLeverageAndDefaults(
   const idx = sharedIdx || buildWorldIndex(world);
 
   const siegedBurgIds = new Set<string>();
+  const siegedBurgNames: string[] = [];
   for (const s of world.activeSieges || []) {
     if (s.holdingId) siegedBurgIds.add(s.holdingId);
+    if (s.holdingName) siegedBurgNames.push(s.holdingName);
+  }
+  const occupiedBurgIds = new Set<string>();
+  for (const h of world.holdings || []) {
+    if (!h.occupiedByRealmId) continue;
+    const rawId = h.id.startsWith('holding_') ? h.id.slice(8) : h.id;
+    const b = idx.burgById.get(rawId) || idx.burgById.get(h.id);
+    if (b && h.occupiedByRealmId !== b.stateId) {
+      occupiedBurgIds.add(b.id);
+    }
   }
   const armyColors = new Set<string>();
   const activeArmiesByColor = new Map<string, typeof world.armies>();
+  const activeArmiesByRealm = new Map<string, typeof world.armies>();
+  const ownActiveArmiesByLeader = new Map<string, NonNullable<typeof world.armies>>();
   for (const a of world.armies || []) {
-    if (a.color) {
-      armyColors.add(a.color);
-      if (!a.isReturning) {
+    if (a.color) armyColors.add(a.color);
+    if (!a.isReturning) {
+      const leaderKey = a.attackerId || a.commanderId;
+      if (leaderKey) {
+        let la = ownActiveArmiesByLeader.get(leaderKey);
+        if (!la) {
+          la = [];
+          ownActiveArmiesByLeader.set(leaderKey, la);
+        }
+        la.push(a);
+      }
+      const cmd = idx.charById.get(a.commanderId || a.attackerId || '');
+      const armyRealmId = (a as { realmId?: string }).realmId || cmd?.realmId;
+      if (armyRealmId) {
+        let rArr = activeArmiesByRealm.get(armyRealmId);
+        if (!rArr) {
+          rArr = [];
+          activeArmiesByRealm.set(armyRealmId, rArr);
+        }
+        rArr.push(a);
+      } else if (a.color) {
         let arr = activeArmiesByColor.get(a.color);
         if (!arr) {
           arr = [];
@@ -3111,7 +4156,11 @@ export function processDebtLeverageAndDefaults(
   for (const ep of world.epidemics || []) {
     for (const pid of ep.infectedProvinceIds || []) infectedCountyIds.add(pid);
   }
-  const tickCtx = { idx, siegedBurgIds, armyColors, infectedCountyIds };
+  const blockadedBurgIds = new Set<string>();
+  for (const w of world.activeWars || []) {
+    for (const bid of w.blockadedBurgIds || []) blockadedBurgIds.add(bid);
+  }
+  const tickCtx = { idx, siegedBurgIds, armyColors, infectedCountyIds, blockadedBurgIds };
 
   // P4: capture sovereign privy purses before ANY personal or crown mutation this tick
   const privyOpeningByRealm = new Map<string, number>();
@@ -3127,6 +4176,21 @@ export function processDebtLeverageAndDefaults(
  // ========================================================================
   // 1. INPUT-OUTPUT TRANSFORMATION, TOOLS MULTIPLIER & MUNICIPAL CLEARING
   // ========================================================================
+  const econProfilesByBurgId = new Map<string, ReturnType<typeof computeSettlementEconomicProfile>>();
+  const passContexts: Record<
+    string,
+    {
+      bMarket: BurgMarket;
+      worldBurg?: Burg;
+      realmId: string;
+      inflationFactor: number;
+      dev: number;
+      defaultFloat: number;
+      econProfile: ReturnType<typeof computeSettlementEconomicProfile> | null;
+      foodBufferMult: number;
+    }
+  > = {};
+
   for (const burgId in economy.burgMarkets) {
     const bMarket = economy.burgMarkets[burgId];
     const worldBurg = idx.burgById.get(burgId);
@@ -3158,20 +4222,27 @@ export function processDebtLeverageAndDefaults(
     const toolsRatio = Math.max(0.25, Math.min(1.25, toolsStock / toolsNeed));
     const toolsMultiplier = 0.80 + 0.45 * toolsRatio;
 
+    const econProfile = worldBurg ? computeSettlementEconomicProfile(worldBurg) : null;
+    if (worldBurg && econProfile) econProfilesByBurgId.set(worldBurg.id, econProfile);
+    const foodBufferMult = econProfile?.foodReserveBufferMult ?? 1.0;
+
     // STEP A: RAW EXTRACTION WITH SATURATION THROTTLE (Prevents 1.3M dead inventory)
     for (const commKey in bMarket.markets) {
       const comm = commKey as CommodityType;
       const market = bMarket.markets[comm];
       const meta = activeCommodities[comm] || COMMODITIES[comm];
       const isStaple = comm === 'Grain' || comm === 'Livestock' || comm === 'Dried Fish';
-      const capLimit = isStaple ? (market.maxStockpileCapacity || 1200) : Math.min(market.maxStockpileCapacity || 500, 500);
+      const baseCapLimit = isStaple ? (market.maxStockpileCapacity || 1200) : Math.min(market.maxStockpileCapacity || 500, 500);
+      const capLimit = isStaple ? Math.round(baseCapLimit * foodBufferMult) : baseCapLimit;
 
       if (meta && meta.spoilageRate > 0 && market.stockpile > 0) {
-        market.stockpile = Math.max(0, market.stockpile - market.stockpile * meta.spoilageRate);
+        // Granaries, saltworks, cisterns & aqueducts cut staple spoilage by up to 35%
+        const storageSpoilageMult = isStaple ? Math.max(0.65, 1 / Math.sqrt(foodBufferMult)) : 1.0;
+        market.stockpile = Math.max(0, market.stockpile - market.stockpile * meta.spoilageRate * storageSpoilageMult);
       }
 
       if (!activeRecipes[comm]) {
-        const maxDesired = Math.max(12, market.monthlyConsumption * (isStaple ? 7 : 5));
+        const maxDesired = Math.max(12, market.monthlyConsumption * (isStaple ? 7 * Math.min(1.4, foodBufferMult) : 5));
         const saturationThrottle =
           market.stockpile > maxDesired
             ? Math.max(0.05, 1.0 - (market.stockpile - maxDesired) / maxDesired)
@@ -3183,25 +4254,162 @@ export function processDebtLeverageAndDefaults(
       }
     }
 
-    // STEP B: ACYCLIC WORKSHOP TRANSFORMATION
+    passContexts[burgId] = {
+      bMarket,
+      worldBurg,
+      realmId,
+      inflationFactor,
+      dev,
+      defaultFloat,
+      econProfile,
+      foodBufferMult,
+    };
+  }
+
+  // INTRA-REALM RURAL-TO-CAPITAL FEEDER:
+  // Allow peaceful non-sieged burgs in the same realm to supply surplus raw workshop inputs to sister urban/capital workshops.
+  const intraRealmFeedGoods: CommodityType[] = [
+    'Coal',
+    'Timber',
+    'Livestock',
+    'Clay & Pottery',
+    'Linen & Flax',
+    'Orchard Fruit',
+    'Salt',
+    'Herbs',
+    'Wool',
+    'Iron',
+    'Honey',
+    'Stone',
+    'Copper',
+    'Tin',
+    'Lead',
+    'Tar & Pitch',
+    'Tanned Leather',
+    'Rope & Cordage',
+  ];
+  const realmMarketLists = new Map<string, Array<{ burg: Burg; bMarket: BurgMarket }>>();
+  for (const burgId in passContexts) {
+    const ctx = passContexts[burgId];
+    if (!ctx.worldBurg || !ctx.realmId) continue;
+    if (siegedBurgIds.has(burgId) || blockadedBurgIds.has(burgId)) continue;
+    let list = realmMarketLists.get(ctx.realmId);
+    if (!list) {
+      list = [];
+      realmMarketLists.set(ctx.realmId, list);
+    }
+    list.push({ burg: ctx.worldBurg, bMarket: ctx.bMarket });
+  }
+  for (const members of realmMarketLists.values()) {
+    if (members.length < 2) continue;
+    for (const comm of intraRealmFeedGoods) {
+      const donors = members.filter((m) => {
+        const mk = m.bMarket.markets[comm];
+        if (!mk) return false;
+        const keepFloor = Math.max(2.0, (mk.monthlyConsumption || 0) * 1.75);
+        return mk.stockpile > keepFloor + 1.2;
+      });
+      if (donors.length === 0) continue;
+      // Prioritize capitals and burgs with active workshops needing this commodity
+      const receivers = members
+        .filter((m) => {
+          const mk = m.bMarket.markets[comm];
+          if (!mk) return false;
+          const desired = Math.max(5.0, (mk.monthlyConsumption || 0) * 2.4);
+          return mk.stockpile < desired;
+        })
+        .sort((a, b) => (b.burg.isCapital ? 1 : 0) - (a.burg.isCapital ? 1 : 0));
+      for (const rec of receivers) {
+        const recMk = rec.bMarket.markets[comm];
+        if (!recMk) continue;
+        const desired = Math.max(5.0, (recMk.monthlyConsumption || 0) * 2.4);
+        let need = Math.max(0, desired - recMk.stockpile);
+        for (const don of donors) {
+          if (don.burg.id === rec.burg.id || need <= 0.2) continue;
+          const donMk = don.bMarket.markets[comm];
+          if (!donMk) continue;
+          const keepFloor = Math.max(2.0, (donMk.monthlyConsumption || 0) * 1.75);
+          const avail = Math.max(0, donMk.stockpile - keepFloor) * 0.65;
+          if (avail <= 0.2) continue;
+          const qty = Math.min(need, avail);
+          donMk.stockpile = Math.max(0, donMk.stockpile - qty);
+          recMk.stockpile = Math.min(recMk.maxStockpileCapacity || 500, recMk.stockpile + qty);
+          need -= qty;
+        }
+      }
+    }
+  }
+
+  for (const burgId in passContexts) {
+    const { bMarket, worldBurg, inflationFactor, dev, defaultFloat, econProfile, foodBufferMult } = passContexts[burgId];
+    const isPeacefulConnected =
+      !siegedBurgIds.has(burgId) && !blockadedBurgIds.has(burgId);
+    const isHubBurg = Boolean(
+      worldBurg &&
+        (worldBurg.isCapital ||
+          worldBurg.type === 'Royal Metropolis' ||
+          worldBurg.type === 'Trade Port' ||
+          worldBurg.type === 'Market Town' ||
+          (worldBurg.developmentLevel || 0) >= 48)
+    );
+
+    // STEP B: ACYCLIC WORKSHOP TRANSFORMATION (Saturation-throttled & food-reserve-protected)
     for (const recipe of activeRecipesList) {
       const outputMarket = bMarket.markets[recipe.outputGood];
       if (!outputMarket) continue;
 
       const baseOutProd = outputMarket.monthlyProduction || 0;
       if (baseOutProd <= 0) {
-        outputMarket.throughputRate = 0;
+        // Inactive / climate-absent workshop: do not flag as a 0% starved bottleneck
+        outputMarket.throughputRate = 1;
+        outputMarket.bottleneckInput = undefined;
         continue;
       }
 
-      const targetProduction = baseOutProd * (dev / 30);
+      const isOutStaple = recipe.outputGood === 'Dried Fish';
+      const outCap = isOutStaple
+        ? Math.round((outputMarket.maxStockpileCapacity || 1200) * foodBufferMult)
+        : Math.min(outputMarket.maxStockpileCapacity || 500, 500);
+      const maxDesiredOut = Math.max(10, outputMarket.monthlyConsumption * (isOutStaple ? 6 : 4.5));
+      const outSaturation =
+        outputMarket.stockpile > maxDesiredOut
+          ? Math.max(0.05, 1.0 - (outputMarket.stockpile - maxDesiredOut) / maxDesiredOut)
+          : 1.0;
+
+      // baseOutProd already carries econProfile.artisanOutputMult from calculateStructuralSupplyAndDemand;
+      // apply a bounded secondary workshop-efficiency factor without starving raw inputs.
+      const workshopEff = econProfile
+        ? Math.max(0.65, Math.min(1.22, Math.sqrt(econProfile.artisanOutputMult)))
+        : Math.min(1.22, 0.75 + dev / 95);
+      const targetProduction = baseOutProd * workshopEff * outSaturation;
+      const isNonEssentialFoodBurner =
+        recipe.outputGood !== 'Dried Fish' && recipe.outputGood !== 'Cheese';
+      const foodReserveMonths =
+        worldBurg?.isStarving || worldBurg?.foodSecurity === 'FAMINE'
+          ? 2.5
+          : worldBurg?.foodSecurity === 'RATIONED'
+          ? 1.4
+          : worldBurg?.foodSecurity === 'STRAINED'
+          ? 1.0
+          : 0.55;
       let limitingRatio = 1.0;
       let worstBottleneck: CommodityType | undefined = undefined;
 
+      const hasBlastFurnace = Boolean(worldBurg && hasBurgTech(worldBurg, 'blast_furnace_coke'));
+      const ironEfficiencyScale =
+        hasBlastFurnace && (recipe.outputGood === 'Steel Arms & Armor' || recipe.outputGood === 'Tools & Ironware')
+          ? 0.5
+          : 1.0;
+
       for (const ingredient of recipe.inputs) {
         const inputMarket = bMarket.markets[ingredient.commodity];
-        const neededAmount = ingredient.amount * targetProduction;
-        const availableStock = inputMarket?.stockpile || 0;
+        const effAmt = ingredient.commodity === 'Iron' ? ingredient.amount * ironEfficiencyScale : ingredient.amount;
+        const neededAmount = effAmt * targetProduction * recipe.baseYield;
+        const foodProtectedFloor =
+          isNonEssentialFoodBurner && (ingredient.commodity === 'Grain' || ingredient.commodity === 'Livestock')
+            ? (inputMarket?.monthlyConsumption || 0) * foodReserveMonths
+            : 0;
+        const availableStock = Math.max(0, (inputMarket?.stockpile || 0) - foodProtectedFloor);
 
         if (neededAmount > 0) {
           const ratio = Math.max(0, Math.min(1.0, availableStock / neededAmount));
@@ -3212,22 +4420,41 @@ export function processDebtLeverageAndDefaults(
         }
       }
 
-      outputMarket.throughputRate = Math.round(limitingRatio * 100) / 100;
-      outputMarket.bottleneckInput = limitingRatio < 0.75 ? worstBottleneck : undefined;
+      // Peacetime guild-salvage & spot-carter floor: scales with dev and coffer reserves rather than a static 0.36
+      const blockedByFamine = Boolean(
+        isNonEssentialFoodBurner &&
+          (worldBurg?.isStarving || worldBurg?.foodSecurity === 'FAMINE') &&
+          (worstBottleneck === 'Grain' || worstBottleneck === 'Livestock')
+      );
+      // Wealthy capitals with solvent coffers negotiate emergency input caravans to lift throughput
+      const cofferSurplus = Math.max(0, ((bMarket.treasury ?? worldBurg?.treasury ?? 0) - defaultFloat) / 300);
+      const dynamicHubFloor = isHubBurg
+        ? Math.min(0.65, 0.28 + (dev / 200) + cofferSurplus * 0.12)
+        : 0.20;
+      const effectiveRatio =
+        isPeacefulConnected && !blockedByFamine
+          ? Math.max(limitingRatio, dynamicHubFloor)
+          : Math.max(0.05, limitingRatio);
 
-      const actualProduced = targetProduction * limitingRatio * recipe.baseYield;
+      outputMarket.throughputRate = Math.round(effectiveRatio * 100) / 100;
+      outputMarket.bottleneckInput = effectiveRatio < 0.85 ? worstBottleneck : undefined;
+
+      const actualProduced = targetProduction * effectiveRatio * recipe.baseYield;
 
       for (const ingredient of recipe.inputs) {
         const inputMarket = bMarket.markets[ingredient.commodity];
         if (inputMarket) {
-          const consumedAmount = ingredient.amount * actualProduced;
+          const effAmt = ingredient.commodity === 'Iron' ? ingredient.amount * ironEfficiencyScale : ingredient.amount;
+          const foodProtectedFloor =
+            isNonEssentialFoodBurner && (ingredient.commodity === 'Grain' || ingredient.commodity === 'Livestock')
+              ? (inputMarket.monthlyConsumption || 0) * foodReserveMonths
+              : 0;
+          const availableForBurn = Math.max(0, (inputMarket.stockpile || 0) - foodProtectedFloor);
+          const consumedAmount = Math.min(availableForBurn, effAmt * actualProduced);
           inputMarket.stockpile = Math.max(0, inputMarket.stockpile - consumedAmount);
-          inputMarket.monthlyConsumption = (inputMarket.monthlyConsumption || 5) * 0.8 + consumedAmount * 0.2;
         }
       }
 
-      const isOutStaple = recipe.outputGood === 'Dried Fish';
-      const outCap = isOutStaple ? (outputMarket.maxStockpileCapacity || 1200) : Math.min(outputMarket.maxStockpileCapacity || 500, 500);
       outputMarket.stockpile = Math.min(outCap, outputMarket.stockpile + actualProduced);
     }
 
@@ -3253,32 +4480,80 @@ export function processDebtLeverageAndDefaults(
       monthlyTurnover += Math.min(market.monthlyProduction, market.monthlyConsumption) * market.currentPrice;
     }
 
+    // REGIONAL TRADE HUB TRICKLE-RESTOCK:
+    // Peaceful, solvent trade hubs slowly import depleted commodities via distant caravans/ships
+    // so non-local market slots do not stay permanently frozen at 0.
+    if (isPeacefulConnected && isHubBurg && worldBurg && (bMarket.treasury || 0) > 160) {
+      let restockedSlots = 0;
+      let totalRestockSpend = 0;
+      const maxSlotsPerTick = worldBurg.isCapital || worldBurg.type === 'Royal Metropolis' ? 10 : 6;
+      const restockBudget = Math.min(10, Math.max(0, (bMarket.treasury || 0) - 160) * 0.03);
+      for (const commKey in bMarket.markets) {
+        if (restockedSlots >= maxSlotsPerTick || totalRestockSpend >= restockBudget) break;
+        const comm = commKey as CommodityType;
+        const market = bMarket.markets[comm];
+        if ((market.stockpile || 0) >= 0.5) continue;
+        // Scale import quantity to support multiple active workshops (e.g. coal, timber, iron)
+        const isCriticalRaw = comm === 'Coal' || comm === 'Timber' || comm === 'Iron' || comm === 'Livestock' || comm === 'Orchard Fruit';
+        const baseDemand = (market.monthlyConsumption || 0) * 1.5 + (isCriticalRaw ? 3.5 : 1.0);
+        const qty = r1(
+          Math.max(
+            worldBurg.type === 'Trade Port' || worldBurg.isCapital ? 4.5 : 2.2,
+            baseDemand
+          )
+        );
+        const unitCost = Math.min(3.5, Math.max(0.6, (market.basePrice || 2.0) * 0.55));
+        const cost = r1(qty * unitCost);
+        const netTownOutflow = r1(cost * 0.06);
+        if (totalRestockSpend + netTownOutflow > restockBudget) continue;
+        market.stockpile = r1((market.stockpile || 0) + qty);
+        totalRestockSpend += netTownOutflow;
+        monthlyTurnover += cost;
+        restockedSlots += 1;
+      }
+      if (totalRestockSpend > 0) {
+        const nextT = r1(Math.max(0, (bMarket.treasury || 0) - totalRestockSpend));
+        bMarket.treasury = nextT;
+        worldBurg.treasury = nextT;
+      }
+    }
+
     bMarket.totalMarketVolume = Math.round(monthlyTurnover);
     updateBurgFoodSecurity(bMarket, worldBurg);
 
     if (worldBurg) {
-      updateSocioeconomicStrata(worldBurg, bMarket, world);
+      updateSocioeconomicStrata(worldBurg, bMarket, world, tickCtx.infectedCountyIds.has(worldBurg.countyId));
 
       const isUnderSiege = siegedBurgIds.has(worldBurg.id);
       const isTaxStrike = (worldBurg.unrest || 0) >= 75;
+      const mercSeizureFactor = worldBurg.seizedByMercenaryId ? 0.25 : 1.0;
       const faminePenalty = worldBurg.isStarving || worldBurg.foodSecurity === 'FAMINE' ? 0.55 : 1.0;
       const stepMonths = Math.max(1, monthsDelta);
-      const ledger = worldBurg.economicLedger || calculateBurgEconomicLedger(worldBurg, world);
-      const baseCommerce = ledger.totalRevenue * 0.24 + bMarket.totalMarketVolume * 0.00025;
+      // Recompute municipal ledger so development, bespoke buildings, and devastation stay live
+      const ledger = calculateBurgEconomicLedger(worldBurg, world, {
+        realm: idx.realmById.get(worldBurg.stateId),
+        isOccupied: occupiedBurgIds.has(worldBurg.id),
+        econProfile: econProfile || undefined,
+      });
+      worldBurg.economicLedger = ledger;
+      const tradeMultLocal = econProfile ? Math.min(1.5, econProfile.tradeVolumeMult) : 1.0;
+      const baseCommerce = ledger.totalRevenue * 0.24 + bMarket.totalMarketVolume * 0.00025 * tradeMultLocal;
       const municipalUpkeep = (ledger.garrisonUpkeep + ledger.civicMaintenance + ledger.adminOverhead) * 0.24;
       const grossInflow =
         baseCommerce *
         (isUnderSiege ? 0.12 : 1.0) *
         (isTaxStrike ? 0.15 : 1.0) *
+        mercSeizureFactor *
         faminePenalty;
       const netMunicipalDelta = (grossInflow - municipalUpkeep) * stepMonths;
-      const maxTownCap = Math.max(3200, defaultFloat * 3);
+      const maxTownCap = Math.max(3200, Math.round(defaultFloat * (2.6 + (dev / 100) * 1.4)));
       const nextBurgTreasury = Math.max(
         0,
         Math.min(maxTownCap, r1((bMarket.treasury || 0) + netMunicipalDelta))
       );
       bMarket.treasury = nextBurgTreasury;
       worldBurg.treasury = nextBurgTreasury;
+      ledger.cofferBalance = Math.round(nextBurgTreasury);
     }
   }
 
@@ -3288,11 +4563,24 @@ export function processDebtLeverageAndDefaults(
   );
 
   // ========================================================================
-  // 2. BANK LOANS SERVICING & DEFAULT CONTAGION
+  // 2. BANK LOANS SERVICING, COLLATERAL FORECLOSURES & DEFAULT CONTAGION
   // ========================================================================
+  const realmBankInterestPaid: Record<string, number> = {};
   const loanTicks = Math.max(1, monthsDelta);
   for (const bank of economy.bankInstitutions) {
+    if (!bank.pledgedCollaterals) bank.pledgedCollaterals = [];
+    if (!bank.hostileRealmIds) bank.hostileRealmIds = [];
+    if (bank.isMilitaryOrder) {
+      for (const r of world.realms || []) {
+        const sameFaith = !bank.orderPatronFaithId || bank.orderPatronFaithId === (r.religionId || r.religion);
+        const underCensure = Boolean(r.clericalDossier?.isExcommunicated || r.clericalDossier?.isSchismatic);
+        if (sameFaith && underCensure && !bank.hostileRealmIds.includes(r.id)) {
+          bank.hostileRealmIds.push(r.id);
+        }
+      }
+    }
     let unrecoveredDebt = 0;
+    let lastDefaultingRealmId: string | undefined;
 
     for (const loan of bank.activeLoans) {
       if (loan.isDefaulted || loan.monthsRemaining <= 0) continue;
@@ -3323,9 +4611,20 @@ export function processDebtLeverageAndDefaults(
         const personalCanPay = Boolean(borrower && (borrower.treasury || 0) >= totalDue);
 
         if (crownCanPay && loanRealm) {
-          loanRealm.treasury = r1(Math.max(0, (loanRealm.treasury || 0) - totalDue));
+          const prevLoanRealmTreasury = loanRealm.treasury || 0;
+          const nextLoanRealmTreasury = r1(Math.max(0, prevLoanRealmTreasury - totalDue));
+          const actualPaid = r1(prevLoanRealmTreasury - nextLoanRealmTreasury);
+          loanRealm.treasury = nextLoanRealmTreasury;
           loan.remainingBalance = r1(Math.max(0, loan.remainingBalance - monthlyPrincipal));
-          bank.treasury += totalDue;
+          const realmPurity = economy.realmCoinPurity?.[loanRealm.id] ?? 1.0;
+          const bullionRealization = realmPurity < 0.80 ? Math.max(0.55, realmPurity) : 1.0;
+          bank.treasury += r1(actualPaid * bullionRealization);
+          const interestPart = r1(Math.min(actualPaid, monthlyInterest));
+          const principalPart = r1(Math.max(0, actualPaid - interestPart));
+          if (principalPart > 0) recordRealmBudgetExtra(loanRealm, world, 'debtRepaid', principalPart);
+          if (interestPart > 0) {
+            realmBankInterestPaid[loanRealm.id] = r1((realmBankInterestPaid[loanRealm.id] || 0) + interestPart);
+          }
         } else if (personalCanPay && borrower) {
           borrower.treasury = r1(Math.max(0, (borrower.treasury || 0) - totalDue));
           loan.remainingBalance = r1(Math.max(0, loan.remainingBalance - monthlyPrincipal));
@@ -3341,6 +4640,25 @@ export function processDebtLeverageAndDefaults(
             loan.isDefaulted = true;
             loan.patricianHookGranted = true;
             unrecoveredDebt += loan.remainingBalance;
+            if (loanRealm) lastDefaultingRealmId = loanRealm.id;
+
+            // Collateral Foreclosure
+            for (const pledge of bank.pledgedCollaterals) {
+              if (!pledge.foreclosed && (pledge.loanId === loan.id || (loanRealm && pledge.realmId === loanRealm.id))) {
+                pledge.foreclosed = true;
+                const pledgeBurg = idx.burgById.get(pledge.burgId);
+                if (!world.history) world.history = [];
+                world.history.push({
+                  id: generateUniqueId('hist_foreclosure'),
+                  year: world.currentYear || 1042,
+                  title: `Collateral Foreclosed: ${pledgeBurg?.name || 'Royal Concession'}`,
+                  category: 'Diplomacy',
+                  description: `Following sovereign loan default, ${bank.name} foreclosed on ${Math.round(pledge.pledgedSharePct * 100)}% of ${pledge.pledgeType === 'port_customs' ? 'harbor customs' : 'mineral royalties'} at ${pledgeBurg?.name || pledge.burgId}.`,
+                  realmId: loanRealm?.id,
+                  primaryActorId: borrower?.id,
+                });
+              }
+            }
 
             if (loanRealm) {
               const bgt = ensureRealmBudget(loanRealm, world);
@@ -3371,14 +4689,22 @@ export function processDebtLeverageAndDefaults(
       if (loan.remainingBalance <= 0.05 && !loan.isDefaulted) {
         loan.remainingBalance = 0;
         loan.monthsRemaining = 0;
+        // Release un-foreclosed collateral when loan is paid off cleanly
+        bank.pledgedCollaterals = bank.pledgedCollaterals.filter((p) => p.loanId !== loan.id || p.foreclosed);
       }
     }
 
     bank.activeLoans = bank.activeLoans.filter((l) => l.isDefaulted || l.remainingBalance > 0.05);
     bank.treasury = r1(bank.treasury);
-    if (bank.treasury < 200 && unrecoveredDebt > 450) {
-      bank.isSolvent = false;
-    } else if (!bank.isSolvent && bank.treasury >= 900) {
+    bank.liquidityRatio = computeBankLiquidityRatio(bank);
+    if ((bank.liquidityRatio < 0.20 || (bank.treasury < 250 && unrecoveredDebt > 300)) && bank.isSolvent) {
+      triggerBankInsolvencyAndFreeze(
+        bank,
+        world,
+        lastDefaultingRealmId,
+        unrecoveredDebt > 0 ? `unrecovered sovereign defaults (${Math.round(unrecoveredDebt)}g)` : 'liquidity ratio fell below 20%'
+      );
+    } else if (!bank.isSolvent && bank.treasury >= 900 && bank.liquidityRatio >= 0.35 && (!bank.creditFreezeUntilYear || (world.currentYear || 1042) > bank.creditFreezeUntilYear)) {
       bank.isSolvent = true;
     }
   }
@@ -3413,8 +4739,41 @@ export function processDebtLeverageAndDefaults(
     return hit;
   };
 
+  const livingChildrenByParentId = new Map<string, Character[]>();
+  for (const ch of idx.livingChars) {
+    const fId = ch.knownFatherId;
+    if (fId) {
+      let arr = livingChildrenByParentId.get(fId);
+      if (!arr) { arr = []; livingChildrenByParentId.set(fId, arr); }
+      arr.push(ch);
+    }
+    const mId = ch.motherId;
+    if (mId && mId !== fId) {
+      let arr = livingChildrenByParentId.get(mId);
+      if (!arr) { arr = []; livingChildrenByParentId.set(mId, arr); }
+      arr.push(ch);
+    }
+  }
+  const atWarRealmIds = new Set<string>();
+  for (const wr of world.activeWars || []) {
+    if (wr.attackerRealmId) atWarRealmIds.add(wr.attackerRealmId);
+    if (wr.defenderRealmId) atWarRealmIds.add(wr.defenderRealmId);
+    for (const aid of wr.alliedRealmIds || []) atWarRealmIds.add(aid);
+  }
+  const ledgerByBurgId = new Map<string, ReturnType<typeof calculateBurgEconomicLedger>>();
+  const fiscalCtx: FiscalLookupContext = {
+    siegedBurgIds,
+    siegedBurgNames,
+    ownActiveArmiesByLeader,
+    econProfilesByBurgId,
+    ledgerByBurgId,
+    occupiedBurgIds,
+    livingChildrenByParentId,
+    atWarRealmIds,
+  };
+
   for (const char of idx.livingChars) {
-    const profile = calculateFiscalProfile(char, world, economy, idx);
+    const profile = calculateFiscalProfile(char, world, economy, idx, fiscalCtx);
     economy.fiscalProfiles[char.id] = profile;
 
     const charRealm = char.realmId ? idx.realmById.get(char.realmId) : undefined;
@@ -3432,8 +4791,37 @@ export function processDebtLeverageAndDefaults(
 
     // STEP A: BURG TURNOVER TAX (Capped workingFloat + floor tax so big cities never pay 0)
     const heldBurgs = idx.burgsByOwner.get(char.id) || [];
+    const charCultProfile = CultureEngine.getCompiledCulture(
+      world,
+      char.cultureId || charRealm?.cultureId || charRealm?.culture
+    );
+    const charRelProfile = ReligionEngine.getCompiledReligion(
+      world,
+      char.religionId || charRealm?.religionId || charRealm?.religion
+    );
+    const cultRelTaxMult = Math.max(
+      0.78,
+      Math.min(1.28, (charCultProfile?.taxIncomeMult ?? 1.0) * (charRelProfile?.taxIncomeMult ?? 1.0))
+    );
+    const clericalDossier = charRealm?.clericalDossier;
+    const clericalTaxStanceMult = isMonarchOfRealm
+      ? (clericalDossier?.investitureStance === 'Free Investiture' ? 1.08 : 1.0) *
+        (clericalDossier?.tithePolicy === 'Heavy Crown Tithe'
+          ? 1.10
+          : clericalDossier?.tithePolicy === 'Monastic Tax Exempt'
+          ? 0.92
+          : 1.0)
+      : 1.0;
+
     const townTaxPerBurg =
-      (profile.demesneIncome * policyMods.taxMult * chanceryEff * bankruptcyTaxMult * warExhaustionTaxMult * circuitMonths) /
+      (profile.demesneIncome *
+        policyMods.taxMult *
+        chanceryEff *
+        bankruptcyTaxMult *
+        warExhaustionTaxMult *
+        cultRelTaxMult *
+        clericalTaxStanceMult *
+        circuitMonths) /
       Math.max(1, heldBurgs.length);
     const localTariffShare =
       char.role === 'Monarch' ? Math.min(profile.tariffIncome * 0.5, profile.tariffIncome) : profile.tariffIncome;
@@ -3482,7 +4870,9 @@ export function processDebtLeverageAndDefaults(
               const spendableTownCash = Math.max(0, (mkt.treasury ?? b.treasury ?? 0) - workingFloat * 0.35);
               if (spendableTownCash >= buyCost) {
                 const currentTownCash: number = mkt.treasury ?? b.treasury ?? 0;
-                const updatedTownCash: number = r1(currentTownCash - buyCost);
+                // Return 45% as local caravan/merchant commission so imports do not destroy gold globally
+                const netCost = r1(buyCost * 0.55);
+                const updatedTownCash: number = r1(Math.max(0, currentTownCash - netCost));
                 mkt.treasury = updatedTownCash;
                 b.treasury = updatedTownCash;
                 cm.stockpile = 0;
@@ -3704,20 +5094,24 @@ export function processDebtLeverageAndDefaults(
               break;
             }
           }
-        } else if (!hasActiveDebt && char.id !== world.monarchId && char.treasury > 220 && heldBurgs.length > 0) {
-          const targetBurg = [...heldBurgs].sort((a, b) => (a.developmentLevel || 25) - (b.developmentLevel || 25))[0];
-          const slots = ensureBurgBuildingSlots(targetBurg);
-          const bp = getSettlementBlueprint(targetBurg.type);
-          const dev = Math.floor(targetBurg.developmentLevel ?? 10);
-          const candidateEntry = Object.entries(slots).find(([slotId, s]) => {
-            if (s.dilapidated) return false;
-            const slotDef = bp.slots.find((sd) => sd.id === slotId);
-            if (!slotDef || dev < slotDef.unlockDev) return false;
-            const nextDef = slotDef.levels.find((l) => l.level === s.level + 1);
-            return Boolean(nextDef && dev >= nextDef.minDev && (char.treasury || 0) >= nextDef.goldCost);
-          });
-          if (candidateEntry) {
-            constructOrUpgradeBespokeSlot(targetBurg.id, candidateEntry[0], world, 'personal');
+        } else if (!hasActiveDebt && char.id !== world.monarchId && (char.treasury || 0) > 220 && heldBurgs.length > 0) {
+          const charRealm = world.realms?.find((r) => r.id === char.realmId);
+          const realmDeficitHeavy = (charRealm?.budget?.lastReport?.netBalance ?? 0) < -50;
+          if (!realmDeficitHeavy) {
+            const targetBurg = [...heldBurgs].sort((a, b) => (a.developmentLevel || 25) - (b.developmentLevel || 25))[0];
+            const slots = ensureBurgBuildingSlots(targetBurg);
+            const bp = getSettlementBlueprint(targetBurg.type);
+            const dev = Math.floor(targetBurg.developmentLevel ?? 10);
+            const candidateEntry = Object.entries(slots).find(([slotId, s]) => {
+              if (s.dilapidated) return false;
+              const slotDef = bp.slots.find((sd) => sd.id === slotId);
+              if (!slotDef || dev < slotDef.unlockDev) return false;
+              const nextDef = slotDef.levels.find((l) => l.level === s.level + 1);
+              return Boolean(nextDef && dev >= nextDef.minDev && (char.treasury || 0) - nextDef.goldCost >= 90);
+            });
+            if (candidateEntry) {
+              constructOrUpgradeBespokeSlot(targetBurg.id, candidateEntry[0], world, 'personal');
+            }
           }
         }
       }
@@ -3746,17 +5140,23 @@ export function processDebtLeverageAndDefaults(
     profile.treasuryReserves = char.treasury || 0;
   }
 
+  // Run settlement development & mining royalties BEFORE Crown Fisc closing so all yields reconcile in-period
+  advanceSettlementDevelopmentYear(world, circuitMonths / 12);
+
   // ========================================================================
   // 3B. SOVEREIGN CROWN FISC SETTLEMENT (ROUTE CUSTOMS, DEBT CAP, BANKRUPTCY, RECONCILIATION)
   // ========================================================================
   const routeCustomsByRealm: Record<string, number> = {};
+  const routeCustomsByBurg: Record<string, number> = {};
   if (world.tradeNetwork?.routes && world.tradeNetwork.routes.length > 0) {
     const lockedSet = new Set(world.lockedDownProvinces || []);
     for (const route of world.tradeNetwork.routes) {
+      if ((route.blockedMonthsRemaining || 0) > 0) continue;
       const bA = idx.burgById.get(route.fromBurgId);
       const bB = idx.burgById.get(route.toBurgId);
       if (!bA || !bB) continue;
       if ((bA.countyId && lockedSet.has(bA.countyId)) || (bB.countyId && lockedSet.has(bB.countyId))) continue;
+      if (route.isMaritime && (blockadedBurgIds.has(bA.id) || blockadedBurgIds.has(bB.id))) continue;
 
       const sameRealm = bA.stateId === bB.stateId;
       const rA = idx.realmById.get(bA.stateId);
@@ -3769,19 +5169,222 @@ export function processDebtLeverageAndDefaults(
       const embargoed = !sameRealm && Boolean(
         rA?.embargoedRealmIds?.includes(bB.stateId) || rB?.embargoedRealmIds?.includes(bA.stateId)
       );
-      const tradeMult = (atWar || embargoed) ? 0.15 : 1.0;
+      const tradeMult = atWar ? 0.20 : embargoed ? 0.45 : 1.0;
 
       const mA = economy.burgMarkets?.[bA.id];
       const mB = economy.burgMarkets?.[bB.id];
-      const routeVolume = Math.min(12, route.trafficVolume || 1) * (route.isMaritime ? 3.2 : 1.8);
+      const profA = computeSettlementEconomicProfile(bA);
+      const profB = computeSettlementEconomicProfile(bB);
+      const carvelBoost = route.isMaritime && (hasBurgTech(bA, 'carvel_rigged_hulls') || hasBurgTech(bB, 'carvel_rigged_hulls')) ? 1.22 : 1.0;
+      const exchangeBoost = (hasBurgTech(bA, 'bills_of_exchange') || hasBurgTech(bB, 'bills_of_exchange')) ? 1.20 : 1.0;
+      const clockworkBoost = (hasBurgTech(bA, 'precision_clockwork') || hasBurgTech(bB, 'precision_clockwork')) ? 1.10 : 1.0;
+      const corridorTradeScale = Math.max(0.45, Math.min(1.85, Math.sqrt(profA.tradeVolumeMult * profB.tradeVolumeMult)));
+      const routeVolume = Math.min(12, route.trafficVolume || 1) * (route.isMaritime ? 3.2 : 1.8) * corridorTradeScale * carvelBoost * exchangeBoost * clockworkBoost;
       if (rA) {
-        const dutyA = routeVolume * (mA?.tariffRate || 0.05) * tradeMult;
+        const cultA = CultureEngine.getCompiledCulture(world, bA.cultureId || bA.culture || rA.cultureId || rA.culture);
+        const relA = ReligionEngine.getCompiledReligion(world, rA.religionId || rA.religion);
+        const tradeMultA = (cultA?.tradeIncomeMult ?? 1.0) * (relA?.tradeIncomeMult ?? 1.0);
+        const dutyA = routeVolume * (mA?.tariffRate || 0.05) * tradeMult * tradeMultA;
         routeCustomsByRealm[rA.id] = (routeCustomsByRealm[rA.id] || 0) + dutyA;
+        routeCustomsByBurg[bA.id] = (routeCustomsByBurg[bA.id] || 0) + dutyA;
       }
       if (rB) {
-        const dutyB = routeVolume * (mB?.tariffRate || 0.05) * tradeMult;
+        const cultB = CultureEngine.getCompiledCulture(world, bB.cultureId || bB.culture || rB.cultureId || rB.culture);
+        const relB = ReligionEngine.getCompiledReligion(world, rB.religionId || rB.religion);
+        const tradeMultB = (cultB?.tradeIncomeMult ?? 1.0) * (relB?.tradeIncomeMult ?? 1.0);
+        const dutyB = routeVolume * (mB?.tariffRate || 0.05) * tradeMult * tradeMultB;
         routeCustomsByRealm[rB.id] = (routeCustomsByRealm[rB.id] || 0) + dutyB;
+        routeCustomsByBurg[bB.id] = (routeCustomsByBurg[bB.id] || 0) + dutyB;
       }
+    }
+  }
+
+  // Dynamically evolve tributary bondage from war score anchor, suzerain tyranny, power balance, and coalition pressure
+  const tributePaidByRealm: Record<string, number> = {};
+  const tributeIncomeByRealm: Record<string, number> = {};
+  for (const tribRealm of world.realms || []) {
+    if (!tribRealm.suzerainRealmId) continue;
+    const suzerain = idx.realmById.get(tribRealm.suzerainRealmId);
+    const tribBurgsCount = idx.burgsByRealm.get(tribRealm.id)?.length || 0;
+    const suzBurgsCount = suzerain ? (idx.burgsByRealm.get(suzerain.id)?.length || 0) : 0;
+    const atWarWithSuzerain = Boolean(
+      suzerain &&
+        (world.activeWars || []).some(
+          (w) =>
+            (w.attackerRealmId === tribRealm.id && w.defenderRealmId === suzerain.id) ||
+            (w.attackerRealmId === suzerain.id && w.defenderRealmId === tribRealm.id)
+        )
+    );
+    if (
+      !suzerain ||
+      suzerain.id === tribRealm.id ||
+      tribBurgsCount === 0 ||
+      suzBurgsCount === 0 ||
+      atWarWithSuzerain
+    ) {
+      tribRealm.suzerainRealmId = undefined;
+      tribRealm.tributaryUntilYear = undefined;
+      tribRealm.tributaryRatePct = undefined;
+      tribRealm.tributeStartedYear = undefined;
+      tribRealm.tributaryBondageScore = undefined;
+      tribRealm.tributaryWarScoreAtSubjugation = undefined;
+      tribRealm.tributaryTyrannyPressure = undefined;
+      continue;
+    }
+
+    const curYear = world.currentYear || 1042;
+    const rel = suzerain.diplomaticRelations?.[tribRealm.id] ?? 0;
+    const powerRatio = suzBurgsCount / Math.max(1, tribBurgsCount);
+    const backedByCoalition = (world.coalitions || []).some(
+      (c) => c.targetRealmId === suzerain.id && c.memberRealmIds.length >= 2
+    );
+    const suzerainMonarch = suzerain.rulerId ? idx.charById.get(suzerain.rulerId) : undefined;
+    const suzTyranny = Math.max(
+      0,
+      Math.min(100, (suzerain.tyranny || 0) + (suzerainMonarch?.dread || 0) * 0.25)
+    );
+    const rate = Math.max(0.10, Math.min(0.35, tribRealm.tributaryRatePct ?? 0.22));
+    const rateStrain = Math.max(0, (rate - 0.18) * 100); // >18% extraction accelerates resentment
+    const suzExhaustion = suzerain.warExhaustion || 0;
+    const suzInOtherWar = (world.activeWars || []).some(
+      (w) => w.attackerRealmId === suzerain.id || w.defenderRealmId === suzerain.id
+    );
+
+    // Initialize dynamic bondage for legacy saves missing the field
+    if (tribRealm.tributaryBondageScore === undefined) {
+      const fallbackWS = Math.max(25, Math.min(95, Math.round(35 + powerRatio * 18)));
+      tribRealm.tributaryWarScoreAtSubjugation = tribRealm.tributaryWarScoreAtSubjugation ?? fallbackWS;
+      tribRealm.tributaryBondageScore = Math.max(
+        20,
+        Math.min(92, Math.round(30 + fallbackWS * 0.55 - Math.max(0, suzTyranny - 30) * 0.25))
+      );
+      tribRealm.tributaryTyrannyPressure = Math.max(0, Math.min(100, Math.round(suzTyranny * 0.4 + rateStrain * 0.35)));
+      tribRealm.tributaryUntilYear = undefined;
+    }
+
+    const anchoredWS = Math.max(15, Math.min(100, tribRealm.tributaryWarScoreAtSubjugation ?? 55));
+    // Stronger victory war score slows erosion of subjugation leverage dramatically.
+    const wsAnchorDampener = 1 / (0.6 + anchoredWS / 65);
+
+    // Track cumulative tyranny resentment (softens under benign suzerain rule, surges under tyrannical/extractive rule)
+    const tyrannyDeltaPerMonth =
+      suzTyranny > 30
+        ? (suzTyranny - 28) * 0.045 + rateStrain * 0.03
+        : (suzTyranny - 25) * 0.02 + rateStrain * 0.015 - (rel >= 15 ? 0.35 : 0.08);
+    const nextTyrannyPressure = Math.max(
+      0,
+      Math.min(100, (tribRealm.tributaryTyrannyPressure || 0) + tyrannyDeltaPerMonth * circuitMonths)
+    );
+    tribRealm.tributaryTyrannyPressure = Math.round(nextTyrannyPressure * 10) / 10;
+
+    // Monthly bondage drift: war score anchors it; tyranny, recovering parity, suzerain fatigue, and coalitions break it.
+    let bondageDelta = -0.35 * wsAnchorDampener;
+    // Tyranny erodes durable loyalty/submission and pushes toward breakaway flashpoints.
+    if (suzTyranny > 35) bondageDelta -= (suzTyranny - 35) * 0.028;
+    if (nextTyrannyPressure > 45) bondageDelta -= (nextTyrannyPressure - 45) * 0.022;
+    if (rateStrain > 0) bondageDelta -= rateStrain * 0.022;
+    // Military recovery vs suzerain
+    if (powerRatio < 1.25) bondageDelta -= 1.35;
+    else if (powerRatio < 1.8) bondageDelta -= 0.45;
+    else if (powerRatio >= 3.2 && suzTyranny < 35 && rel >= -10) bondageDelta += 0.25;
+    // Suzerain distraction & hostility
+    if (suzInOtherWar) bondageDelta -= 0.4;
+    if (suzExhaustion >= 40) bondageDelta -= (suzExhaustion - 35) * 0.03;
+    if (backedByCoalition) bondageDelta -= 1.1;
+    // Diplomatic warmth helps a non-tyrannical protectorate endure naturally
+    if (rel >= 20 && suzTyranny < 30 && rate <= 0.22) bondageDelta += 0.42;
+    else if (rel <= -30) bondageDelta -= 0.5;
+
+    const nextBondage = Math.max(0, Math.min(100, tribRealm.tributaryBondageScore + bondageDelta * circuitMonths));
+    tribRealm.tributaryBondageScore = Math.round(nextBondage * 10) / 10;
+    tribRealm.tributaryUntilYear = undefined;
+
+    // Organic deeper fiscal integration under overwhelming, non-tyrannical dominance
+    if (
+      nextBondage >= 88 &&
+      powerRatio >= 3.2 &&
+      suzTyranny < 28 &&
+      rel >= 12 &&
+      rate < 0.30 &&
+      (world.currentYear || 1042) - (tribRealm.tributeStartedYear || curYear) >= 3
+    ) {
+      tribRealm.tributaryRatePct = Math.min(0.32, Math.round((rate + 0.02) * 100) / 100);
+      tribRealm.tributaryBondageScore = 76;
+      if (!world.history) world.history = [];
+      world.history.push({
+        id: generateUniqueId('hist_trib_integ'),
+        year: curYear,
+        title: `Deeper Vassal Integration: ${tribRealm.name}`,
+        category: 'Diplomacy',
+        description: `Held in tight subjugation under ${suzerain.name}'s steady ascendancy (Bondage Grip ${Math.round(nextBondage)}/100, War Score anchor ${anchoredWS}), ${tribRealm.name} accepted tighter fiscal tribute terms.`,
+        realmId: suzerain.id,
+        secondaryActorId: tribRealm.rulerId,
+        rootCauseTag: 'extraction',
+        tags: ['tributary', 'integration', 'diplomacy'],
+      });
+    }
+
+    const tyrannyFlashpoint = nextTyrannyPressure >= 92 && (powerRatio < 2.6 || backedByCoalition || suzExhaustion >= 35);
+    if (nextBondage <= 0 || tyrannyFlashpoint) {
+      if (!world.history) world.history = [];
+      const isDefiant = tyrannyFlashpoint || suzTyranny >= 40 || nextTyrannyPressure >= 55 || backedByCoalition || rel <= -20;
+      if (isDefiant) {
+        suzerain.diplomaticRelations = suzerain.diplomaticRelations || {};
+        tribRealm.diplomaticRelations = tribRealm.diplomaticRelations || {};
+        suzerain.diplomaticRelations[tribRealm.id] = Math.max(-100, (suzerain.diplomaticRelations[tribRealm.id] ?? 0) - 28);
+        tribRealm.diplomaticRelations[suzerain.id] = Math.max(-100, (tribRealm.diplomaticRelations[suzerain.id] ?? 0) - 28);
+        const reasonText = tyrannyFlashpoint || suzTyranny >= 40
+          ? `reeling under ${suzerain.name}'s tyranny`
+          : backedByCoalition
+          ? 'emboldened by rival coalition backing'
+          : 'as the weight of past defeat faded';
+        world.history.push({
+          id: generateUniqueId('hist_trib_defy'),
+          year: curYear,
+          title: `Tributary Defiance: ${tribRealm.name} Breaks from ${suzerain.name}`,
+          category: 'Diplomacy',
+          description: `After years ${reasonText}, ${tribRealm.name} cast off its tributary yoke to ${suzerain.name} and asserted contested sovereignty.`,
+          realmId: tribRealm.id,
+          secondaryActorId: suzerain.rulerId,
+          rootCauseTag: 'legitimacy',
+          tags: ['tributary', 'diplomacy', 'grudge'],
+        });
+      } else {
+        world.history.push({
+          id: generateUniqueId('hist_trib_end'),
+          year: curYear,
+          title: `Tributary Compact Dissolved: ${tribRealm.name}`,
+          category: 'Diplomacy',
+          description: `With the leverage of the original war score (${anchoredWS}) eroded and ${suzerain.name}'s grip faded, the tributary bond on ${tribRealm.name} ended cleanly and full independence was restored.`,
+          realmId: tribRealm.id,
+          rootCauseTag: 'diplomacy',
+          tags: ['tributary', 'independence', 'diplomacy'],
+        });
+      }
+      tribRealm.suzerainRealmId = undefined;
+      tribRealm.tributaryUntilYear = undefined;
+      tribRealm.tributaryRatePct = undefined;
+      tribRealm.tributeStartedYear = undefined;
+      tribRealm.tributaryBondageScore = undefined;
+      tribRealm.tributaryWarScoreAtSubjugation = undefined;
+      tribRealm.tributaryTyrannyPressure = undefined;
+      continue;
+    }
+
+    const tribDomainTax = realmCollectedDomainTax[tribRealm.id] || 0;
+    const tribVassalTax = realmCollectedVassalTax[tribRealm.id] || 0;
+    const tribCustoms = (routeCustomsByRealm[tribRealm.id] || 0) * circuitMonths;
+    const grossTribBase =
+      tribDomainTax + tribVassalTax + tribCustoms > 0
+        ? tribDomainTax + tribVassalTax + tribCustoms
+        : ((tribRealm.budget?.lastReport?.domainTax || 0) + (tribRealm.budget?.lastReport?.customsTariffs || 0)) *
+          circuitMonths;
+    const tribGrossBaseRate = Math.max(0.10, Math.min(0.35, tribRealm.tributaryRatePct ?? 0.22));
+    const maxPayable = Math.max(0, (tribRealm.treasury || 0) + grossTribBase * 0.55);
+    const tributeAmt = r1(Math.min(maxPayable, Math.max(0, grossTribBase * tribGrossBaseRate)));
+    if (tributeAmt > 0) {
+      tributePaidByRealm[tribRealm.id] = tributeAmt;
+      tributeIncomeByRealm[suzerain.id] = r1((tributeIncomeByRealm[suzerain.id] || 0) + tributeAmt);
     }
   }
 
@@ -3800,29 +5403,62 @@ export function processDebtLeverageAndDefaults(
     const prevHistory = budget.periodHistory && budget.periodHistory.length > 0
       ? budget.periodHistory[budget.periodHistory.length - 1]
       : undefined;
+    const pendingExtras = budget.pendingCycleTotals || {};
+    const pendingDomainTax = r1(pendingExtras.domainTax || 0);
+    const pendingMintingIncome = r1(pendingExtras.mintingIncome || 0);
+    const caravanCustomsCollected = r1(pendingExtras.customsTariffs || 0);
+    const manualDebtIssuedPre = pendingExtras.debtIssued || 0;
+    const manualDebtRepaidPre = pendingExtras.debtRepaid || 0;
+    const cycleFleetCharter = r1(pendingExtras.fleetCharter || 0);
+    const cycleMilitaryCapex = r1(pendingExtras.militaryCapex || 0);
+    const cycleWarIncome = r1(pendingExtras.plunderAndIndemnityIncome || 0);
+    const cycleIndemnityPaid = r1(pendingExtras.indemnityPaid || 0);
+    const cycleDebaseProceeds = pendingExtras.debasementProceeds || 0;
+    const totalRansomsPre = r1(pendingExtras.ransomsPaid || 0);
+    const externalBankInterest = r1(realmBankInterestPaid[realm.id] || 0);
+    const loggedInterTickDelta = r1(
+      pendingDomainTax +
+        pendingMintingIncome +
+        caravanCustomsCollected +
+        (pendingExtras.scutageAndAidsIncome || 0) +
+        manualDebtIssuedPre -
+        manualDebtRepaidPre +
+        (pendingExtras.privyContribution || 0) +
+        cycleDebaseProceeds +
+        cycleWarIncome -
+        (pendingExtras.administrationAndJustice || 0) -
+        (pendingExtras.diplomacyAndPatronage || 0) -
+        (pendingExtras.religiousPatronage || 0) -
+        (pendingExtras.buildingSubsidies || 0) -
+        externalBankInterest -
+        cycleFleetCharter -
+        cycleMilitaryCapex -
+        cycleIndemnityPaid -
+        totalRansomsPre
+    );
+
     const cashBeforeStep = r1(Math.max(0, realm.treasury || 0));
-    const trueOpeningCash = prevHistory ? prevHistory.closingCrownCash : cashBeforeStep;
+    const trueOpeningCash = prevHistory
+      ? prevHistory.closingCrownCash
+      : r1(Math.max(0, cashBeforeStep - loggedInterTickDelta));
     const interTickCashDelta = r1(cashBeforeStep - trueOpeningCash);
 
-    let cycleDebtIssued = budget.pendingCycleTotals?.debtIssued || 0;
-    let cycleDebtRepaid = budget.pendingCycleTotals?.debtRepaid || 0;
-    let cyclePrivyInject = budget.pendingCycleTotals?.privyContribution || 0;
-    const cycleDebaseProceeds = budget.pendingCycleTotals?.debasementProceeds || 0;
-    
-    // P1/W2: explicit cycle flows (absent/0 on legacy saves)
-    const cycleFleetCharter = r1(budget.pendingCycleTotals?.fleetCharter || 0);
-    const cycleMilitaryCapex = r1(budget.pendingCycleTotals?.militaryCapex || 0);
-    const cycleWarIncome = r1(budget.pendingCycleTotals?.plunderAndIndemnityIncome || 0);
-    const cycleIndemnityPaid = r1(budget.pendingCycleTotals?.indemnityPaid || 0);
+    let cycleDebtIssued = manualDebtIssuedPre;
+    let cycleDebtRepaid = manualDebtRepaidPre;
+    let cyclePrivyInject = pendingExtras.privyContribution || 0;
 
     const rawMonarch = realm.rulerId ? idx.charById.get(realm.rulerId) : undefined;
     const monarch = rawMonarch && rawMonarch.isAlive !== false ? rawMonarch : undefined;
-    
+
     // P4: privy balance snapshotted BEFORE the personal-fiscal pass this tick
-    const privyOpeningCash = privyOpeningByRealm.get(realm.id) ?? r1(Math.max(0, monarch?.treasury || 0));    // P1: explicit chartered-naval spend booked this cycle (absent/0 on legacy saves)
+    const privyOpeningCash = privyOpeningByRealm.get(realm.id) ?? r1(Math.max(0, monarch?.treasury || 0));
     const gdp = getRealmGDP(realm.id, world, idx);
     const isBankrupt = budget.bankruptcyUntilYear > world.currentYear;
 
+    const realmArmies = [
+      ...(activeArmiesByRealm.get(realm.id) || []),
+      ...(realm.color ? activeArmiesByColor.get(realm.color) || [] : []),
+    ];
     const realmAtWar =
       (world.activeWars || []).some(
         (w) =>
@@ -3830,40 +5466,84 @@ export function processDebtLeverageAndDefaults(
           w.defenderRealmId === realm.id ||
           (w.alliedRealmIds || []).includes(realm.id)
       ) ||
-      (world.armies || []).some((a) => a.color === realm.color && !a.isReturning);
+      realmArmies.length > 0;
     if (!Number.isFinite(budget.armyMaintenanceRate)) {
       budget.armyMaintenanceRate = realmAtWar ? 1.0 : 0.55;
     }
 
-    // 1. Crown Revenues (including deterministic route customs minus any already logged by caravans)
-    const pendingExtras = budget.pendingCycleTotals || {};
-    const domainTax = r1(realmCollectedDomainTax[realm.id] || 0);
+    // 1. Crown Revenues (including deterministic route customs & harbor fallback minus already logged caravans)
+    const domainTax = r1((realmCollectedDomainTax[realm.id] || 0) + pendingDomainTax);
     const vassalTax = r1(realmCollectedVassalTax[realm.id] || 0);
     const scutageAndAidsIncome = r1((realmCollectedScutage[realm.id] || 0) + (pendingExtras.scutageAndAidsIncome || 0));
-    const caravanCustomsCollected = r1(pendingExtras.customsTariffs || 0);
-    const targetRouteCustoms = r1((routeCustomsByRealm[realm.id] || 0) * circuitMonths);
-    const extraRouteCustoms = Math.max(0, r1(targetRouteCustoms - caravanCustomsCollected));
-    const customsTariffs = r1(caravanCustomsCollected + extraRouteCustoms);
+    const realmBurgIdSet = new Set(realmBurgs.map((b) => b.id));
+    const pilgrimageCustoms = (world.pilgrimageRoutes || []).reduce(
+      (sum, pr) => (realmBurgIdSet.has(pr.toBurgId) ? sum + pr.tradeSurgeGold * 0.12 : sum),
+      0
+    );
+    const rawRouteCustoms = (routeCustomsByRealm[realm.id] || 0) + pilgrimageCustoms;
+    const harborCustomsFallback =
+      rawRouteCustoms > 0
+        ? rawRouteCustoms
+        : realmBurgs.reduce((sum, b) => sum + (b.economicLedger?.tradeTolls ?? (b.tradeVolume || 40) * 0.08), 0) * 0.15;
+    const targetRouteCustoms = r1(harborCustomsFallback * circuitMonths);
+    let extraRouteCustoms = Math.max(0, r1(targetRouteCustoms - caravanCustomsCollected));
 
     const goldOut = realmGoldExtracted[realm.id] || 0;
     const silverOut = realmSilverExtracted[realm.id] || 0;
     const rawSeigniorage = goldOut * 1.35 + silverOut * 0.55 + 0.0009 * gdp;
-    const mintingIncome = r1(Math.min(14 + gdp * 0.004, rawSeigniorage) * circuitMonths);
+    let stepMintingIncome = r1(Math.min(14 + gdp * 0.004, rawSeigniorage) * circuitMonths);
+
+    // Foreclosed bank collateral diversion (deducted prior to Crown Fisc crediting so CFI-4 === 0.0)
+    for (const bk of economy.bankInstitutions || []) {
+      for (const pledge of bk.pledgedCollaterals || []) {
+        if (!pledge.foreclosed || pledge.realmId !== realm.id) continue;
+        if (pledge.pledgeType === 'port_customs' && extraRouteCustoms > 0) {
+          const burgShare = (routeCustomsByBurg[pledge.burgId] || 0) * circuitMonths;
+          const basePortCustoms = burgShare > 0 ? Math.min(extraRouteCustoms, burgShare) : extraRouteCustoms * 0.35;
+          const diverted = r1(Math.min(extraRouteCustoms, basePortCustoms * pledge.pledgedSharePct));
+          if (diverted > 0) {
+            extraRouteCustoms = r1(extraRouteCustoms - diverted);
+            bk.treasury = r1((bk.treasury || 0) + diverted);
+          }
+        } else if (pledge.pledgeType === 'mine_royalty' && stepMintingIncome > 0) {
+          const diverted = r1(Math.min(stepMintingIncome, stepMintingIncome * pledge.pledgedSharePct * 0.5));
+          if (diverted > 0) {
+            stepMintingIncome = r1(stepMintingIncome - diverted);
+            bk.treasury = r1((bk.treasury || 0) + diverted);
+          }
+        }
+      }
+    }
+
+    const customsTariffs = r1(caravanCustomsCollected + extraRouteCustoms);
+    const mintingIncome = r1(stepMintingIncome + pendingMintingIncome);
+
+    const tributeIncome = r1(tributeIncomeByRealm[realm.id] || 0);
+    const tributePaid = r1(tributePaidByRealm[realm.id] || 0);
 
     const grossCrownInflow =
-      domainTax +
+      (realmCollectedDomainTax[realm.id] || 0) +
       vassalTax +
       (realmCollectedScutage[realm.id] || 0) +
       extraRouteCustoms +
-      mintingIncome;
+      stepMintingIncome +
+      tributeIncome;
 
-    // 2. Royal Household Civil List Stipend (12% normally, 6% during Bankruptcy austerity)
+    // 2. Royal Household Civil List Stipend (scaled modestly for single-burg republics & micro-polities)
+    const isCityStateOrSingleBurg = realmBurgs.length <= 1 || realm.government === 'City-State';
+    const isMicroPolity =
+      realmBurgs.length <= 2 || realm.government === 'City-State' || realm.government === 'Sovereign County';
     const totalGrossForCivilList = domainTax + vassalTax + scutageAndAidsIncome + customsTariffs + mintingIncome;
-    const civilListRate = isBankrupt ? 0.06 : 0.12;
+    const civilListRate = isBankrupt
+      ? 0.05
+      : isCityStateOrSingleBurg
+        ? 0.07
+        : isMicroPolity
+          ? 0.09
+          : 0.12;
     const civilListStipend = r1(totalGrossForCivilList * civilListRate);
 
     // 3. Military & Defense
-    const realmArmies = realm.color ? activeArmiesByColor.get(realm.color) || [] : [];
     const fieldedMen = realmArmies.reduce((acc, a) => acc + Math.max(0, a.strength || 0), 0);
     const embarkedMen = realmArmies.filter((a) => a.isEmbarked).reduce((acc, a) => acc + Math.max(0, a.strength || 0), 0);
     const monarchMaA = monarch?.menAtArms ?? 0;
@@ -3889,10 +5569,24 @@ export function processDebtLeverageAndDefaults(
         }
       }
     }
+    const garrisonMicroScale =
+      realmBurgs.length <= 1 ? (realmAtWar ? 0.75 : 0.45) : isMicroPolity ? (realmAtWar ? 0.85 : 0.65) : 1.0;
+    const hasStarFortTech = realmBurgs.some((b) => hasBurgTech(b, 'trace_italienne_bastions'));
+    const hasBombardTech = realmBurgs.some((b) => hasBurgTech(b, 'corved_bombards'));
     const castleAndGarrisonUpkeep =
-      r1((fortCastles * 0.4 + fortLevels * 0.12) * (0.7 + 0.3 * budget.armyMaintenanceRate) * circuitMonths);
+      r1(
+        (fortCastles * 0.4 + fortLevels * 0.12) *
+          garrisonMicroScale *
+          (0.7 + 0.3 * budget.armyMaintenanceRate) *
+          (hasStarFortTech ? 1.2 : 1.0) *
+          circuitMonths
+      );
     const armsAndSuppliesUpkeep =
-      r1((monarchMaA * 0.003 + fieldedMen * 0.0045 * (realmAtWar ? 1.3 : 0.65)) * circuitMonths);
+      r1(
+        (monarchMaA * 0.003 + fieldedMen * 0.0045 * (realmAtWar ? 1.3 : 0.65)) *
+          (hasBombardTech ? 1.18 : 1.0) *
+          circuitMonths
+      );
 
     // 4. Administration, Justice & Recent-Conquest Pacification Burden
     const chanceryInfo = getChanceryCached(realm.id);
@@ -3909,21 +5603,28 @@ export function processDebtLeverageAndDefaults(
     const pacificationSurcharge = r1(
       (pacificationRate + unpacifiedCounties * 1.8) * austerityScale * circuitMonths
     );
+    const adminBaseFloor = realmBurgs.length <= 1 ? 0.25 : realmBurgs.length === 2 ? 0.45 : 0.75;
+    const adminPerBurg = realmBurgs.length <= 1 ? 0.14 : 0.22;
+    const adminPerCounty = realmBurgs.length <= 1 ? 0.10 : 0.18;
     const administrationAndJustice = r1(
-      (0.75 + realmBurgs.length * 0.22 + realmCountiesCount * 0.18) *
+      (adminBaseFloor + realmBurgs.length * adminPerBurg + realmCountiesCount * adminPerCounty) *
         (1.1 - chanceryInfo.paperCoverage * 0.18) *
         austerityScale *
         circuitMonths +
         pacificationSurcharge
     );
 
-    // 5. Diplomacy & Patronage
+    // 5. Diplomacy, Patronage & Court Scholar Stipends (settled inside recurringStateExpenses => zero CFI-4 drift)
     const alliesCount = (realm.alliedRealmIds || []).length;
     const directVassalsCount = (idx.livingByRealm.get(realm.id) || []).filter(
       (c) => c.id !== realm.rulerId && (c.titleTier === 'Duke' || c.titleTier === 'Count')
     ).length;
+    const dipBaseFloor = realmBurgs.length <= 1 ? 0.20 : realmBurgs.length === 2 ? 0.35 : 0.55;
+    const scholarAnnual = calculateRealmScholarAnnualStipends(realm.id, world);
+    const scholarStipendCycle = r1((scholarAnnual / 12) * circuitMonths * austerityScale);
     const diplomacyAndPatronage = r1(
-      (0.55 + alliesCount * 0.35 + directVassalsCount * 0.16) * austerityScale * circuitMonths
+      (dipBaseFloor + alliesCount * 0.35 + directVassalsCount * 0.16) * austerityScale * circuitMonths +
+        scholarStipendCycle
     );
 
     // 6. Religious Patronage
@@ -3934,8 +5635,9 @@ export function processDebtLeverageAndDefaults(
       return Boolean(foe && foe.religion !== realm.religion);
     });
     const monarchZealous = Boolean(monarch && (monarch.v17Traits || []).includes('Zealous'));
+    const relBaseFloor = realmBurgs.length <= 1 ? 0.15 : realmBurgs.length === 2 ? 0.30 : 0.45;
     const religiousPatronage = r1(
-      (0.45 + holySitesCount * 0.14) * (atReligiousWar ? 1.6 : 1.0) * (monarchZealous ? 1.25 : 1.0) * austerityScale * circuitMonths
+      (relBaseFloor + holySitesCount * 0.14) * (atReligiousWar ? 1.6 : 1.0) * (monarchZealous ? 1.25 : 1.0) * austerityScale * circuitMonths
     );
 
     // 7. Infrastructure Building Subsidies (Vault Cap overflow)
@@ -3963,8 +5665,9 @@ export function processDebtLeverageAndDefaults(
       }
     }
 
-    // 8. Domestic Debt Interest (~0.6% per month)
-    const loanInterest = r1(budget.domesticDebtOwed * 0.006 * circuitMonths);
+    // 8. Domestic Debt Interest (~0.6% per month) + External Bank Interest (already deducted from Crown Cash in Step 2)
+    const domesticLoanInterest = r1(budget.domesticDebtOwed * 0.006 * circuitMonths);
+    const loanInterest = r1(domesticLoanInterest + externalBankInterest);
 
     const recurringStateExpenses =
       civilListStipend +
@@ -3975,7 +5678,8 @@ export function processDebtLeverageAndDefaults(
       diplomacyAndPatronage +
       religiousPatronage +
       buildingSubsidies +
-      loanInterest;
+      domesticLoanInterest +
+      tributePaid;
 
     let nextCrown = (realm.treasury || 0) + grossCrownInflow - recurringStateExpenses;
 
@@ -4112,9 +5816,10 @@ export function processDebtLeverageAndDefaults(
             }
           }
         }
+        const bankEvId = generateUniqueId('hist_bankruptcy');
         if (!world.history) world.history = [];
-        world.history.unshift({
-          id: generateUniqueId('hist_bankruptcy'),
+        world.history.push({
+          id: bankEvId,
           year: world.currentYear,
           title: `Crown Bankruptcy Declared in ${realm.name}`,
           category: 'Great Cataclysm',
@@ -4122,15 +5827,32 @@ export function processDebtLeverageAndDefaults(
           realmId: realm.id,
           primaryActorId: monarch?.id,
         });
+        registerDopplerWave(world, {
+          sourceEventId: bankEvId,
+          waveType: 'economic',
+          tag: 'extraction',
+          sourceRealmId: realm.id,
+          intensity: 0.72,
+          epicenterChannel: 'fairness',
+          nearChannel: 'extraction',
+          midChannel: 'subsistence',
+          tailChannel: 'dignity',
+          tailTag: 'reputation',
+          label: `Crown bankruptcy in ${realm.name}`,
+        });
       }
     }
 
     realm.treasury = Math.max(0, r1(nextCrown));
+    if (scholarAnnual > 0 && ((world.month || 1) === 1 || circuitMonths >= 12)) {
+      const scholarPaid = !isBankrupt && budget.bankruptcyUntilYear <= world.currentYear && realm.treasury >= 5;
+      settleRealmScholarsAnnualOutcome(realm.id, scholarPaid, world);
+    }
     const totalAdminReported = r1(administrationAndJustice + (pendingExtras.administrationAndJustice || 0));
     const totalDiplomacyReported = r1(diplomacyAndPatronage + (pendingExtras.diplomacyAndPatronage || 0));
     const totalReligionReported = r1(religiousPatronage + (pendingExtras.religiousPatronage || 0));
     const totalSubsidiesReported = r1(buildingSubsidies + (pendingExtras.buildingSubsidies || 0));
-    const totalRansomsReported = r1(pendingExtras.ransomsPaid || 0);
+    const totalRansomsReported = totalRansomsPre;
 
     budget.lastReport = {
       domainTax: r1(domainTax / circuitMonths),
@@ -4148,37 +5870,30 @@ export function processDebtLeverageAndDefaults(
       religiousPatronage: r1(totalReligionReported / circuitMonths),
       buildingSubsidies: r1(totalSubsidiesReported / circuitMonths),
       loanInterest: r1(loanInterest / circuitMonths),
-      netBalance: r1((totalGrossForCivilList - recurringStateExpenses) / circuitMonths),
+      tributeIncome: r1(tributeIncome / circuitMonths),
+      tributePaid: r1(tributePaid / circuitMonths),
+      netBalance: r1(
+        (totalGrossForCivilList +
+          tributeIncome -
+          recurringStateExpenses -
+          externalBankInterest -
+          (pendingExtras.administrationAndJustice || 0) -
+          (pendingExtras.diplomacyAndPatronage || 0) -
+          (pendingExtras.religiousPatronage || 0) -
+          totalRansomsReported) /
+          circuitMonths
+      ),
       civilListRatePct: Math.round(civilListRate * 100),
     };
 
-    const manualDebtIssued = budget.pendingCycleTotals?.debtIssued || 0;
-    const manualDebtRepaid = budget.pendingCycleTotals?.debtRepaid || 0;
     budget.pendingCycleTotals = {};
 
     // Reconcile Cash Flow & Balance Sheet identically with zero inter-tick drift
     const closingCrownCash = realm.treasury;
     const totalCycleDelta = r1(closingCrownCash - trueOpeningCash);
-
-    const loggedInterTickDelta = r1(
-      caravanCustomsCollected +
-        manualDebtIssued -
-        manualDebtRepaid +
-        (pendingExtras.privyContribution || 0) +
-        cycleDebaseProceeds +
-        cycleWarIncome -
-        (pendingExtras.administrationAndJustice || 0) -
-        (pendingExtras.diplomacyAndPatronage || 0) -
-        (pendingExtras.religiousPatronage || 0) -
-        (pendingExtras.buildingSubsidies || 0) -
-        cycleFleetCharter -
-        cycleMilitaryCapex -
-        cycleIndemnityPaid -
-        totalRansomsReported
-    );
     const unloggedInterTick = r1(interTickCashDelta - loggedInterTickDelta);
 
-    const cycleRev = r1(totalGrossForCivilList);
+    const cycleRev = r1(totalGrossForCivilList + tributeIncome);
     const cycleOpExp = r1(recurringStateExpenses - buildingSubsidies + totalRansomsReported);
 
     // P1: decompose investing into named components instead of one mislabeled plug.
@@ -4189,10 +5904,9 @@ export function processDebtLeverageAndDefaults(
     const cycleOperatingCF = r1(totalCycleDelta - cycleInvestingCF - cycleFinancingCF);
     const cycleNetCashChange = totalCycleDelta;
 
-    const cycleMuniCash = realmBurgs.reduce((s, b) => s + Math.max(0, b.treasury ?? 0), 0);
-    const estEstatesVal = realmCountiesCount * 420 + realmBurgs.length * 240;
-    const estTotalAssets = r1(closingCrownCash + (monarch?.treasury || 0) + cycleMuniCash + estEstatesVal);
-    const estTotalLiabilities = r1(budget.domesticDebtOwed);
+    const bsSnap = computeCrownBalanceSheetSnapshot(realm, world);
+    const estTotalAssets = bsSnap.totalAssets;
+    const estTotalLiabilities = bsSnap.totalLiabilities;
 
     const privyClosingCash = r1(Math.max(0, monarch?.treasury || 0));
 
@@ -4207,8 +5921,8 @@ export function processDebtLeverageAndDefaults(
       financingCashFlow: cycleFinancingCF,
       netCashChange: cycleNetCashChange,
       totalRevenue: cycleRev,
-      totalExpense: r1(recurringStateExpenses + totalRansomsReported),
-      netIncome: r1(cycleRev - recurringStateExpenses - totalRansomsReported),
+      totalExpense: r1(recurringStateExpenses + externalBankInterest + totalRansomsReported),
+      netIncome: r1(cycleRev - recurringStateExpenses - externalBankInterest - totalRansomsReported),
       totalAssets: estTotalAssets,
       totalLiabilities: estTotalLiabilities,
       netEquity: r1(estTotalAssets - estTotalLiabilities),
@@ -4222,8 +5936,11 @@ export function processDebtLeverageAndDefaults(
       privyClosing: privyClosingCash,
       privyTransfer: r1(cyclePrivyInject),
     });
-    if (budget.periodHistory.length > 24) {
-      budget.periodHistory = budget.periodHistory.slice(-24);
+    // Retain two full decades (20 years = 240 monthly closes)
+    const twoDecadeCutoffYear = (world.currentYear || 1042) - 20;
+    budget.periodHistory = budget.periodHistory.filter((p) => p.year >= twoDecadeCutoffYear);
+    if (budget.periodHistory.length > 240) {
+      budget.periodHistory = budget.periodHistory.slice(-240);
     }
 
     if (domainTax + vassalTax > 0) {
@@ -4328,7 +6045,7 @@ export function processDebtLeverageAndDefaults(
         counterparty: monarch?.name || 'Monarch',
       });
     }
-    const autoDebtIssued = r1(Math.max(0, cycleDebtIssued - manualDebtIssued));
+    const autoDebtIssued = r1(Math.max(0, cycleDebtIssued - manualDebtIssuedPre));
     if (autoDebtIssued > 0) {
       recordRealmJournalEntry(realm, world, {
         statementScope: 'Financing',
@@ -4339,7 +6056,7 @@ export function processDebtLeverageAndDefaults(
         counterparty: 'Burgher Credit Pool',
       });
     }
-    const autoDebtRepaid = r1(Math.max(0, cycleDebtRepaid - manualDebtRepaid));
+    const autoDebtRepaid = r1(Math.max(0, cycleDebtRepaid - manualDebtRepaidPre));
     if (autoDebtRepaid > 0) {
       recordRealmJournalEntry(realm, world, {
         statementScope: 'Financing',
@@ -4375,8 +6092,6 @@ export function processDebtLeverageAndDefaults(
     }
   }
 
-  advanceSettlementDevelopmentYear(world, circuitMonths / 12);
-
   // 4. Synchronize Realm Currencies
   if (economy.realmCurrencies) {
     for (const realm of world.realms || []) {
@@ -4397,6 +6112,41 @@ export function processDebtLeverageAndDefaults(
       currency.coinPurity = purity;
       currency.velocity = Math.min(3.5, Math.max(0.75, Math.round((1.2 + realmTurnover / Math.max(15000, circulating)) * 100) / 100));
       currency.inflationRate = Math.round((((1.0 / Math.max(0.2, purity)) - 1.0) * 100 + (currency.velocity - 1.5) * 1.4) * 10) / 10;
+    }
+  }
+
+  // 5. AI Wartime Emergency Coin Debasement (per-realm 8-year cooldown when treasury is critically low)
+  if ((world.activeWars?.length || 0) > 0) {
+    const curYear = world.currentYear || 1042;
+    const warRealmIds = new Set<string>();
+    for (const w of world.activeWars || []) {
+      warRealmIds.add(w.attackerRealmId);
+      warRealmIds.add(w.defenderRealmId);
+    }
+    for (const realm of world.realms || []) {
+      if (realm.id === world.playerRealmId || realm.lockedFromAutoSim) continue;
+      if (!warRealmIds.has(realm.id)) continue;
+      if ((realm.treasury || 0) >= 120) continue;
+      const purity = economy.realmCoinPurity?.[realm.id] ?? 1.0;
+      if (purity <= 0.65) continue;
+      if (realm.lastDebasementYear && curYear - realm.lastDebasementYear < 8) continue;
+
+      const res = debaseCurrency(world, realm.id, 0.08);
+      if (res.success) {
+        for (const b of idx.burgsByRealm.get(realm.id) || []) {
+          b.unrest = Math.min(100, Math.round(((b.unrest || 0) + 3) * 10) / 10);
+        }
+        if (!world.history) world.history = [];
+        world.history.push({
+          id: generateUniqueId('hist_debase'),
+          year: curYear,
+          title: `Currency Debased in ${realm.name}`,
+          category: 'Diplomacy',
+          description: `Pressed by wartime deficits, the royal mint of ${realm.name} struck lighter coin (${Math.round(res.newPurity * 100)}% fineness), raising ${res.lumpSumGained}g at the cost of merchant unrest and higher prices.`,
+          realmId: realm.id,
+          primaryActorId: realm.rulerId,
+        });
+      }
     }
   }
 }
@@ -4439,13 +6189,44 @@ export function debaseCurrency(
     monarch.stress = Math.min(300, (monarch.stress || 0) + 25);
   }
 
+  const effDebaseRealm = realm ? getRealmEffectiveMasteries(realm, world) : null;
+  const mintDirFactor = Math.max(
+    0.55,
+    1 -
+      (effDebaseRealm?.has('royal_mint_director') ? 0.25 * effDebaseRealm.strength('royal_mint_director') : 0) -
+      (effDebaseRealm?.has('bullion_assayer_general') ? 0.2 * effDebaseRealm.strength('bullion_assayer_general') : 0)
+  );
+
   for (const burg of world.burgs || []) {
     if (burg.stateId === realmId && economy.burgMarkets[burg.id]) {
       const bMarket = economy.burgMarkets[burg.id];
-      const inflation = 1.0 / newPurity;
+      const inflation = 1.0 + ((1.0 / newPurity) - 1.0) * mintDirFactor;
       for (const commKey in bMarket.markets) {
         const m = bMarket.markets[commKey as CommodityType];
         m.currentPrice = calculateMarketPrice(m, inflation, 0.40);
+      }
+    }
+  }
+
+  // Severe debasement (< 80% fineness) hits merchant bank balance sheets with depreciated coin
+  if (newPurity < 0.80) {
+    for (const bank of economy.bankInstitutions || []) {
+      const exposedLoans = (bank.activeLoans || []).filter(
+        (l) => !l.isDefaulted && l.remainingBalance > 0 && l.realmId === realmId
+      );
+      if (exposedLoans.length === 0) continue;
+      const exposedTotal = exposedLoans.reduce((s, l) => s + l.remainingBalance, 0);
+      const depreciationHaircut = Math.round(exposedTotal * 0.08 * 10) / 10;
+      bank.treasury = Math.max(0, Math.round((bank.treasury - depreciationHaircut) * 10) / 10);
+      bank.opinionOfCrown = Math.max(-100, (bank.opinionOfCrown || 0) - 25);
+      bank.liquidityRatio = computeBankLiquidityRatio(bank);
+      if (bank.liquidityRatio < 0.20 && bank.isSolvent) {
+        triggerBankInsolvencyAndFreeze(
+          bank,
+          world,
+          realmId,
+          `severe coin debasement (${Math.round(newPurity * 100)}% fineness) in ${realm?.name || realmId}`
+        );
       }
     }
   }
@@ -4455,6 +6236,51 @@ export function debaseCurrency(
     message: `CURRENCY DEBASED: Coin purity reduced to ${(newPurity * 100).toFixed(0)}%. Royal mint yielded an emergency liquidity windfall of ${lumpSumGained}g into the Crown Fisc, spurring realm-wide market inflation.`,
     newPurity,
     lumpSumGained,
+  };
+}
+
+export function recoinCurrency(
+  world: WorldState,
+  realmId: string,
+  restorePurityDelta: number = 0.08
+): { success: boolean; message: string; newPurity: number; costPaid: number } {
+  const economy = ensureEconomy(world);
+  const realm = world.realms?.find((r) => r.id === realmId);
+  if (!realm) return { success: false, message: 'Realm not found.', newPurity: 1, costPaid: 0 };
+  const curPurity = economy.realmCoinPurity?.[realmId] ?? 1.0;
+  if (curPurity >= 0.995) {
+    return { success: false, message: 'Coinage is already at full fineness.', newPurity: curPurity, costPaid: 0 };
+  }
+  const targetDelta = Math.min(Math.max(0.01, restorePurityDelta), 1.0 - curPurity);
+  const cost = Math.max(60, Math.round(targetDelta * 1400));
+  if ((realm.treasury || 0) < cost) {
+    return {
+      success: false,
+      message: `Insufficient Crown Fisc: recoinage requires ${cost}g.`,
+      newPurity: curPurity,
+      costPaid: 0,
+    };
+  }
+  const newPurity = Math.min(1.0, Math.round((curPurity + targetDelta) * 100) / 100);
+  realm.treasury = Math.round(((realm.treasury || 0) - cost) * 10) / 10;
+  economy.realmCoinPurity[realmId] = newPurity;
+  if (economy.realmCurrencies?.[realmId]) {
+    economy.realmCurrencies[realmId].coinPurity = newPurity;
+  }
+  recordRealmBudgetExtra(realm, world, 'administrationAndJustice', cost);
+  recordRealmJournalEntry(realm, world, {
+    statementScope: 'Operating',
+    debitAccount: 'Royal Mint Recoinage Expense',
+    creditAccount: 'Crown Fisc Cash Vault',
+    amount: cost,
+    memo: `Restored coinage purity to ${(newPurity * 100).toFixed(0)}% fineness`,
+    counterparty: 'Royal Mint',
+  });
+  return {
+    success: true,
+    message: `CURRENCY RECOINED: Restored coin fineness to ${(newPurity * 100).toFixed(0)}% (-${cost}g).`,
+    newPurity,
+    costPaid: cost,
   };
 }
 
@@ -4574,9 +6400,10 @@ export function calculateBurgBarterShare(burg: Burg, world: WorldState): number 
   // Currency debasement & hoarding coin shortage effect: when coins are debased or scarce, citizens revert to barter!
   const economy = ensureEconomy(world);
   const coinPurity = economy.realmCoinPurity?.[burg.stateId] ?? 1.0;
-  const debasementBarterSurge = Math.max(0, (1.0 - coinPurity) * 0.60);
+  const ledgerDampen = hasBurgTech(burg, 'double_entry_ledgers') ? 0.80 : 1.0;
+  const debasementBarterSurge = Math.max(0, (1.0 - coinPurity) * 0.60) * ledgerDampen;
   const cofferCash = burg.treasury ?? 30;
-  const coinShortageBarterSurge = cofferCash < 20 ? ((20 - cofferCash) / 20) * 0.25 : 0;
+  const coinShortageBarterSurge = (cofferCash < 20 ? ((20 - cofferCash) / 20) * 0.25 : 0) * ledgerDampen;
 
   return Math.min(0.95, Math.round((baseShare + debasementBarterSurge + coinShortageBarterSurge) * 100) / 100);
 }
@@ -4623,7 +6450,8 @@ export function getBurgBarterTransactions(burg: Burg, world: WorldState): Barter
 export function updateSocioeconomicStrata(
   burg: Burg,
   bMarket: BurgMarket,
-  world: WorldState
+  world: WorldState,
+  precomputedHasPlague?: boolean
 ): void {
   const totalPop = burg.population || 2500;
   const dev = burg.developmentLevel || 30;
@@ -4659,7 +6487,9 @@ export function updateSocioeconomicStrata(
   const medPrice = getPrice('Apothecary Remedies', 38);
 
   const isWinter = world.currentSeason === 'Winter';
-  const hasPlague = (world.epidemics || []).some((e) => e.infectedProvinceIds.includes(burg.countyId));
+  const hasPlague = precomputedHasPlague !== undefined
+    ? precomputedHasPlague
+    : (world.epidemics || []).some((e) => e.infectedProvinceIds.includes(burg.countyId));
   const winterFuelCost = isWinter ? timberPrice * 0.14 + coalPrice * 0.12 : 0;
   const plagueMedCost = hasPlague ? medPrice * 0.18 : 0;
 
@@ -4691,33 +6521,86 @@ export function updateSocioeconomicStrata(
     plagueMedCost;
   const clergyBasketCost =
     grainPrice * 0.25 +
-    winePrice * 0.25 +
-    saltPrice * 0.1 +
-    timberPrice * 0.2 +
-    winterFuelCost * 0.6 +
-    plagueMedCost;
+    Math.min(winePrice, 44) * 0.22 +
+    Math.min(saltPrice, 32) * 0.1 +
+    Math.min(timberPrice, 22) * 0.18 +
+    winterFuelCost * 0.5 +
+    plagueMedCost * 0.85;
+  // Elite households substitute imported status luxuries when spot prices spike instead of starving into rebellion
   const nobilityBasketCost =
-    winePrice * 0.3 +
-    silkPrice * 0.25 +
-    clothPrice * 0.15 +
-    getPrice('Crossbow Bolts', 38) * 0.08 +
-    getPrice('Jewelry & Regalia', 110) * 0.08 +
-    getPrice('Tapestries', 95) * 0.06 +
-    getPrice('Fine Saffron', 120) * 0.04 +
-    getPrice('Distilled Spirits', 52) * 0.06 +
-    getPrice('Pearls', 105) * 0.04 +
-    plagueMedCost;
+    Math.min(winePrice, 48) * 0.28 +
+    Math.min(silkPrice, 120) * 0.16 +
+    Math.min(clothPrice, 60) * 0.16 +
+    Math.min(getPrice('Crossbow Bolts', 38), 54) * 0.06 +
+    Math.min(getPrice('Jewelry & Regalia', 110), 145) * 0.05 +
+    Math.min(getPrice('Tapestries', 95), 125) * 0.04 +
+    Math.min(getPrice('Fine Saffron', 120), 155) * 0.025 +
+    Math.min(getPrice('Distilled Spirits', 52), 72) * 0.05 +
+    Math.min(getPrice('Pearls', 105), 135) * 0.025 +
+    plagueMedCost * 0.75;
 
   // Coin shortage / hoarding dampens real local wages when town coffers run dry
-  const cofferLiquidity = Math.min(1.15, Math.max(0.65, (bMarket.treasury ?? burg.treasury ?? 40) / 30));
+  const cofferLiquidity = Math.min(1.12, Math.max(0.65, (bMarket.treasury ?? burg.treasury ?? 40) / 30));
   const localStimulus = burg.economicLedger?.localWageInjection || 0;
+  const isFamine = burg.foodSecurity === 'FAMINE' || Boolean(burg.isStarving);
+  const isRationed = !isFamine && burg.foodSecurity === 'RATIONED';
+  const scarcityIncomeMult = isFamine ? 0.58 : isRationed ? 0.80 : 1.0;
+  const devastationPenalty = Math.max(0.55, 1 - (burg.devastation || 0) * 0.008);
+  const realWageMult = scarcityIncomeMult * devastationPenalty;
+  // Anchor wage baseline so soaring famine grain prices cannot inflate peasant/artisan wages during scarcity
+  const wageGrainAnchor = Math.min(grainPrice, 14);
 
   // 4. Incomes earned from real productivity + closed-circuit local wage stimulus
-  const baseAgriWage = Math.max(4.0, (grainPrice * 0.55 + alePrice * 0.22 + timberPrice * 0.12) * (dev / 25) * cofferLiquidity) + localStimulus * 0.04;
-  const baseArtisanWage = Math.max(5.5, (clothPrice * 0.16 + leatherPrice * 0.15 + timberPrice * 0.12) * (dev / 22) * cofferLiquidity) + localStimulus * 0.08;
-  const baseMerchantIncome = Math.max(8.0, (bMarket.totalMarketVolume / Math.max(1, totalPop * 0.001)) * 0.25 * cofferLiquidity);
-  const baseClergyIncome = Math.max(4.5, baseAgriWage * 0.3 + baseMerchantIncome * 0.2);
-  const baseNobilityIncome = Math.max(14.0, (burg.economicLedger?.totalRevenue || 40) / Math.max(1, totalPop * 0.0005));
+  const baseAgriWage =
+    (Math.max(4.0, (wageGrainAnchor * 0.55 + Math.min(alePrice, 22) * 0.22 + Math.min(timberPrice, 22) * 0.12) * (0.75 + dev / 45) * cofferLiquidity) +
+      localStimulus * 0.03) *
+    realWageMult;
+  const baseArtisanWage =
+    (Math.max(5.5, (Math.min(clothPrice, 55) * 0.15 + Math.min(leatherPrice, 34) * 0.14 + Math.min(timberPrice, 22) * 0.12) * (0.75 + dev / 40) * cofferLiquidity) +
+      localStimulus * 0.06) *
+    realWageMult;
+
+  // Normalize commerce & estate rents by sublinear scale so Trade Ports & Royal Metropolises prosper over villages
+  const popUnits = Math.max(1.5, Math.pow(Math.max(1000, totalPop) / 1000, 0.75));
+  const isMajorTradeHub = burg.type === 'Trade Port' || burg.type === 'Royal Metropolis' || burg.type === 'Capital Citadel';
+  const merchantTradeBonus = isMajorTradeHub ? 1.15 : burg.type === 'Market Town' || burg.type === 'Fishing Port' ? 1.04 : 0.92;
+  const baseMerchantIncome =
+    Math.max(
+      14.0,
+      ((bMarket.totalMarketVolume / popUnits) * 0.032 + dev * 0.14) * merchantTradeBonus * cofferLiquidity
+    ) *
+    (isFamine ? 0.68 : isRationed ? 0.86 : 1.0) *
+    devastationPenalty;
+
+  // Clergy revenue: ecclesiastical tithes on agrarian/artisan output, market stipends & abbey/glebe endowments
+  const isEcclesCenter = burg.type === 'Capital Citadel' || burg.type === 'Royal Metropolis' || burg.type === 'Ancient Sanctuary';
+  const clergyEndowment = isEcclesCenter ? 2.8 : burg.type === 'Market Town' || burg.type === 'Trade Port' ? 1.8 : 1.0;
+  const baseClergyIncome =
+    Math.max(
+      9.0,
+      (baseAgriWage * 0.48 + baseArtisanWage * 0.24 + baseMerchantIncome * 0.08 + dev * 0.05 + clergyEndowment) *
+        (isFamine ? 0.72 : isRationed ? 0.88 : 1.0) *
+        Math.max(0.65, 1 - (burg.devastation || 0) * 0.006)
+    );
+
+  // Nobility revenue: manorial estate rents, feudal demesne dues, market tolls & court stipends
+  const ledgerRev = burg.economicLedger?.totalRevenue || Math.max(40, dev * 2.2);
+  const nobleScaleBonus =
+    burg.type === 'Capital Citadel' || burg.type === 'Royal Metropolis'
+      ? 1.18
+      : burg.type === 'Border Fortress' || burg.type === 'Trade Port'
+      ? 1.08
+      : 1.0;
+  const manorRentPerNobleHouse = (ledgerRev / popUnits) * 0.42;
+  const baseNobilityIncome =
+    Math.max(
+      28.0,
+      (manorRentPerNobleHouse + baseMerchantIncome * 0.34 + baseAgriWage * 1.15 + dev * 0.36) *
+        nobleScaleBonus *
+        Math.min(1.08, Math.max(0.78, cofferLiquidity)) *
+        (isFamine ? 0.64 : isRationed ? 0.86 : 1.0) *
+        devastationPenalty
+    );
 
   const strataData: Record<SocialStratum, PopulationStratumData> = {
     Peasants: createStratum('Peasants', Math.round(totalPop * ratios.Peasants), baseAgriWage, peasantBasketCost, burg),
@@ -4729,7 +6612,7 @@ export function updateSocioeconomicStrata(
 
   burg.strata = strataData;
 
-  const weightedSoL =
+  let weightedSoL =
     (strataData.Peasants.standardOfLiving * strataData.Peasants.count +
       strataData.Artisans.standardOfLiving * strataData.Artisans.count +
       strataData.Merchants.standardOfLiving * strataData.Merchants.count +
@@ -4737,7 +6620,13 @@ export function updateSocioeconomicStrata(
       strataData.Nobility.standardOfLiving * strataData.Nobility.count) /
     totalPop;
 
-  burg.standardOfLiving = Math.round(weightedSoL * 100) / 100;
+  if (isFamine) {
+    weightedSoL = Math.min(weightedSoL, 0.76);
+  } else if (isRationed) {
+    weightedSoL = Math.min(weightedSoL, 1.12);
+  }
+
+  burg.standardOfLiving = Math.round(Math.max(0.32, Math.min(2.25, weightedSoL)) * 100) / 100;
 
   const smallfolkTotal = Math.max(1, strataData.Peasants.count + strataData.Artisans.count + strataData.Merchants.count);
   const weightedUnrest =
@@ -4746,7 +6635,7 @@ export function updateSocioeconomicStrata(
       strataData.Merchants.unrest * strataData.Merchants.count) /
     smallfolkTotal;
 
-  burg.unrest = Math.round(weightedUnrest);
+  burg.unrest = Math.max(burg.unrestFloor || 0, Math.round(weightedUnrest));
 
   // COMPOUND BREAD RIOT TRIGGER (requires genuine grain inflation, low SoL, and clear riot cooldown)
   const grainPriceIsFamine = isFamineGrainPrice(grainPrice);
@@ -4763,21 +6652,27 @@ export function updateSocioeconomicStrata(
     grainPriceIsFamine &&
     isAcuteHardship &&
     hasGranaryTarget &&
-    Math.random() < 0.20
+    worldRand(world, 'peasant_unrest', burg.id, 'bread_riot_roll') < 0.20
   ) {
     burg.developmentLevel = Math.max(5, (burg.developmentLevel || 30) - 2);
-    burg.riotCooldownMonths = 12;
+    burg.riotCooldownMonths = 24;
     burg.starvingMonths = 0;
     const armedRioters = Math.max(
       45,
-      Math.min(2800, Math.round(strataData.Peasants.count * (0.04 + Math.random() * 0.04)))
+      Math.min(
+        2800,
+        Math.round(
+          strataData.Peasants.count *
+            (0.04 + worldRand(world, 'peasant_unrest', burg.id, 'bread_riot_size') * 0.04)
+        )
+      )
     );
     if (!world.history) world.history = [];
     const riotCause = grainPriceIsFamine
       ? `soaring grain costs (${grainPrice.toFixed(1)}g)`
       : `empty granaries after ${burg.starvingMonths || 0} months of scarcity`;
 
-    world.history.unshift({
+    world.history.push({
       id: generateUniqueId('hist_unrest_riot'),
       year: world.currentYear,
       title: `Bread Riot: Smallfolk Uprising in ${burg.name}`,
@@ -4786,15 +6681,26 @@ export function updateSocioeconomicStrata(
       realmId: burg.stateId,
       primaryActorId: burg.ownerId,
     });
-  } else if (riotCooldownClear && strataData.Peasants.unrest >= 85 && !isAcuteHardship && Math.random() < 0.06) {
+  } else if (
+    riotCooldownClear &&
+    strataData.Peasants.unrest >= 85 &&
+    !isAcuteHardship &&
+    worldRand(world, 'peasant_unrest', burg.id, 'tax_protest_roll') < 0.06
+  ) {
     // Non-famine civic unrest reflects taxes, conscription, or local misrule — never fake famine prose
-    burg.riotCooldownMonths = 10;
+    burg.riotCooldownMonths = 18;
     const protesters = Math.max(
       35,
-      Math.min(1800, Math.round(strataData.Peasants.count * (0.03 + Math.random() * 0.03)))
+      Math.min(
+        1800,
+        Math.round(
+          strataData.Peasants.count *
+            (0.03 + worldRand(world, 'peasant_unrest', burg.id, 'tax_protest_size') * 0.03)
+        )
+      )
     );
     if (!world.history) world.history = [];
-    world.history.unshift({
+    world.history.push({
       id: generateUniqueId('hist_tax_protest'),
       year: world.currentYear,
       title: `Tax & Toll Protest in ${burg.name}`,
@@ -4813,26 +6719,60 @@ function createStratum(
   livingCost: number,
   burg: Burg
 ): PopulationStratumData {
-  const sol = Math.round((income / Math.max(0.5, livingCost)) * 100) / 100;
+  const safeIncome = Number.isFinite(income) ? income : 0;
+  const safeCost = Number.isFinite(livingCost) && livingCost > 0.5 ? livingCost : 1;
+  const rawSol = safeIncome / safeCost;
+  let compressedSol = rawSol <= 1.65 ? rawSol : 1.65 + (rawSol - 1.65) * 0.35;
+  const isFamine = burg.foodSecurity === 'FAMINE' || Boolean(burg.isStarving);
+  const isRationed = !isFamine && burg.foodSecurity === 'RATIONED';
+  if (isFamine) {
+    // Continuous famine severity curve eliminates the identical 0.62 SoL cluster across rioting burgs
+    const reserveRatio = Math.max(0, Math.min(1, (burg.monthsOfFoodReserves ?? 0.35) / 1.5));
+    const devDrag = Math.min(0.18, (burg.devastation || 0) * 0.0022);
+    const wageFactor = Math.max(0, Math.min(0.14, (rawSol - 0.35) * 0.14));
+    const baseCap =
+      stratum === 'Peasants'
+        ? 0.44 + reserveRatio * 0.22 + wageFactor - devDrag
+        : stratum === 'Artisans'
+        ? 0.54 + reserveRatio * 0.22 + wageFactor - devDrag * 0.85
+        : stratum === 'Nobility'
+        ? 0.88 + reserveRatio * 0.24 + wageFactor * 0.6 - devDrag * 0.5
+        : 0.68 + reserveRatio * 0.22 + wageFactor * 0.8 - devDrag * 0.7;
+    const cap = Math.max(0.30, Math.min(stratum === 'Nobility' ? 1.18 : 0.92, baseCap));
+    compressedSol = Math.min(compressedSol, cap);
+  } else if (isRationed) {
+    // Continuous reserve-proportional dampening eliminates identical 0.97 SoL clustering across capitals
+    const reserveRatio = Math.max(0, Math.min(1, ((burg.monthsOfFoodReserves ?? 2.0) - 1.0) / 2.0));
+    const cap =
+      stratum === 'Peasants'
+        ? 0.76 + reserveRatio * 0.24
+        : stratum === 'Artisans'
+        ? 0.88 + reserveRatio * 0.24
+        : stratum === 'Nobility'
+        ? 1.25 + reserveRatio * 0.32
+        : 1.00 + reserveRatio * 0.25;
+    compressedSol = Math.min(compressedSol, cap);
+  }
+  const sol = Math.round(Math.max(0.28, Math.min(2.45, compressedSol)) * 100) / 100;
 
   let sentiment: StratumSentiment = 'Content';
   let unrestDelta = 0;
 
   if (sol >= 1.35) {
     sentiment = 'Thriving';
-    unrestDelta = -10;
+    unrestDelta = -12;
   } else if (sol >= 1.0) {
     sentiment = 'Content';
-    unrestDelta = -8;
-  } else if (sol >= 0.90) {
+    unrestDelta = -9;
+  } else if (sol >= 0.85) {
     sentiment = 'Content';
-    unrestDelta = -4;
-  } else if (sol >= 0.70) {
+    unrestDelta = -6;
+  } else if (sol >= 0.68) {
     sentiment = 'Struggling';
-    unrestDelta = +5;
+    unrestDelta = +2;
   } else {
     sentiment = 'Rebellious';
-    unrestDelta = +10;
+    unrestDelta = +5;
   }
 
   const existingUnrest = burg.strata?.[stratum]?.unrest ?? 10;

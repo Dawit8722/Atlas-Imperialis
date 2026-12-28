@@ -5,10 +5,12 @@ import {
   Province,
   HistoricalEvent,
   Burg,
+  MercenaryCompany,
 } from '../types/world';
 import { pickContextualDeathCause } from './deathAndJusticeEngine';
 import { CRIME_BY_ID, createCrimeRecord } from './crimeCatalog';
 import { applyWarDevastationToBurg } from './settlementDevelopmentEngine';
+import { nextDeterministicId, worldRand } from './proceduralDepthCore';
 import type { CommodityType } from '../types/economy';
 import {
   UnitCategory,
@@ -34,8 +36,15 @@ import {
   recalculateFeudalDemesne,
   reconcileFeudalHierarchy,
   transferHoldingSovereignty,
+  evaluateCapitalTransferEligibility,
   setRealmTruce,
   adjustRealmWarExhaustion,
+  decideAutomaticSubjugationOrTributary,
+  subjugateDefeatedRealm,
+  establishTributaryTreaty,
+  snapshotBurgStateOwnership,
+  collectTransferredBurgs,
+  formatTransferredSettlementsSummary,
 } from './feudalEngine';
 import { computeArmyMarchPath, reverseArmyWaypoints } from './armyPathfinding';
 import {
@@ -50,6 +59,23 @@ import { globalModRegistry } from './modSystem/registryManager';
 import { collectAllCharacterTraits, grantCharacterTrait } from './v17TraitDB';
 import { recordCharacterMemory, maybeAwardEpithet } from './personalityEngine';
 import { recordRealmJournalEntry, recordRealmBudgetExtra } from './economyEngine';
+import { ReligionEngine } from './religion/religionEngine';
+import { CultureEngine } from './culture/cultureEngine';
+import {
+  awardLifestyleDeed,
+  getRealmEffectiveMasteries,
+  hasActiveMastery,
+} from './lifestyleEngine';
+import {
+  hasBurgTech,
+  realmHasTech,
+  leakGuildSecretOnConquest,
+  handleSackBrainDrain,
+} from './techEngine';
+import { captureRelicOnSiege } from './religion/religionDynamicsEngine';
+import { PRNG } from '../utils/proceduralNoise';
+import { generateCultureAwareFirstName, generateCultureAwareHouseName } from './namingEngine';
+import { registerDopplerWave } from './consequenceDensityEngine';
 export function getActiveRegimentDefinitions(): Record<string, RegimentDefinition> {
   const reg = globalModRegistry.getRegistry<RegimentDefinition & { id: string }>('units');
   if (reg.size() === 0) return REGIMENT_DEFINITIONS;
@@ -300,33 +326,54 @@ export function recruitNonLevyTroops(
 }
 
 export interface MercenaryCompanyDef {
-  id: 'crossbow_company' | 'condottieri' | 'siege_engineers';
+  id: string;
   name: string;
   description: string;
   goldCost: number;
   troops: number;
   category: Exclude<UnitCategory, 'Levy'>;
   monthlyUpkeepNote: string;
+  captainName: string;
+  captainTrait: string;
+  originCulture: string;
+  specialtyTag: string;
+  veterancy: number;
+  reputation: number;
+  baseBias: 'port' | 'mining' | 'metropolis' | 'steppe' | 'any';
 }
 
 export const MERCENARY_COMPANIES: readonly MercenaryCompanyDef[] = [
   {
     id: 'crossbow_company',
     name: 'Free Crossbow Guild',
-    description: 'Professional Genoese-style crossbowmen for extended campaigns beyond the 40-day levy.',
+    description: 'Professional pavise-shielded arbalestiers trained for prolonged sieges and river crossings.',
     goldCost: 110,
     troops: 150,
     category: 'Ranged',
     monthlyUpkeepNote: '~4.5g/mo pay',
+    captainName: 'Captain Ugo of the Windlass',
+    captainTrait: 'Patient',
+    originCulture: 'Valorian',
+    specialtyTag: 'Pavise Arbalestiers',
+    veterancy: 52,
+    reputation: 78,
+    baseBias: 'port',
   },
   {
     id: 'condottieri',
     name: 'Armored Condottieri Banner',
-    description: 'Contracted heavy men-at-arms and lancers paid in hard coin.',
+    description: 'Contracted heavy men-at-arms and barded lancers paid in hard coin.',
     goldCost: 195,
     troops: 200,
     category: 'Cavalry',
     monthlyUpkeepNote: '~15g/mo pay',
+    captainName: 'Condottiere Matteo Ironspurs',
+    captainTrait: 'Greedy',
+    originCulture: 'Valorian',
+    specialtyTag: 'Heavy Shock Lancers',
+    veterancy: 62,
+    reputation: 68,
+    baseBias: 'metropolis',
   },
   {
     id: 'siege_engineers',
@@ -336,39 +383,599 @@ export const MERCENARY_COMPANIES: readonly MercenaryCompanyDef[] = [
     troops: 100,
     category: 'Siege',
     monthlyUpkeepNote: '~10g/mo pay',
+    captainName: 'Master Engineer Lorenzo Sappe',
+    captainTrait: 'Diligent',
+    originCulture: 'Imperial',
+    specialtyTag: 'Counterweight Trebuchets',
+    veterancy: 64,
+    reputation: 82,
+    baseBias: 'metropolis',
+  },
+  {
+    id: 'merc_white_halberds',
+    name: 'White Company of Halberds',
+    description: 'Disciplined square of billmen and polearm pikemen immune to cavalry panic.',
+    goldCost: 135,
+    troops: 240,
+    category: 'Spear',
+    monthlyUpkeepNote: '~9g/mo pay',
+    captainName: 'Ser Konrad the Steadfast',
+    captainTrait: 'Brave',
+    originCulture: 'Highland',
+    specialtyTag: 'Anti-Cavalry Pike Square',
+    veterancy: 58,
+    reputation: 80,
+    baseBias: 'any',
+  },
+  {
+    id: 'merc_red_cloak',
+    name: 'Red-Cloak Free Company',
+    description: 'Aggressive storming footmen and greatsword shock squads famed for breach assaults.',
+    goldCost: 150,
+    troops: 220,
+    category: 'Infantry',
+    monthlyUpkeepNote: '~11g/mo pay',
+    captainName: 'Captain Baldric Red-Cloak',
+    captainTrait: 'Wrathful',
+    originCulture: 'Highland',
+    specialtyTag: 'Breach Assault Footmen',
+    veterancy: 55,
+    reputation: 64,
+    baseBias: 'any',
+  },
+  {
+    id: 'merc_black_lances',
+    name: 'Black Lance Riders',
+    description: 'Mercenary border-reivers and heavy skirmishing horse specialized in pursuits and raids.',
+    goldCost: 175,
+    troops: 180,
+    category: 'Cavalry',
+    monthlyUpkeepNote: '~12g/mo pay',
+    captainName: 'Captain Roderic Black-Lance',
+    captainTrait: 'Ambitious',
+    originCulture: 'Eastern',
+    specialtyTag: 'Border Shock Cavalry',
+    veterancy: 60,
+    reputation: 62,
+    baseBias: 'steppe',
+  },
+  {
+    id: 'merc_salt_wolves',
+    name: 'Salt-Wolf Mariners',
+    description: 'Amphibious sea-raiders and boarding marines hardened across northern straits and estuaries.',
+    goldCost: 140,
+    troops: 180,
+    category: 'Infantry',
+    monthlyUpkeepNote: '~10g/mo pay',
+    captainName: 'Captain Bjorn Salt-Wolf',
+    captainTrait: 'Deceitful',
+    originCulture: 'Nordic',
+    specialtyTag: 'Amphibious Marines',
+    veterancy: 57,
+    reputation: 58,
+    baseBias: 'port',
+  },
+  {
+    id: 'merc_steppe_windbows',
+    name: 'Steppe Wind-Bow Outriders',
+    description: 'Composite-bow horse archers hired from eastern pastures to harass marching columns.',
+    goldCost: 125,
+    troops: 170,
+    category: 'Ranged',
+    monthlyUpkeepNote: '~6.5g/mo pay',
+    captainName: 'Noyan Subotai Quick-Bow',
+    captainTrait: 'Gregarious',
+    originCulture: 'Steppe',
+    specialtyTag: 'Composite Horse Archers',
+    veterancy: 61,
+    reputation: 70,
+    baseBias: 'steppe',
+  },
+  {
+    id: 'merc_bronze_culverins',
+    name: 'Bronze-Culverin Train',
+    description: 'Cast-bronze field artillery and blackpowder petardiers reducing curtain walls in days.',
+    goldCost: 210,
+    troops: 120,
+    category: 'Siege',
+    monthlyUpkeepNote: '~13.5g/mo pay',
+    captainName: 'Bombardier Vespero del Fuoco',
+    captainTrait: 'Shrewd',
+    originCulture: 'Valorian',
+    specialtyTag: 'Blackpowder Siege Train',
+    veterancy: 68,
+    reputation: 76,
+    baseBias: 'metropolis',
+  },
+  {
+    id: 'merc_varangian_axe',
+    name: 'Ironbound Varangian Brotherhood',
+    description: 'Sworn axe-and-shield shock guard famed for holding royal standards to the last man.',
+    goldCost: 235,
+    troops: 180,
+    category: 'CulturalSpecial',
+    monthlyUpkeepNote: '~14g/mo pay',
+    captainName: 'Captain Halvor Iron-Hand',
+    captainTrait: 'Brave',
+    originCulture: 'Nordic',
+    specialtyTag: 'Elite Oathsworn Guard',
+    veterancy: 74,
+    reputation: 88,
+    baseBias: 'metropolis',
+  },
+  {
+    id: 'merc_gilded_lances',
+    name: 'Gilded Lance Free-Lances',
+    description: 'Household tournament knights and mounted sergeants fielding superior barded chargers.',
+    goldCost: 185,
+    troops: 160,
+    category: 'Cavalry',
+    monthlyUpkeepNote: '~12.5g/mo pay',
+    captainName: 'Dame Isolde Golden-Spur',
+    captainTrait: 'Just',
+    originCulture: 'Imperial',
+    specialtyTag: 'Tournament Heavy Horse',
+    veterancy: 66,
+    reputation: 84,
+    baseBias: 'any',
+  },
+  {
+    id: 'merc_ashcloak_sappers',
+    name: 'Ash-Cloak Sappers & Miners',
+    description: 'Veteran colliers turned siege tunnelers who undermine towers and breach barbicans.',
+    goldCost: 145,
+    troops: 130,
+    category: 'Siege',
+    monthlyUpkeepNote: '~8.5g/mo pay',
+    captainName: 'Fore-Miner Balthazar Crag',
+    captainTrait: 'Stubborn',
+    originCulture: 'Highland',
+    specialtyTag: 'Subterranean Mine Sappers',
+    veterancy: 62,
+    reputation: 74,
+    baseBias: 'mining',
   },
 ];
 
+const MERC_COLOR_ADJECTIVES = [
+  'Crimson', 'Ashen', 'Gilded', 'Ironbound', 'Sable', 'Silver', 'Cobalt', 'Ochre', 'Brazen', 'Verdant', 'Scarlet', 'Ivory',
+  'Storm', 'Amber', 'Obsidian', 'Copper', 'Russet', 'Pale',
+];
+
+const MERC_NO_TEMPLATE_NOUNS: Record<UnitCategory, readonly string[]> = {
+  Ranged: ['Pavise Guild', 'Windlass Company', 'Arbalest Banner', 'Steel-Bow Free Lancers', 'Longshot Band', 'String & Quarrel'],
+  Cavalry: ['Condottieri', 'Free Lances', 'Outrider Banner', 'Ironspurs', 'Barded Lancers', 'Border Reivers'],
+  Siege: ['Siege Train', 'Sapper Guild', 'Bombardiers', 'Trebuchet Wrights', 'Collier Sappers', 'Petardier Band'],
+  Spear: ['Halberd Company', 'Pike Square', 'Billmen Brotherhood', 'Standing Pikes', 'Phalanx Charter', 'Polearm Wardens'],
+  Infantry: ['Free Company', 'Storming Foot', 'Red-Cloak Footmen', 'Shield-Breakers', 'Harbor Marines', 'Gate-Stormers'],
+  CulturalSpecial: ['Oathsworn Guard', 'Varangian Brotherhood', 'Hearth-Axemen', 'Crown-Guard Band', 'Banner of Blades'],
+  Levy: ['Free Militia', 'Charter Levy'],
+};
+
+const MERC_CAPTAIN_TRAITS = [
+  'Patient', 'Greedy', 'Diligent', 'Brave', 'Wrathful', 'Ambitious', 'Deceitful',
+  'Gregarious', 'Shrewd', 'Just', 'Stubborn', 'Cynical', 'Vengeful', 'Temperate',
+];
+
+export function ensureMercenaryCompaniesInitialized(w: WorldState): MercenaryCompany[] {
+  if (!w.mercenaryCompanies) w.mercenaryCompanies = [];
+
+  const burgs = w.burgs || [];
+  const seed = w.settings?.seed || 'realmsmith';
+  const rng = new PRNG(`merc_companies_${seed}`);
+
+  const ports = burgs.filter(
+    (b) => b.type === 'Trade Port' || b.type === 'Fishing Port' || b.tier === 'port'
+  );
+  const miningHubs = burgs.filter((b) => (b.mines || []).some((m) => !m.exhausted));
+  const metropolises = burgs.filter(
+    (b) => b.type === 'Royal Metropolis' || b.isCapital || b.type === 'Market Town'
+  );
+  const steppeTowns = burgs.filter(
+    (b) =>
+      b.culture?.toLowerCase().includes('steppe') ||
+      b.culture?.toLowerCase().includes('nomad') ||
+      b.type === 'Market Town' ||
+      b.type === 'Border Fortress'
+  );
+
+  const pickBurgForBias = (bias: MercenaryCompanyDef['baseBias'], idx: number): Burg | undefined => {
+    const pool =
+      bias === 'port'
+        ? ports
+        : bias === 'mining'
+        ? miningHubs
+        : bias === 'metropolis'
+        ? metropolises
+        : bias === 'steppe'
+        ? steppeTowns
+        : metropolises;
+    const activePool = pool.length > 0 ? pool : metropolises.length > 0 ? metropolises : burgs;
+    if (activePool.length === 0) return undefined;
+    const offset = Math.floor(rng.next() * activePool.length);
+    return activePool[(idx + offset) % activePool.length];
+  };
+
+  const defById = new Map(MERCENARY_COMPANIES.map((m) => [m.id, m]));
+  // Backfill metadata on any existing companies from earlier saves
+  for (const existing of w.mercenaryCompanies) {
+    const def = defById.get(existing.id);
+    if (def) {
+      if (!existing.description) existing.description = def.description;
+      if (!existing.specialtyTag) existing.specialtyTag = def.specialtyTag;
+      if (!existing.originCulture) existing.originCulture = def.originCulture;
+      if (existing.veterancy === undefined) existing.veterancy = def.veterancy;
+      if (existing.reputation === undefined) existing.reputation = def.reputation;
+    }
+  }
+
+  const usedCompanyNames = new Set(w.mercenaryCompanies.map((m) => m.name.toLowerCase()));
+  const usedCaptFirsts = new Set<string>();
+  const usedCaptHouses = new Set<string>();
+  const culturesPool = (w.cultures || []).map((c) => c.name).filter(Boolean);
+
+  const existingIds = new Set(w.mercenaryCompanies.map((m) => m.id));
+  MERCENARY_COMPANIES.forEach((def, idx) => {
+    if (existingIds.has(def.id)) return;
+    const homeBurg = pickBurgForBias(def.baseBias, idx);
+    const homeBurgId = homeBurg?.id || 'burg_1';
+    const cultureName =
+      homeBurg?.culture ||
+      (culturesPool.length > 0 ? culturesPool[(idx + Math.floor(rng.next() * culturesPool.length)) % culturesPool.length] : def.originCulture);
+
+    const gender: 'male' | 'female' = rng.next() < 0.34 ? 'female' : 'male';
+    const captFirst = generateCultureAwareFirstName(cultureName, gender, usedCaptFirsts, `${seed}_merc_f_${idx}`);
+    const captHouse = generateCultureAwareHouseName(cultureName, usedCaptHouses, undefined, `${seed}_merc_h_${idx}`);
+    usedCaptFirsts.add(captFirst.toLowerCase());
+    usedCaptHouses.add(captHouse.toLowerCase());
+
+    const rankTitles =
+      def.category === 'Siege'
+        ? gender === 'female'
+          ? ['Master Engineer', 'Artillerist']
+          : ['Master Engineer', 'Bombardier']
+        : def.category === 'Cavalry'
+        ? gender === 'female'
+          ? ['Dame', 'Condottiera', 'Captain']
+          : ['Condottiere', 'Ser', 'Captain']
+        : gender === 'female'
+        ? ['Captain', 'Dame', 'Commander']
+        : ['Captain', 'Ser', 'Warden'];
+    const rankTitle = rankTitles[Math.floor(rng.next() * rankTitles.length)];
+    const captainName = `${rankTitle} ${captFirst} ${captHouse}`;
+    const captainTrait = MERC_CAPTAIN_TRAITS[Math.floor(rng.next() * MERC_CAPTAIN_TRAITS.length)];
+
+    const nounPool = MERC_NO_TEMPLATE_NOUNS[def.category] || MERC_NO_TEMPLATE_NOUNS.Infantry;
+    let genName = '';
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const adj = MERC_COLOR_ADJECTIVES[Math.floor(rng.next() * MERC_COLOR_ADJECTIVES.length)];
+      const noun = nounPool[Math.floor(rng.next() * nounPool.length)];
+      const styleRoll = rng.next();
+      const cand =
+        styleRoll < 0.45
+          ? `${adj} ${noun}`
+          : styleRoll < 0.78 && homeBurg?.name
+          ? `${noun} of ${homeBurg.name}`
+          : `${captHouse}'s ${noun}`;
+      if (!usedCompanyNames.has(cand.toLowerCase())) {
+        genName = cand;
+        break;
+      }
+    }
+    if (!genName) genName = `${def.name} of ${homeBurg?.name || captHouse}`;
+    usedCompanyNames.add(genName.toLowerCase());
+
+    const baseUpkeepMatch = def.monthlyUpkeepNote.match(/[\d.]+/);
+    const baseUpkeep = baseUpkeepMatch ? Number(baseUpkeepMatch[0]) : 10;
+    const strength = Math.max(80, Math.round((def.troops * (0.82 + rng.next() * 0.36)) / 10) * 10);
+    const hiringFee = Math.max(75, Math.round((def.goldCost * (0.8 + rng.next() * 0.4)) / 5) * 5);
+    const upkeepPerMonth = Number(Math.max(4, baseUpkeep * (0.8 + rng.next() * 0.4)).toFixed(1));
+    const veterancy = Math.max(44, Math.min(86, Math.round(def.veterancy + (rng.next() - 0.5) * 16)));
+    const reputation = Math.max(45, Math.min(92, Math.round(def.reputation + (rng.next() - 0.5) * 18)));
+
+    w.mercenaryCompanies!.push({
+      id: def.id,
+      name: genName,
+      captainName,
+      captainTrait,
+      regimentType: def.category,
+      homeBurgId,
+      strength,
+      maxStrength: strength,
+      upkeepPerMonth,
+      hiringFee,
+      unpaidMonths: 0,
+      cultureId: homeBurg?.cultureId,
+      originCulture: cultureName,
+      specialtyTag: def.specialtyTag,
+      description: def.description,
+      veterancy,
+      reputation,
+    });
+  });
+
+  return w.mercenaryCompanies;
+}
+
+export function stepMercenaryCompaniesMonthly(w: WorldState, monthsDelta: number = 1): void {
+  const companies = ensureMercenaryCompaniesInitialized(w);
+  const delta = Math.max(1, monthsDelta);
+  const burgs = w.burgs || [];
+  const activeWarRealmSet = new Set<string>();
+  for (const war of w.activeWars || []) {
+    activeWarRealmSet.add(war.attackerRealmId);
+    activeWarRealmSet.add(war.defenderRealmId);
+    for (const a of war.alliedRealmIds || []) activeWarRealmSet.add(a);
+  }
+
+  for (const mc of companies) {
+    // 0. Sync live combat headcount if deployed in an active regiment
+    if (mc.contractedRealmId) {
+      for (const a of w.armies || []) {
+        if (a.isGarrison || a.realmId !== mc.contractedRealmId) continue;
+        const mReg = (a.regiments || []).find((r) => r.placeholderName === mc.name);
+        if (mReg && mReg.count >= 0 && mReg.count < mc.strength) {
+          mc.strength = Math.max(0, Math.round(mReg.count));
+        }
+      }
+    }
+
+    // 1. Release expired contracts once war concludes cleanly
+    if (mc.contractedRealmId && !mc.isMutinous && !activeWarRealmSet.has(mc.contractedRealmId)) {
+      mc.contractedRealmId = undefined;
+      mc.unpaidMonths = 0;
+      mc.arrearsGold = 0;
+    }
+
+    // 2. Market-gated manpower reinforcement when anchored at homeBurgId (not mutinous)
+    if (!mc.isMutinous && mc.strength < mc.maxStrength) {
+      const homeMkt = w.economy?.burgMarkets?.[mc.homeBurgId];
+      const grainStock = homeMkt?.markets?.Grain?.stockpile || 0;
+      const steelStock = homeMkt?.markets?.['Steel Arms & Armor']?.stockpile || 0;
+      const boltStock = homeMkt?.markets?.['Crossbow Bolts']?.stockpile || 0;
+      const neededMatStock = mc.regimentType === 'Ranged' ? boltStock : steelStock;
+      if (homeMkt && grainStock >= 2 && neededMatStock >= 1) {
+        const gain = Math.min(mc.maxStrength - mc.strength, 15 * delta);
+        mc.strength += gain;
+        homeMkt.markets.Grain.stockpile = Math.max(0, grainStock - 1);
+        const matKey: CommodityType = mc.regimentType === 'Ranged' ? 'Crossbow Bolts' : 'Steel Arms & Armor';
+        homeMkt.markets[matKey].stockpile = Math.max(0, homeMkt.markets[matKey].stockpile - 0.5);
+      }
+    }
+
+    // 3. Clear mutinous burg seizures upon expiry or full ransom payout by affected realm
+    if (mc.isMutinous && mc.seizedBurgId) {
+      const seizedBurg = burgs.find((b) => b.id === mc.seizedBurgId);
+      const ownerRealm = seizedBurg ? w.realms?.find((r) => r.id === seizedBurg.stateId) : undefined;
+      const expired = mc.seizedUntilYear !== undefined && (w.currentYear || 1042) >= mc.seizedUntilYear;
+      const ransomPayoff = mc.hiringFee + 80;
+      const canRansom = Boolean(
+        !expired &&
+          ownerRealm &&
+          (ownerRealm.treasury || 0) >= ransomPayoff + 90 &&
+          (ownerRealm.budget?.lastReport?.netBalance ?? 0) >= -5
+      );
+      if (expired || canRansom) {
+        if (canRansom && ownerRealm) {
+          ownerRealm.treasury = Math.round(((ownerRealm.treasury || 0) - ransomPayoff) * 10) / 10;
+          recordRealmBudgetExtra(ownerRealm, w, 'ransomsPaid', ransomPayoff);
+        }
+        if (seizedBurg) seizedBurg.seizedByMercenaryId = undefined;
+        mc.isMutinous = false;
+        mc.seizedBurgId = undefined;
+        mc.seizedUntilYear = undefined;
+        mc.contractedRealmId = undefined;
+        mc.unpaidMonths = 0;
+        mc.arrearsGold = 0;
+      }
+      continue;
+    }
+
+    // 4. Contract wage-arrears escalation (Month 1 morale drop -> Month 2 lien -> Month 3 side-flip or town seizure)
+    if (mc.contractedRealmId) {
+      const employer = w.realms?.find((r) => r.id === mc.contractedRealmId);
+      if (!employer) {
+        mc.contractedRealmId = undefined;
+        mc.unpaidMonths = 0;
+        continue;
+      }
+      const isBankrupt = Boolean(employer.budget && employer.budget.bankruptcyUntilYear >= (w.currentYear || 1042));
+      const inArrears =
+        isBankrupt ||
+        ((employer.treasury || 0) < mc.upkeepPerMonth && (employer.budget?.lastReport?.netBalance ?? 0) < -5);
+
+      if (!inArrears) {
+        mc.unpaidMonths = 0;
+        mc.arrearsGold = 0;
+        continue;
+      }
+
+      const prevUnpaid = mc.unpaidMonths || 0;
+      mc.unpaidMonths = prevUnpaid + delta;
+      mc.arrearsGold = Math.round(((mc.arrearsGold || 0) + mc.upkeepPerMonth * delta) * 10) / 10;
+
+      // Sync morale penalty onto active army regiment
+      const mercArmy = (w.armies || []).find(
+        (a) =>
+          !a.isReturning &&
+          !a.isGarrison &&
+          a.realmId === employer.id &&
+          (a.mercenaryCompanyId === mc.id || a.regiments?.some((r) => r.placeholderName === mc.name || (typeof r.id === 'string' && r.id.startsWith('merc'))))
+      );
+
+      if (mc.unpaidMonths >= 1 && prevUnpaid < 1) {
+        if (mercArmy?.regiments) {
+          for (const reg of mercArmy.regiments) {
+            if (reg.placeholderName === mc.name || (typeof reg.id === 'string' && reg.id.startsWith('merc'))) {
+              reg.morale = Math.max(15, reg.morale - 15);
+            }
+          }
+        }
+      }
+
+      if (mc.unpaidMonths >= 3) {
+        // Check if an enemy in an active war with employer can bribe them to turn coats
+        const activeEmployerWar = (w.activeWars || []).find(
+          (war) => war.attackerRealmId === employer.id || war.defenderRealmId === employer.id
+        );
+        const enemyRealmId = activeEmployerWar
+          ? activeEmployerWar.attackerRealmId === employer.id
+            ? activeEmployerWar.defenderRealmId
+            : activeEmployerWar.attackerRealmId
+          : undefined;
+        const enemyRealm = enemyRealmId ? w.realms?.find((r) => r.id === enemyRealmId) : undefined;
+        const enemyEff = enemyRealm ? getRealmEffectiveMasteries(enemyRealm, w) : null;
+        const bribeDiscount = enemyEff?.has('turncoat_paymaster') ? 0.75 : 1.0;
+        const bribeCost = Math.round(mc.hiringFee * 0.9 * bribeDiscount);
+
+        if (enemyRealm && (enemyRealm.treasury || 0) >= bribeCost + 60 && mercArmy) {
+          enemyRealm.treasury = Math.round(((enemyRealm.treasury || 0) - bribeCost) * 10) / 10;
+          recordRealmBudgetExtra(enemyRealm, w, 'militaryCapex', bribeCost);
+          recordRealmJournalEntry(enemyRealm, w, {
+            statementScope: 'Investing',
+            debitAccount: 'Standing Forces & Chartered Fleet',
+            creditAccount: 'Crown Fisc Cash Vault',
+            amount: bribeCost,
+            memo: `Bribed mutinous ${mc.name} to turn coats against ${employer.name}`,
+            counterparty: mc.name,
+          });
+          mc.contractedRealmId = enemyRealm.id;
+          mc.unpaidMonths = 0;
+          mc.arrearsGold = 0;
+          mercArmy.realmId = enemyRealm.id;
+          mercArmy.color = enemyRealm.color;
+          mercArmy.isDefender = activeEmployerWar?.defenderRealmId === enemyRealm.id;
+          mercArmy.isMutinous = false;
+          if (!w.history) w.history = [];
+          w.history.push({
+            id: generateUniqueId('hist_merc_flip'),
+            year: w.currentYear || 1042,
+            title: `Mercenary Treachery: ${mc.name} Turned Coats`,
+            category: 'War & Conquest',
+            description: `Starved of wages for three months by ${employer.name}, ${mc.captainName} and the ${mc.name} accepted ${bribeCost}g from ${enemyRealm.name} and wheeled their banners mid-campaign.`,
+            realmId: enemyRealm.id,
+          });
+        } else {
+          // Mutinous town occupation!
+          const employerBurgs = burgs.filter(
+            (b) => b.stateId === employer.id && !b.seizedByMercenaryId && !b.isCapital
+          );
+          const targetBurg =
+            employerBurgs.sort((a, b) => (b.treasury || 0) - (a.treasury || 0))[0] ||
+            burgs.find((b) => b.stateId === employer.id && !b.seizedByMercenaryId);
+          if (targetBurg) {
+            mc.isMutinous = true;
+            mc.seizedBurgId = targetBurg.id;
+            mc.seizedUntilYear = (w.currentYear || 1042) + 2;
+            targetBurg.seizedByMercenaryId = mc.id;
+            targetBurg.unrest = Math.min(100, (targetBurg.unrest || 0) + 25);
+            if (mercArmy) mercArmy.isMutinous = true;
+            if (!w.history) w.history = [];
+            w.history.push({
+              id: generateUniqueId('hist_merc_mutiny'),
+              year: w.currentYear || 1042,
+              title: `Mercenary Mutiny: ${mc.name} Seized ${targetBurg.name}`,
+              category: 'Great Cataclysm',
+              description: `After ${mc.unpaidMonths} months of unpaid arrears from ${employer.name}, ${mc.captainName} marched the ${mc.name} into ${targetBurg.name} and seized its municipal customs chest as surety.`,
+              realmId: employer.id,
+              rootCauseTag: 'mercenary_mutiny',
+            });
+          }
+        }
+      }
+    }
+  }
+}
+
 export function hireMercenaryCompany(
   rulerId: string,
-  companyId: MercenaryCompanyDef['id'],
+  companyId: MercenaryCompanyDef['id'] | string,
   world: WorldState
 ): { success: boolean; message: string; goldSpent?: number } {
   const ruler = world.characters?.find((c) => c.id === rulerId && c.isAlive);
   if (!ruler) return { success: false, message: 'Ruler not found.' };
 
-  const company = MERCENARY_COMPANIES.find((m) => m.id === companyId);
-  if (!company) return { success: false, message: 'Mercenary company not found.' };
+  const persistentList = ensureMercenaryCompaniesInitialized(world);
+  const persistentCompany = persistentList.find((m) => m.id === companyId);
+  const legacyDef = MERCENARY_COMPANIES.find((m) => m.id === companyId);
+
+  const companyName = persistentCompany?.name || legacyDef?.name;
+  const companyTroops = persistentCompany?.strength ?? legacyDef?.troops ?? 150;
+  const companyCat = persistentCompany?.regimentType || legacyDef?.category || 'Infantry';
+  const companyBaseCost = persistentCompany?.hiringFee || legacyDef?.goldCost || 140;
+  const companyVet = persistentCompany?.veterancy ?? legacyDef?.veterancy ?? 50;
+  if (!companyName) return { success: false, message: 'Mercenary company not found.' };
+  if (companyTroops < 25) {
+    return {
+      success: false,
+      message: `${companyName} is currently recuperating depleted ranks at ${world.burgs?.find((b) => b.id === persistentCompany?.homeBurgId)?.name || 'its muster camp'} (${companyTroops} men left).`,
+    };
+  }
+
+  if (persistentCompany?.isMutinous) {
+    const seizedName = world.burgs?.find((b) => b.id === persistentCompany.seizedBurgId)?.name || persistentCompany.seizedBurgId || 'a town';
+    return {
+      success: false,
+      message: `${persistentCompany.name} is currently mutinous and holding ${seizedName} in arrears.`,
+    };
+  }
+  if (persistentCompany?.contractedRealmId) {
+    const empName = world.realms?.find((r) => r.id === persistentCompany.contractedRealmId)?.name || 'another realm';
+    return {
+      success: false,
+      message: `${persistentCompany.name} is already under active contract to ${empName}.`,
+    };
+  }
 
   const realm = world.realms?.find((r) => r.rulerId === ruler.id || (ruler.role === 'Monarch' && r.id === ruler.realmId));
+  if (persistentCompany?.isSacredOrder && realm) {
+    if (persistentCompany.religionId && realm.religionId && persistentCompany.religionId !== realm.religionId) {
+      return {
+        success: false,
+        message: `${persistentCompany.name} refuses contract from ${realm.name} — they only serve co-religionists.`,
+      };
+    }
+  }
   const alreadyHiredThisYear = (world.history || []).some(
     (h) =>
       h.year === world.currentYear &&
-      h.title === `Mercenaries Hired: ${company.name}` &&
+      h.title === `Mercenaries Hired: ${companyName}` &&
       (h.primaryActorId === ruler.id || (realm && h.realmId === realm.id))
   );
   if (alreadyHiredThisYear) {
     return {
       success: false,
-      message: `${company.name} is already under contract for Year ${world.currentYear} AC.`,
+      message: `${companyName} is already under contract for Year ${world.currentYear} AC.`,
     };
   }
 
   const prestigeRank = getPrestigeRank(ruler.prestige);
-  const effectiveCost = Math.max(
-    40,
-    Math.round(company.goldCost * (1 - prestigeRank.mercenaryDiscountPct / 100))
+  const fightingRivalFaithDef = Boolean(
+    persistentCompany?.isSacredOrder &&
+      realm &&
+      (world.activeWars || []).some((war) => {
+        if (war.defenderRealmId !== realm.id) return false;
+        const foe = world.realms?.find((r) => r.id === war.attackerRealmId);
+        return Boolean(foe && foe.religionId !== realm.religionId);
+      })
   );
+  const fightingRivalFaith = Boolean(
+    persistentCompany?.isSacredOrder &&
+      realm &&
+      (world.activeWars || []).some((war) => {
+        if (war.attackerRealmId !== realm.id && war.defenderRealmId !== realm.id) return false;
+        const foeId = war.attackerRealmId === realm.id ? war.defenderRealmId : war.attackerRealmId;
+        const foe = world.realms?.find((r) => r.id === foeId);
+        return Boolean(foe && foe.religionId !== realm.religionId);
+      })
+  );
+  const orderDiscountMult = fightingRivalFaithDef ? 0 : fightingRivalFaith ? 0.5 : 1.0;
+  const effectiveCost = fightingRivalFaithDef
+    ? 0
+    : Math.max(
+        35,
+        Math.round(companyBaseCost * orderDiscountMult * (1 - prestigeRank.mercenaryDiscountPct / 100))
+      );
 
   const useCrownFisc = Boolean(realm);
   const treasury = Math.max(0, useCrownFisc ? (realm!.treasury ?? 0) : (ruler.treasury || 0));
@@ -376,7 +983,7 @@ export function hireMercenaryCompany(
   if (treasury < effectiveCost) {
     return {
       success: false,
-      message: `Insufficient ${useCrownFisc ? 'Crown Fisc' : 'treasury'}: chartering ${company.name} costs ${effectiveCost}g (Available: ${Math.round(treasury)}g).`,
+      message: `Insufficient ${useCrownFisc ? 'Crown Fisc' : 'treasury'}: chartering ${companyName} costs ${effectiveCost}g (Available: ${Math.round(treasury)}g).`,
     };
   }
 
@@ -388,13 +995,19 @@ export function hireMercenaryCompany(
       debitAccount: 'Standing Forces & Chartered Fleet',
       creditAccount: 'Crown Fisc Cash Vault',
       amount: effectiveCost,
-      memo: `Mercenary charter: ${company.name} (+${company.troops} ${company.category})`,
-      counterparty: company.name,
+      memo: `Mercenary charter: ${companyName} (+${companyTroops} ${companyCat})`,
+      counterparty: companyName,
     });
   } else {
     ruler.treasury = Math.round((treasury - effectiveCost) * 10) / 10;
   }
-  ruler.menAtArms = (ruler.menAtArms || 0) + company.troops;
+  ruler.menAtArms = (ruler.menAtArms || 0) + companyTroops;
+
+  if (persistentCompany && realm) {
+    persistentCompany.contractedRealmId = realm.id;
+    persistentCompany.unpaidMonths = 0;
+    persistentCompany.arrearsGold = 0;
+  }
 
   const activeArmy =
     (world.armies || []).find(
@@ -404,26 +1017,28 @@ export function hireMercenaryCompany(
       ? (world.armies || []).find((a) => !a.isReturning && !a.isGarrison && a.realmId === realm.id)
       : undefined);
   if (activeArmy) {
-    activeArmy.strength += company.troops;
+    activeArmy.strength += companyTroops;
+    if (persistentCompany) activeArmy.mercenaryCompanyId = persistentCompany.id;
+    activeArmy.isMercenary = true;
     if (!activeArmy.regiments) activeArmy.regiments = [];
     activeArmy.regiments.push({
       id: generateUniqueId('merc'),
-      category: company.category,
-      placeholderName: company.name,
-      count: company.troops,
-      maxCount: company.troops,
+      category: companyCat,
+      placeholderName: companyName,
+      count: companyTroops,
+      maxCount: companyTroops,
       morale: 100,
-      veterancy: 45,
+      veterancy: companyVet,
     });
   }
 
   if (!world.history) world.history = [];
-  world.history.unshift({
+  world.history.push({
     id: generateUniqueId('hist_merc'),
     year: world.currentYear,
-    title: `Mercenaries Hired: ${company.name}`,
+    title: `Mercenaries Hired: ${companyName}`,
     category: 'War & Conquest',
-    description: `${ruler.name} contracted the ${company.name} (+${company.troops} ${company.category}) for ${effectiveCost}g${prestigeRank.mercenaryDiscountPct > 0 ? ` (${prestigeRank.rank} -${prestigeRank.mercenaryDiscountPct}%)` : ''}.`,
+    description: `${ruler.name} contracted the ${companyName} (+${companyTroops} ${companyCat}) for ${effectiveCost}g${prestigeRank.mercenaryDiscountPct > 0 ? ` (${prestigeRank.rank} -${prestigeRank.mercenaryDiscountPct}%)` : ''}.`,
     primaryActorId: ruler.id,
     realmId: ruler.realmId,
   });
@@ -431,7 +1046,7 @@ export function hireMercenaryCompany(
   return {
     success: true,
     goldSpent: effectiveCost,
-    message: `Chartered ${company.name} (+${company.troops} ${company.category}) for ${effectiveCost}g${prestigeRank.mercenaryDiscountPct > 0 ? ` (-${prestigeRank.mercenaryDiscountPct}% ${prestigeRank.rank} discount)` : ''}!`,
+    message: `Chartered ${companyName} (+${companyTroops} ${companyCat}) for ${effectiveCost}g${prestigeRank.mercenaryDiscountPct > 0 ? ` (-${prestigeRank.mercenaryDiscountPct}% ${prestigeRank.rank} discount)` : ''}!`,
   };
 }
 
@@ -572,7 +1187,10 @@ export function buildArmyRegiments(
   const originRealmName = originRealm?.name || `${commander.houseName || 'Crown'} Realm`;
   const originCulture = originRealm?.culture || 'Imperial';
 
-  const safeManpower = Math.max(40, Math.round(totalManpower));
+  const authority = originRealm?.realmLaws?.authority || world.realmLaws?.authority;
+  const authorityLevyMult =
+    authority === 'Absolute' ? 1.12 : authority === 'High' ? 1.06 : authority === 'Autonomous' ? 0.88 : 0.96;
+  const safeManpower = Math.max(40, Math.round(totalManpower * authorityLevyMult));
   let levyCount = Math.round(safeManpower * 0.44);
   const infantryCount = Math.round(safeManpower * 0.24);
   const spearCount = Math.round(safeManpower * 0.14);
@@ -712,14 +1330,54 @@ export function resolveTacticalFieldBattle(
     army.realmId,
     world
   );
-  const { effectiveCommander: effectiveDefender } = getActiveArmyCommander(
+  const { effectiveCommander: rawEffectiveDefender } = getActiveArmyCommander(
     defenderLeader,
     defenderLeader?.realmId,
-    world
+    world,
+    attackerCommander?.id
   );
+  const effectiveDefender =
+    rawEffectiveDefender && attackerCommander && rawEffectiveDefender.id === attackerCommander.id
+      ? undefined
+      : rawEffectiveDefender;
+  if (attackerCommander && army.commanderId !== attackerCommander.id) {
+    army.commanderId = attackerCommander.id;
+    army.commanderName = attackerCommander.name;
+  }
+
+  const activeWarForSelfCheck = (world.activeWars || []).find(
+    (war) =>
+      war.id === army.warId ||
+      (war.attackerLeaderId === army.attackerId && war.defenderLeaderId === army.defenderId) ||
+      (war.attackerLeaderId === army.defenderId && war.defenderLeaderId === army.attackerId)
+  );
+  const isSameCommandSelfFight =
+    Boolean(army.attackerId && targetHolding.ownerId && army.attackerId === targetHolding.ownerId && !army.isDefender) ||
+    Boolean(
+      nominalAttacker?.id &&
+        defenderLeader?.id &&
+        nominalAttacker.id === defenderLeader.id &&
+        (!activeWarForSelfCheck || activeWarForSelfCheck.attackerRealmId !== activeWarForSelfCheck.defenderRealmId)
+    );
 
   const defProv = world.provinces?.find((p) => p.id === targetHolding.provinceId);
   const terrain = defProv?.terrain || 'Plains';
+
+  if (isSameCommandSelfFight) {
+    return {
+      id: generateUniqueId('report_standdown'),
+      year: world.currentYear,
+      attackerWon: false,
+      terrain,
+      attackerCasualties: 0,
+      defenderCasualties: 0,
+      attackerRemainingStrength: Math.round(army.strength || 0),
+      defenderRemainingStrength: targetHolding.baseLevy || 40,
+      attackerTactic: army.tactic || 'Standard Line',
+      defenderTactic: 'Shieldwall',
+      narrativeSummary: `${attackerCommander?.name || 'The marching host'} stood down at ${targetHolding.name}, finding friendly banners already holding the gate.`,
+    };
+  }
 
   let attackerPower = 0;
   for (const reg of army.regiments || []) {
@@ -772,6 +1430,34 @@ export function resolveTacticalFieldBattle(
     defenderPower *= 1 - Math.min(0.25, ((defRealm!.warExhaustion || 0) - 15) * 0.003);
   }
 
+  // Lifestyle Masteries & Military Technologies in tactical field combat
+  const atkEff = atkRealm ? getRealmEffectiveMasteries(atkRealm, world) : null;
+  const defEff = defRealm ? getRealmEffectiveMasteries(defRealm, world) : null;
+  if (atkEff) {
+    const drillBonus = 0.1 * atkEff.strength('field_drillmaster');
+    const warlordBonus = 0.14 * atkEff.strength('sovereign_warlord');
+    const ordnanceBonus = 0.08 * atkEff.strength('artillery_ordnance_master');
+    const strategistBonus = 0.18 * atkEff.strength('immortal_strategist');
+    attackerPower *= 1 + drillBonus + warlordBonus + ordnanceBonus + strategistBonus;
+  } else if (hasActiveMastery(attackerCommander, 'field_drillmaster')) {
+    attackerPower *= 1.1;
+  }
+  if (realmHasTech(atkRealm?.id, 'plate_and_windlass', world)) {
+    attackerPower *= 1.14;
+  }
+  if (defEff) {
+    const defDrill = 0.1 * defEff.strength('field_drillmaster');
+    const bastionBonus = 0.2 * defEff.strength('iron_bastion_marshal');
+    const marchBonus = 0.15 * defEff.strength('march_ward_commander');
+    const strategistBonus = 0.18 * defEff.strength('immortal_strategist');
+    defenderPower *= 1 + defDrill + bastionBonus + marchBonus + strategistBonus;
+  }
+  if (hasBurgTech(matchingBurg, 'trace_italienne_bastions')) {
+    defenderPower *= 1.4;
+  } else if (realmHasTech(defRealm?.id, 'plate_and_windlass', world)) {
+    defenderPower *= 1.12;
+  }
+
   const activeWar = (world.activeWars || []).find(
     (war) =>
       war.id === army.warId ||
@@ -780,8 +1466,10 @@ export function resolveTacticalFieldBattle(
   );
   const atkRealmId = atkRealm?.id || attackerCommander?.realmId;
   const defRealmId = defRealm?.id || defenderLeader?.realmId;
+  const isCivilWar = Boolean(activeWar && activeWar.attackerRealmId === activeWar.defenderRealmId);
   const areSameTeam = Boolean(
-    activeWar &&
+    !isCivilWar &&
+      activeWar &&
       atkRealmId &&
       defRealmId &&
       (([activeWar.attackerRealmId, ...(activeWar.attackerAlliedRealmIds || [])].includes(atkRealmId) &&
@@ -790,7 +1478,8 @@ export function resolveTacticalFieldBattle(
           [activeWar.defenderRealmId, ...(activeWar.defenderAlliedRealmIds || [])].includes(defRealmId)))
   );
   const areAlliedRealms = Boolean(
-    atkRealmId &&
+    !isCivilWar &&
+      atkRealmId &&
       defRealmId &&
       (atkRealmId === defRealmId ||
         areSameTeam ||
@@ -841,6 +1530,7 @@ export function resolveTacticalFieldBattle(
     roundNumber: (activeWar?.battlesFought || 0) + 1,
     waypointTerrainLabel: currentWaypoint?.terrainLabel,
     hasRiverCell: currentWaypoint?.terrainLabel === 'River Ford',
+    isSiegeDefense: true,
   });
 
   const { attackerWon, roundReport, atkProfile } = resolved;
@@ -938,6 +1628,27 @@ export function resolveTacticalFieldBattle(
     }),
   ];
 
+  if (attackerCommander) {
+    awardLifestyleDeed(
+      attackerCommander,
+      'Martial',
+      attackerWon ? `Field victory at ${targetHolding.name}` : `Commanded engagement at ${targetHolding.name}`,
+      attackerWon ? 16 : 7,
+      world,
+      true
+    );
+  }
+  if (effectiveDefender) {
+    awardLifestyleDeed(
+      effectiveDefender,
+      'Martial',
+      !attackerWon ? `Defended ${targetHolding.name} against siege host` : `Held line at ${targetHolding.name}`,
+      !attackerWon ? 16 : 6,
+      world,
+      true
+    );
+  }
+
   const duel: BattleDuelResult | undefined = roundReport.duelReport
     ? {
         commanderWon: roundReport.duelReport.winnerSide === 'attacker',
@@ -969,25 +1680,29 @@ export function resolveTacticalFieldBattle(
     windDirection: roundReport.environment.wind,
     frontageCap: roundReport.environment.frontageCap,
     tacticalSummary: resolved.tacticalSummary,
+    tacticalNarrative: roundReport.tacticalNarrative,
+    turningPoint: roundReport.turningPointSummary,
     diceSwingPct: roundReport.shockMargin * 3,
     plunderedGold,
     retreatHazardNotes: roundReport.retreatHazards.length > 0 ? roundReport.retreatHazards : undefined,
     lootedOrSurrenderOutcome,
     roundReport,
     narrativeSummary: attackerWon
-      ? `VICTORY AT ${targetHolding.name.toUpperCase()}: ${atkLabel} (${attackerTactic}) broke ${defLabel} (${defenderTactic}) across ${terrain}. ${rollContext}. Enemy lost ${defenderCasualties} men.${traitNotes.length > 0 ? ` ${traitNotes[0]}.` : ''}`
-      : `DEFEAT AT ${targetHolding.name.toUpperCase()}: ${defLabel} (${defenderTactic}) repulsed ${atkLabel} (${attackerTactic}) across ${terrain}. ${rollContext}. Attackers lost ${attackerCasualties} men.${traitNotes.length > 0 ? ` ${traitNotes[0]}.` : ''}`,
+      ? `VICTORY AT ${targetHolding.name.toUpperCase()}: ${atkLabel} (${attackerTactic}) broke ${defLabel} (${defenderTactic}) across ${terrain}. ${roundReport.turningPointSummary || rollContext} Enemy lost ${defenderCasualties} men.${traitNotes.length > 0 ? ` ${traitNotes[0]}.` : ''}`
+      : `DEFEAT AT ${targetHolding.name.toUpperCase()}: ${defLabel} (${defenderTactic}) repulsed ${atkLabel} (${attackerTactic}) across ${terrain}. ${roundReport.turningPointSummary || rollContext} Attackers lost ${attackerCasualties} men.${traitNotes.length > 0 ? ` ${traitNotes[0]}.` : ''}`,
   };
   army.lastBattleReport = report;
 
   const battleCivLosses = atkProfile.triggersThreeDaysPlunder ? Math.round(plunderedGold * 1.4) : 0;
   if (!world.history) world.history = [];
-  world.history.unshift({
+  world.history.push({
     id: generateUniqueId('hist_battle'),
     year: world.currentYear,
     title: `Battle of ${targetHolding.name}: ${attackerWon ? 'Attacker Victory' : 'Defender Repulse'}`,
     category: 'War & Conquest',
-    description: report.narrativeSummary,
+    description: roundReport.tacticalNarrative
+      ? `${report.narrativeSummary}\n\n${roundReport.tacticalNarrative}`
+      : report.narrativeSummary,
     primaryActorId: attackerCommander?.id,
     secondaryActorId: effectiveDefender?.id,
     realmId: attackerCommander?.realmId,
@@ -1028,11 +1743,13 @@ export function resolveTacticalFieldBattle(
       attackerCasualties,
       defenderCasualties,
       tacticalSummary: resolved.tacticalSummary,
+      tacticalNarrative: roundReport.tacticalNarrative,
+      turningPoint: roundReport.turningPointSummary,
       duelSummary: duel?.outcomeDescription,
       traitNotes: traitNotes.length > 0 ? traitNotes : undefined,
       roundReport,
     };
-    activeWar.battleLog = [battleRec, ...(activeWar.battleLog || [])].slice(0, 24);
+    activeWar.battleLog = [battleRec, ...(activeWar.battleLog || [])].slice(0, 120);
 
     const isDefenderArmy = army.isDefender === true || activeWar.defenderLeaderId === army.attackerId;
     const warAttackerWon = isDefenderArmy ? !attackerWon : attackerWon;
@@ -1058,9 +1775,12 @@ export function resolveTacticalFieldBattle(
       warChronicleEv.warRecord.totalCasualties +=
         attackerCasualties + defenderCasualties + battleCivLosses;
       warChronicleEv.warRecord.chapters.push({
+        id: generateUniqueId('wch'),
         year: world.currentYear,
         title: `Battle of ${targetHolding.name}: ${attackerWon ? 'Attacker Victory' : 'Defender Repulse'}`,
-        summary: report.narrativeSummary,
+        summary: roundReport.tacticalNarrative
+          ? `${report.narrativeSummary} — ${roundReport.turningPointSummary || ''}\n${roundReport.phase2Narrative || ''}`
+          : report.narrativeSummary,
       });
     }
     recomputeWarScores(world);
@@ -1237,18 +1957,21 @@ export function isBlockingFortifiedSettlement(
   return { blocks: false, tier, garrison, reason: '' };
 }
 
+export const SIEGE_GARRISON_MIN_RATIO = 2.2;
+
 /**
- * Computes the proportional or greater besieging force required to invest and pin
+ * Computes the besieging force required to invest and pin
  * a fortified castle or walled garrisoned settlement.
+ * Besiegers must always field at least 2.2x the garrison strength.
  */
 export function computeRequiredSiegeForce(garrison: number, fortTier: number): number {
-  const safeGarrison = Math.max(80, garrison);
-  const mult = 1.25 + Math.max(0, fortTier - 1) * 0.25; // Tier 1: 1.25x, Tier 2: 1.5x, Tier 3: 1.75x, Tier 4: 2.0x
-  return Math.max(160, Math.ceil(safeGarrison * mult));
+  const safeGarrison = Math.max(40, Math.round(garrison));
+  const mult = Math.max(SIEGE_GARRISON_MIN_RATIO, SIEGE_GARRISON_MIN_RATIO + Math.max(0, fortTier - 1) * 0.2);
+  return Math.ceil(safeGarrison * mult);
 }
 
 export class SiegeAndPeaceEngine {
-  static startSiege(army: Army, holding: Holding, defenderLeader: Character, w: WorldState): SiegeState {
+  static startSiege(army: Army, holding: Holding, defenderLeader: Character, w: WorldState): SiegeState | null {
     if (!w.activeSieges) w.activeSieges = [];
     const existingSiege = w.activeSieges.find(
       (s) => s.holdingId === holding.id && s.besiegerArmyId === army.id
@@ -1259,14 +1982,32 @@ export class SiegeAndPeaceEngine {
       (b) => b.id === holding.id || `holding_${b.id}` === holding.id || holding.id.endsWith(b.id)
     );
     const castleTier = getCastleFortificationTier(holding, matchingBurg);
+    const isCapitalSeat = Boolean(
+      matchingBurg?.isCapital ||
+        matchingBurg?.type === 'Capital Citadel' ||
+        (matchingBurg && (w.realms || []).some((r) => r.capitalBurgId === matchingBurg.id))
+    );
     const fortLevel = Math.max(
       castleTier,
       holding.estateType === 'Castle' ? 2 : holding.estateType === 'City' ? 2 : 1
-    );
-    const garrisonSize = Math.max(
+    ) + (isCapitalSeat ? 2 : 0);
+    const rawGarrisonSize = Math.max(
       40,
       holding.baseLevy || matchingBurg?.garrisonCount || Math.round((matchingBurg?.population || 2500) * 0.015)
     );
+    const defRealm = matchingBurg ? w.realms?.find((r) => r.id === matchingBurg.stateId) : undefined;
+    const defAuthority = defRealm?.realmLaws?.authority || w.realmLaws?.authority;
+    const garrisonAuthMult =
+      defAuthority === 'Absolute' ? 1.12 : defAuthority === 'High' ? 1.06 : defAuthority === 'Autonomous' ? 0.88 : 0.96;
+    const garrisonSize = Math.max(
+      40,
+      Math.round((isCapitalSeat ? Math.round(rawGarrisonSize * 1.5) : rawGarrisonSize) * garrisonAuthMult)
+    );
+    const minBesiegerForce = Math.ceil(garrisonSize * SIEGE_GARRISON_MIN_RATIO);
+    if ((army.strength || 0) < minBesiegerForce) {
+      return null;
+    }
+    const baseProvisions = holding.estateType === 'Castle' || fortLevel >= 2 ? 8 + fortLevel * 2 : 6;
     const siege: SiegeState = {
       id: generateUniqueId('siege'),
       holdingId: holding.id,
@@ -1278,7 +2019,7 @@ export class SiegeAndPeaceEngine {
       fortLevel,
       garrisonCount: garrisonSize,
       maxGarrison: garrisonSize,
-      provisionsMonths: holding.estateType === 'Castle' || fortLevel >= 2 ? 8 + fortLevel * 2 : 6,
+      provisionsMonths: baseProvisions + (isCapitalSeat ? 14 : 0),
       wallIntegrity: 100,
       monthsActive: 0,
       diseaseOutbreak: false,
@@ -1295,7 +2036,7 @@ export class SiegeAndPeaceEngine {
       burg.monthsOfFoodReserves = siege.provisionsMonths;
     }
 
-    w.history.unshift({
+    w.history.push({
       id: generateUniqueId('hist_siege_start'),
       year: w.currentYear,
       title: `Siege Laid: ${holding.name}`,
@@ -1313,15 +2054,21 @@ export class SiegeAndPeaceEngine {
   static step(w: WorldState, monthsDelta: number = 1): void {
     if (!w.activeSieges) return;
     const delta = Math.max(1, monthsDelta);
+    const blockadedBurgIds = new Set<string>();
+    for (const war of w.activeWars || []) {
+      for (const bid of war.blockadedBurgIds || []) blockadedBurgIds.add(bid);
+    }
 
     for (let i = w.activeSieges.length - 1; i >= 0; i--) {
       const siege = w.activeSieges[i];
+      if (!siege) continue;
       siege.monthsActive += delta;
-      siege.provisionsMonths = Math.max(0, siege.provisionsMonths - delta);
 
       const besiegerArmy = (w.armies || []).find((a) => a.id === siege.besiegerArmyId);
       const holding = (w.holdings || []).find((h) => h.id === siege.holdingId);
       const burg = w.burgs?.find((b) => b.id === siege.holdingId || `holding_${b.id}` === siege.holdingId);
+      const provisionDrain = burg && blockadedBurgIds.has(burg.id) ? delta * 2 : delta;
+      siege.provisionsMonths = Math.max(0, siege.provisionsMonths - provisionDrain);
 
       if (!holding || !besiegerArmy) {
         if (burg) {
@@ -1332,9 +2079,33 @@ export class SiegeAndPeaceEngine {
         continue;
       }
 
-      // Proportional besieging force check: an under-strength force cannot tighten the siege
-      const hasProportionalForce = besiegerArmy.strength >= Math.max(80, Math.round(siege.garrisonCount * 0.95));
-      const siegeEfficiency = hasProportionalForce ? 1.0 : 0.2;
+      // Minimum besieging force requirement: besiegers must maintain at least 2.2x the current garrison
+      const minRequiredForce = Math.ceil(Math.max(40, siege.garrisonCount) * SIEGE_GARRISON_MIN_RATIO);
+      if ((besiegerArmy.strength || 0) < minRequiredForce) {
+        if (burg) {
+          burg.foodSecurity = 'SECURE';
+          burg.isStarving = false;
+        }
+        w.activeSieges.splice(i, 1);
+        if (besiegerArmy.isSiegeDetachment) {
+          besiegerArmy.isSiegeDetachment = false;
+        }
+        w.history.push({
+          id: generateUniqueId('hist_siege_lifted'),
+          year: w.currentYear,
+          title: `Siege Lifted: ${holding.name}`,
+          category: 'War & Conquest',
+          description: `With besieging ranks depleted below the strength needed to invest ${holding.name} (${Math.round(besiegerArmy.strength || 0).toLocaleString()} troops against a garrison of ${Math.round(siege.garrisonCount).toLocaleString()}), the siege lines were abandoned.`,
+          primaryActorId: siege.attackerCommanderId,
+          secondaryActorId: siege.defenderLeaderId,
+          realmId: w.provinces?.find((p) => p.id === holding.provinceId)?.realmId ?? burg?.stateId,
+        });
+        continue;
+      }
+
+      // Extended invading campaign logistics strain slows siege works by up to 40%
+      const logisticsStrain = Math.max(0, Math.min(1, besiegerArmy.logisticsStrain || 0));
+      const siegeEfficiency = 1.0 - logisticsStrain * 0.4;
 
       const defenderRealm = w.realms?.find(
         (r) =>
@@ -1350,10 +2121,65 @@ export class SiegeAndPeaceEngine {
       const siegeEngines = (besiegerArmy.regiments || []).filter((r) => r.category === 'Siege');
       const besiegerCmd = w.characters.find((c) => c.id === siege.attackerCommanderId || c.id === besiegerArmy.commanderId);
       const defenderCmd = w.characters.find((c) => c.id === siege.defenderLeaderId);
+      const besiegerRealm = w.realms?.find((r) => r.id === (besiegerArmy.realmId || besiegerCmd?.realmId));
+      const besiegerCult = CultureEngine.getCompiledCulture(
+        w,
+        besiegerCmd?.cultureId || besiegerRealm?.cultureId || besiegerRealm?.culture
+      );
+      const defenderCult = CultureEngine.getCompiledCulture(
+        w,
+        defenderCmd?.cultureId || burg?.cultureId || defenderRealm?.cultureId || defenderRealm?.culture
+      );
+      const defenderRel = ReligionEngine.getCompiledReligion(
+        w,
+        defenderCmd?.realmReligionId || burg?.religionId || defenderRealm?.religionId || defenderRealm?.religion
+      );
+      const cultSiegeAtkMult = 1 + (besiegerCult?.siegeAttackBonus || 0) / 100;
+      const cultRelDefMult =
+        1 / (1 + ((defenderCult?.siegeDefenseBonus || 0) + (defenderRel?.siegeDefenseBonus || 0)) / 100);
       const besiegerProfile = evaluateCommanderWarfareProfile(besiegerCmd, besiegerArmy, undefined, w);
+      const atkRealmEff = besiegerRealm ? getRealmEffectiveMasteries(besiegerRealm, w) : null;
+      const defRealmEff = defenderRealm ? getRealmEffectiveMasteries(defenderRealm, w) : null;
+      const sapperMult =
+        1 +
+        (atkRealmEff ? 0.25 * atkRealmEff.strength('siege_sapper_captain') : 0) +
+        (atkRealmEff ? 0.2 * atkRealmEff.strength('artillery_ordnance_master') : 0) +
+        (atkRealmEff ? 0.15 * atkRealmEff.strength('turncoat_paymaster') : 0) +
+        (atkRealmEff ? 0.2 * atkRealmEff.strength('sovereign_of_whispers') : 0);
+      const hasTrebuchet = realmHasTech(besiegerRealm?.id, 'counterweight_trebuchet', w);
+      const hasBombards = realmHasTech(besiegerRealm?.id, 'corved_bombards', w);
+      const techAtkSiegeMult = (hasTrebuchet ? 1.28 : 1.0) * (hasBombards ? 1.45 : 1.0);
+      const hasStarFort = hasBurgTech(burg, 'trace_italienne_bastions');
+      const techDefSiegeMult =
+        (hasStarFort ? 0.65 : 1.0) /
+        (1 +
+          (defRealmEff ? 0.2 * defRealmEff.strength('iron_bastion_marshal') : 0) +
+          (defRealmEff ? 0.12 * defRealmEff.strength('march_ward_commander') : 0));
+
       const siegeSpeedMult = 1 + besiegerProfile.siegeSpeedBonus;
-      const wallDmg = (4 + siegeEngines.length * 8) * delta * siegeEfficiency * besiegerSupply.siegeProgressMult * charterWallMult * siegeSpeedMult;
+      const isCapitalSiege = Boolean(
+        burg?.isCapital ||
+          burg?.type === 'Capital Citadel' ||
+          (defenderRealm && burg && defenderRealm.capitalBurgId === burg.id)
+      );
+      const capitalWallMult = isCapitalSiege ? (hasBombards ? 0.8 : 0.62) : 1.0;
+      const wallDmg =
+        (6 + siegeEngines.length * 9) *
+        delta *
+        siegeEfficiency *
+        besiegerSupply.siegeProgressMult *
+        charterWallMult *
+        capitalWallMult *
+        siegeSpeedMult *
+        sapperMult *
+        techAtkSiegeMult *
+        techDefSiegeMult *
+        cultSiegeAtkMult *
+        cultRelDefMult;
       siege.wallIntegrity = Math.max(0, siege.wallIntegrity - wallDmg);
+      if (hasBombards && siege.wallIntegrity <= 20 && burg) {
+        burg.lastBombardBreachYear = w.currentYear;
+      }
       if (burg) {
         applyWarDevastationToBurg(burg, 'siege_month', w);
         // Monthly foraging, countryside raiding & siege attrition cause civilian + garrison population losses
@@ -1393,17 +2219,19 @@ export class SiegeAndPeaceEngine {
       }
 
       // Disease outbreak in camp lines
-      if (siege.monthsActive >= 4 && Math.random() < 0.08) {
+      if (siege.monthsActive >= 4 && worldRand(w, 'siege_tick', siege.holdingId, 'disease') < 0.08) {
         siege.diseaseOutbreak = true;
         besiegerArmy.strength = Math.max(50, Math.round(besiegerArmy.strength * 0.90));
       }
 
-      // Chivalric Honorable Keep Surrender (Diplomacy >= 14 raises early surrender when walls weakened or starving; Sadistic refuses surrender)
+      // Chivalric Honorable Keep Surrender (sovereign capitals refuse easy early surrender)
       const chivalricSurrender =
+        !isCapitalSiege &&
         !besiegerProfile.triggersThreeDaysPlunder &&
         besiegerProfile.chivalricSurrenderBonusPct > 0 &&
         (siege.wallIntegrity <= 38 || siege.provisionsMonths <= 0) &&
-        Math.random() < besiegerProfile.chivalricSurrenderBonusPct / 100;
+        worldRand(w, 'siege_tick', siege.holdingId, 'chivalric_surrender') <
+          besiegerProfile.chivalricSurrenderBonusPct / 100;
 
       // Capitulation condition
       if (chivalricSurrender || (siege.wallIntegrity <= 15 && siege.garrisonCount < siege.maxGarrison * 0.3) || siege.garrisonCount <= 25) {
@@ -1418,7 +2246,7 @@ export class SiegeAndPeaceEngine {
     const nominalAttacker = w.characters.find((c) => c.id === siege.attackerCommanderId);
     const { effectiveCommander: attacker } = getActiveArmyCommander(nominalAttacker, army.realmId, w);
     const defender = w.characters.find((c) => c.id === siege.defenderLeaderId);
-    const occupierRealmId = attacker?.realmId || w.realms.find((r) => r.rulerId === army.attackerId)?.id;
+    const occupierRealmId = army.realmId || attacker?.realmId || w.realms.find((r) => r.rulerId === army.attackerId)?.id;
     const atkProfile = evaluateCommanderWarfareProfile(attacker, army, undefined, w);
 
     const effectiveHonorable = honorableSurrender || (atkProfile.sparesKeepOnSurrender && !atkProfile.triggersThreeDaysPlunder);
@@ -1446,6 +2274,92 @@ export class SiegeAndPeaceEngine {
       });
       matchingBurg.isStarving = false;
       matchingBurg.foodSecurity = 'SECURE';
+
+      if (occupierRealmId) {
+        leakGuildSecretOnConquest(matchingBurg, occupierRealmId, w);
+        captureRelicOnSiege(w, matchingBurg.id, occupierRealmId);
+      }
+      if (!effectiveHonorable) {
+        const adjIds = (w.tradeNetwork?.routes || [])
+          .filter((rt) => rt.fromBurgId === matchingBurg.id || rt.toBurgId === matchingBurg.id)
+          .map((rt) => (rt.fromBurgId === matchingBurg.id ? rt.toBurgId : rt.fromBurgId));
+        handleSackBrainDrain(matchingBurg, w, adjIds);
+      }
+    }
+
+    // V17.5 Religion & Culture Siege Fall Aftermath: Captive Labor & Wardship Discipline
+    const atkRealm = w.realms?.find((r) => r.id === occupierRealmId);
+    if (atkRealm && matchingBurg) {
+      const atkCult = CultureEngine.getCompiledCulture(
+        w,
+        attacker?.cultureId || atkRealm.cultureId || atkRealm.culture
+      );
+      const atkRel = ReligionEngine.getCompiledReligion(
+        w,
+        atkRealm.religionId || atkRealm.religion
+      );
+      const atkLaws = ReligionEngine.resolveReligiousSocialLaws(
+        w,
+        atkRealm.religionId || atkRealm.religion,
+        CultureEngine.toLawOverrides(atkCult)
+      );
+      const defRel = ReligionEngine.getCompiledReligion(
+        w,
+        matchingBurg.religionId || defender?.realmReligionId
+      );
+      const sameFaith = Boolean(
+        (atkRel && defRel && atkRel.id === defRel.id) ||
+          (atkRealm.religionId && matchingBurg.religionId === atkRealm.religionId)
+      );
+      const isBrutalSack =
+        !effectiveHonorable &&
+        (conductReport?.conductTier === 'Brutal Sack & Atrocities' || atkProfile.triggersThreeDaysPlunder);
+
+      if (
+        atkLaws.laborPolicy === 'bonded_labor' ||
+        (atkLaws.laborPolicy === 'captive_tribute' && !sameFaith)
+      ) {
+        const rawCap = Math.round((matchingBurg.population || 500) * 0.08);
+        const takenCaptives = Math.min(rawCap, Math.max(0, (matchingBurg.population || 500) - 80));
+        if (takenCaptives > 0) {
+          matchingBurg.population = Math.max(80, (matchingBurg.population || 500) - takenCaptives);
+          const captiveGold = Math.round(takenCaptives * 0.15);
+          if (captiveGold > 0 && atkRealm.treasury !== undefined) {
+            atkRealm.treasury += captiveGold;
+            recordRealmBudgetExtra(atkRealm, w, 'plunderAndIndemnityIncome', captiveGold);
+            recordRealmJournalEntry(atkRealm, w, {
+              statementScope: 'Operating',
+              debitAccount: 'Crown Fisc Cash Vault',
+              creditAccount: 'War Plunder & Requisitions Revenue',
+              amount: captiveGold,
+              memo: `Captive tribute levies at fall of ${matchingBurg.name}`,
+              counterparty: attacker?.name || 'Besieging Host',
+            });
+          }
+          atkRealm.bondedLaborPool = (atkRealm.bondedLaborPool || 0) + takenCaptives;
+        }
+      } else if (atkLaws.laborPolicy === 'captive_tribute' && sameFaith && isBrutalSack) {
+        atkRealm.unrestPenalty = (atkRealm.unrestPenalty || 0) + 12;
+        if (attacker) attacker.piety = Math.max(0, (attacker.piety || 0) - 240);
+      }
+
+      if (isBrutalSack && atkRel?.tabooIds.includes('sanctuary_ward_breach')) {
+        if (attacker) {
+          attacker.piety = Math.max(0, (attacker.piety || 0) - 320);
+          const vt = attacker.v17Traits || [];
+          if (!vt.includes('Oathbreaker_of_Arms')) vt.push('Oathbreaker_of_Arms');
+          attacker.v17Traits = vt;
+        }
+        w.history.push({
+          id: generateUniqueId('hist_sanctuary_breach'),
+          year: w.currentYear,
+          title: `Sanctuary Breach at ${matchingBurg.name}`,
+          category: 'Religious Schism',
+          description: `At the fall of ${matchingBurg.name}, undisciplined levies breached the ${atkRel.sacredText}'s strict protections of wardship and sanctuary, prompting immediate ecclesiastical censure.`,
+          primaryActorId: attacker?.id,
+          realmId: atkRealm.id,
+        });
+      }
     }
 
     // Recalculate feudal demesne so occupied holdings lose tax & levy output for their owner
@@ -1480,6 +2394,7 @@ export class SiegeAndPeaceEngine {
       if ((attacker.siegesWon || 0) >= 3 || (attacker.battlesWon || 0) >= 3) {
         maybeAwardEpithet(attacker, 'siege_victor', w);
       }
+      awardLifestyleDeed(attacker, 'Martial', `Captured ${holding.name} after ${siege.monthsActive} months of siege`, 22, w, true);
     }
     if (defender) {
       defender.stress = Math.min(300, (defender.stress || 0) + 60);
@@ -1516,10 +2431,11 @@ export class SiegeAndPeaceEngine {
         : conductReport?.conductTier === 'Unchecked Pillaging'
         ? `Pillaged: ${holding.name}`
         : `Occupied: ${holding.name}`;
-    const siegeFallSummary = `The ramparts of ${holding.name} fell after ${siege.monthsActive} months of siege to ${attacker?.name || 'the besieger'}.${conductText}`;
+    const siegeFallSummary = `After ${siege.monthsActive} months of circumvallation, counter-mines, and starved sorties, ${attacker?.name || 'the besieging host'} carried the breached ramparts of ${holding.name} against ${defender?.name || 'its steadfast defenders'} (${siegeAtkLosses} besiegers and ${siegeDefLosses} garrison defenders fallen).${conductText}`;
 
-    w.history.unshift({
-      id: generateUniqueId('hist_siege_fall'),
+    const siegeFallEventId = generateUniqueId('hist_siege_fall');
+    w.history.push({
+      id: siegeFallEventId,
       year: w.currentYear,
       title: siegeFallTitle,
       category: 'War & Conquest',
@@ -1535,6 +2451,22 @@ export class SiegeAndPeaceEngine {
         totalCasualties: siegeAtkLosses + siegeDefLosses + siegeCivLosses,
       },
     });
+    if (matchingBurg) {
+      registerDopplerWave(w, {
+        sourceEventId: siegeFallEventId,
+        waveType: 'war',
+        tag: effectiveHonorable ? 'reputation' : 'coercion',
+        sourceBurgId: matchingBurg.id,
+        sourceRealmId: defender?.realmId || matchingBurg.stateId,
+        intensity: effectiveHonorable ? 0.28 : 0.78,
+        epicenterChannel: effectiveHonorable ? 'autonomy' : 'subsistence',
+        nearChannel: 'dignity',
+        midChannel: 'subsistence',
+        tailChannel: 'autonomy',
+        tailTag: 'reputation',
+        label: `Fall of ${matchingBurg.name}`,
+      });
+    }
     // RECOMPUTE WAR SCORE DYNAMICALLY FROM ALL OCCUPIED HOLDINGS, PROVINCES & BATTLES
     const activeWar = (w.activeWars || []).find(
       (war) =>
@@ -1551,6 +2483,7 @@ export class SiegeAndPeaceEngine {
         warChronicleEv.warRecord.totalCasualties +=
           siegeAtkLosses + siegeDefLosses + siegeCivLosses;
         warChronicleEv.warRecord.chapters.push({
+          id: generateUniqueId('wch'),
           year: w.currentYear,
           title: siegeFallTitle,
           summary: siegeFallSummary,
@@ -1589,8 +2522,10 @@ export class SiegeAndPeaceEngine {
 
       // Decisive victory threshold (Peace treaty auto-enforced when combined War Score hits ±100%)
       if (activeWar.warScore >= 100 || activeWar.warScore <= -100) {
-        const trueVictor = activeWar.warScore >= 100 ? attacker : defender;
-        const trueLoser = activeWar.warScore >= 100 ? defender : attacker;
+        const warAtkLeader = w.characters.find((c) => c.id === activeWar.attackerLeaderId);
+        const warDefLeader = w.characters.find((c) => c.id === activeWar.defenderLeaderId);
+        const trueVictor = activeWar.warScore >= 100 ? (warAtkLeader || attacker) : (warDefLeader || defender);
+        const trueLoser = activeWar.warScore >= 100 ? (warDefLeader || defender) : (warAtkLeader || attacker);
         SiegeAndPeaceEngine.signPeaceTreaty(trueVictor, trueLoser, holding, w, activeWar);
         w.activeWars = w.activeWars?.filter((war) => war.id !== activeWar.id);
         warEnded = true;
@@ -1714,32 +2649,243 @@ export class SiegeAndPeaceEngine {
       }
     }
 
-    // 1. Transfer ALL contested holdings / casus bellis bundled in this single war
-    const allTargetIds = new Set<string>([
-      contestedHolding.id,
-      ...(activeWar?.targetHoldingIds || []),
-    ]);
+    const treatyYear = w.currentYear || 1042;
+    const isDefenderVictory = Boolean(
+      activeWar &&
+      (resolvedVictor.id === activeWar.defenderLeaderId ||
+       resolvedVictor.realmId === activeWar.defenderRealmId)
+    );
 
-    for (const hid of allTargetIds) {
-      transferHoldingSovereignty(hid, resolvedVictor, w);
+    // 1. Only cede declared war goals (never steal the capital where peace was forced!)
+    const allTargetIds = new Set<string>(activeWar?.targetHoldingIds || []);
+    if (allTargetIds.size === 0 && contestedHolding && !isDefenderVictory) {
+      allTargetIds.add(contestedHolding.id);
     }
 
-    // Clear occupation markers across holdings belonging to this war
+    const victorRealm = w.realms?.find((r) => r.rulerId === resolvedVictor.id || r.id === resolvedVictor.realmId);
+    const loserRealm = resolvedLoser ? w.realms?.find((r) => r.rulerId === resolvedLoser.id || r.id === resolvedLoser.realmId) : undefined;
+    const initialLoserRealmName = loserRealm?.name;
+
+    const preTreatyBurgSnap = snapshotBurgStateOwnership(w);
+    let subjugationRes: ReturnType<typeof subjugateDefeatedRealm> | null = null;
+    let tributaryRes: ReturnType<typeof establishTributaryTreaty> | null = null;
+    const cededHoldingsList: string[] = [];
+
+    if (!isDefenderVictory && victorRealm && loserRealm && victorRealm.id !== loserRealm.id) {
+      const treatyMode = decideAutomaticSubjugationOrTributary(victorRealm.id, loserRealm.id, activeWar, w);
+      if (treatyMode === 'vassalize') {
+        const res = subjugateDefeatedRealm(victorRealm.id, loserRealm.id, w);
+        if (res.success) subjugationRes = res;
+      } else if (treatyMode === 'tributary') {
+        const loserCountiesCount = (w.counties || []).filter((c) => c.realmId === loserRealm.id).length;
+        if (loserCountiesCount >= 2) {
+          const nonCapTarget = Array.from(allTargetIds).find((hid) => {
+            const bObj = (w.burgs || []).find((b) => b.id === hid || `holding_${b.id}` === hid);
+            return Boolean(
+              bObj &&
+                bObj.stateId === loserRealm.id &&
+                !bObj.isCapital &&
+                bObj.type !== 'Capital Citadel' &&
+                loserRealm.capitalBurgId !== bObj.id
+            );
+          });
+          if (nonCapTarget) {
+            cededHoldingsList.push(nonCapTarget);
+          }
+        }
+        const trib = establishTributaryTreaty(victorRealm.id, loserRealm.id, 10, 0.22, w, {
+          warScore: Math.abs(activeWar?.warScore || 65),
+        });
+        if (trib.success) tributaryRes = trib;
+      }
+    }
+
+    const holdingsToConsequence = !isDefenderVictory
+      ? subjugationRes
+        ? []
+        : tributaryRes
+        ? cededHoldingsList
+        : Array.from(allTargetIds)
+      : [];
+
+    // Only apply Overextension & Aggressive Expansion to an attacker conquering land, never to a defender repelling an invasion
+    const settlementImpact =
+      !isDefenderVictory && (holdingsToConsequence.length > 0 || subjugationRes || tributaryRes)
+        ? applySettlementPeaceConsequences(
+            holdingsToConsequence,
+            victorRealm?.id,
+            loserRealm?.id,
+            resolvedVictor,
+            w,
+            activeWar,
+            subjugationRes ? 22 : tributaryRes ? 12 : 0,
+            subjugationRes ? 18 : 0
+          )
+        : { totalCost: 0, totalOverextension: 0, totalAE: 0, reports: [] };
+
+    // Process holding transfers and penalize illegitimate / unclaimed annexations
+    let illegitimateAnnexationCount = 0;
+    let capitalSeizedWithoutClaim = false;
+
+    if (!isDefenderVictory && !subjugationRes) {
+      const holdingsToTransfer = tributaryRes ? cededHoldingsList : Array.from(allTargetIds);
+      for (const hid of holdingsToTransfer) {
+        const bObj = (w.burgs || []).find((b) => b.id === hid || `holding_${b.id}` === hid);
+        const hObj = (w.holdings || []).find((h) => h.id === hid);
+        const capCheck = evaluateCapitalTransferEligibility(
+          bObj,
+          loserRealm,
+          victorRealm?.id,
+          resolvedVictor,
+          w,
+          activeWar?.warScore,
+          Boolean(victorRealm && hObj?.occupiedByRealmId === victorRealm.id),
+          hid
+        );
+        if (capCheck.isCapital && !capCheck.allowed) {
+          // Substitute a non-capital burg if available; otherwise extract cash reparations
+          const fallbackBurg = loserRealm
+            ? (w.burgs || []).find(
+                (fb) =>
+                  fb.stateId === loserRealm.id &&
+                  fb.id !== bObj?.id &&
+                  !fb.isCapital &&
+                  fb.type !== 'Capital Citadel' &&
+                  fb.id !== loserRealm.capitalBurgId &&
+                  !holdingsToTransfer.includes(fb.id) &&
+                  !holdingsToTransfer.includes(`holding_${fb.id}`)
+              )
+            : undefined;
+          if (fallbackBurg) {
+            transferHoldingSovereignty(fallbackBurg.id, resolvedVictor, w, { allowCapitalTransfer: false });
+          } else if (resolvedLoser) {
+            const extraTrib = Math.min(Math.max(0, resolvedLoser.treasury || 0), 220);
+            resolvedLoser.treasury = Math.max(0, (resolvedLoser.treasury || 0) - extraTrib);
+            resolvedVictor.treasury = (resolvedVictor.treasury || 0) + extraTrib;
+          }
+          continue;
+        }
+
+        const hasClaim = (resolvedVictor.claims || []).some(
+          (cl) => cl.holdingId === hid && !cl.revokedByDecree
+        );
+
+        if (!hasClaim) {
+          illegitimateAnnexationCount += 1;
+          if (bObj?.isCapital) capitalSeizedWithoutClaim = true;
+        }
+
+        transferHoldingSovereignty(hid, resolvedVictor, w, { allowCapitalTransfer: capCheck.isCapital && capCheck.allowed });
+
+        // Conquered territory suffers severe unrest, devastation, and pacification penalty if taken without legitimate claim
+        if (bObj && !hasClaim) {
+          bObj.unrest = Math.min(100, (bObj.unrest || 0) + 45);
+          bObj.pacifiedUntilYear = treatyYear + 10;
+          bObj.devastation = Math.min(100, (bObj.devastation || 0) + 30);
+          if (!w.history) w.history = [];
+          w.history.push({
+            id: nextDeterministicId(w, 'hist_dev_occ'),
+            year: treatyYear,
+            title: `Harrying & Unrest at ${bObj.name}`,
+            category: 'War & Conquest',
+            description: `Following forced annexation without a lawful claim, requisitions and partisan reprisals left ${bObj.name} heavily devastated (${Math.round(bObj.devastation)}%).`,
+            realmId: victorRealm?.id,
+            rootCauseTag: 'coercion',
+            tags: ['devastation', 'occupation', 'siege'],
+          });
+        }
+      }
+    }
+
+    // Heavy Feudal Repercussions for Conquests without Casus Belli
+    if (illegitimateAnnexationCount > 0 && victorRealm) {
+      const tyrannySurge = illegitimateAnnexationCount * 18 + (capitalSeizedWithoutClaim ? 25 : 0);
+      victorRealm.tyranny = Math.min(100, (victorRealm.tyranny || 0) + tyrannySurge);
+      victorRealm.warExhaustion = Math.min(100, (victorRealm.warExhaustion || 0) + 20 * illegitimateAnnexationCount);
+      victorRealm.pacificationPenaltyUntilYear = Math.max(victorRealm.pacificationPenaltyUntilYear || 0, treatyYear + 8);
+      victorRealm.pacificationPenaltyRate = (victorRealm.pacificationPenaltyRate || 0) + illegitimateAnnexationCount * 2.8;
+
+      resolvedVictor.prestige = Math.max(0, (resolvedVictor.prestige || 100) - 35 * illegitimateAnnexationCount);
+      resolvedVictor.piety = Math.max(0, (resolvedVictor.piety || 50) - 45 * illegitimateAnnexationCount);
+
+      // Domestic Nobles are outraged by arbitrary, lawless title-stripping
+      for (const vassal of w.characters || []) {
+        if (vassal.isAlive && vassal.realmId === victorRealm.id && vassal.id !== resolvedVictor.id) {
+          vassal.loyalty = Math.max(0, (vassal.loyalty ?? 55) - 16 * illegitimateAnnexationCount);
+          vassal.opinions = vassal.opinions || {};
+          vassal.opinions[resolvedVictor.id] = Math.max(
+            -100,
+            (vassal.opinions[resolvedVictor.id] ?? 15) - 22 * illegitimateAnnexationCount
+          );
+        }
+      }
+
+      // Foreign Neighbors form intense suspicion / Aggressive Expansion outrage
+      for (const otherR of w.realms || []) {
+        if (otherR.id === victorRealm.id) continue;
+        otherR.diplomaticRelations = otherR.diplomaticRelations || {};
+        otherR.diplomaticRelations[victorRealm.id] = Math.max(
+          -100,
+          (otherR.diplomaticRelations[victorRealm.id] ?? 0) - (capitalSeizedWithoutClaim ? 45 : 25)
+        );
+      }
+
+      if (!w.history) w.history = [];
+      const annexedNoun = illegitimateAnnexationCount === 1 ? 'holding' : 'holdings';
+      w.history.push({
+        id: generateUniqueId('hist_unjust_annex'),
+        year: treatyYear,
+        title: `Outrage at Illegitimate Conquest: ${resolvedVictor.name}`,
+        category: 'Dynastic Drama',
+        description: `By annexing ${illegitimateAnnexationCount} ${annexedNoun}${capitalSeizedWithoutClaim ? ' including an ancient sovereign capital' : ''} without sanctioned dynastic claims, ${resolvedVictor.name} provoked outrage across the continent (+${tyrannySurge} Tyranny, -${16 * illegitimateAnnexationCount} Vassal Loyalty).`,
+        primaryActorId: resolvedVictor.id,
+        realmId: victorRealm.id,
+      });
+    }
+
+    // Clear occupation markers and enforce post-war contest cooldown across holdings belonging to this war
     for (const h of w.holdings || []) {
       if (allTargetIds.has(h.id) || (resolvedVictor.realmId && h.occupiedByRealmId === resolvedVictor.realmId)) {
         h.occupiedByRealmId = undefined;
         h.occupiedSinceYear = undefined;
       }
+      if (allTargetIds.has(h.id)) {
+        h.lastContestedYear = treatyYear;
+        h.contestCooldownUntilYear = Math.max(h.contestCooldownUntilYear || 0, treatyYear + 12);
+      }
     }
 
-    // Renounce loser's claims across all settled casus bellis
+    // Renounce loser's claims & expire temporary third-party claims across all settled casus bellis
     if (resolvedLoser?.claims) {
       resolvedLoser.claims = resolvedLoser.claims.filter((cl) => !allTargetIds.has(cl.holdingId));
     }
+    for (const ch of w.characters || []) {
+      if (!ch.claims || ch.claims.length === 0) continue;
+      ch.claims = ch.claims.filter((cl) => {
+        if (!allTargetIds.has(cl.holdingId)) return true;
+        if (cl.isAncestral || cl.isDeJure) return true;
+        return treatyYear - (cl.grantedYear || treatyYear) <= 6;
+      });
+    }
 
     const cbMultiplier = Math.max(1, activeWar?.casusBellis?.length || 1);
-    const victorRealm = w.realms?.find((r) => r.rulerId === resolvedVictor.id || r.id === resolvedVictor.realmId);
-    const loserRealm = resolvedLoser ? w.realms?.find((r) => r.rulerId === resolvedLoser.id || r.id === resolvedLoser.realmId) : undefined;
+    if (victorRealm && settlementImpact.totalAE > 0) {
+      if (!w.aggressiveExpansion) w.aggressiveExpansion = {};
+      const aggBurg = (w.burgs || []).find((b) => b.stateId === victorRealm.id);
+      for (const obs of w.realms || []) {
+        if (obs.id === victorRealm.id) continue;
+        const obsBurg = (w.burgs || []).find((b) => b.stateId === obs.id);
+        const dist = aggBurg && obsBurg ? Math.hypot(aggBurg.x - obsBurg.x, aggBurg.y - obsBurg.y) : 260;
+        const distFactor = Math.max(0.35, 1.15 - dist / 650);
+        const victimBonus = obs.id === loserRealm?.id ? 1.45 : 1.0;
+        const gain = Math.round(settlementImpact.totalAE * distFactor * victimBonus);
+        if (!w.aggressiveExpansion[obs.id]) w.aggressiveExpansion[obs.id] = {};
+        w.aggressiveExpansion[obs.id][victorRealm.id] = Math.min(
+          100,
+          (w.aggressiveExpansion[obs.id][victorRealm.id] || 0) + gain
+        );
+      }
+    }
     if (loserRealm) {
       const curY = w.currentYear || 1042;
       loserRealm.lastConqueredYear = curY;
@@ -1801,13 +2947,15 @@ export class SiegeAndPeaceEngine {
       }
     }
 
-    // 2. Enforce 5-year Peace Truce & +18 relation stabilization between belligerent realms
+    // 2. Enforce 8-year Peace Truce, war cooldowns & +18 relation stabilization between belligerent realms
     const realmA = activeWar?.attackerRealmId || resolvedVictor.realmId;
     const realmB = activeWar?.defenderRealmId || resolvedLoser?.realmId;
     if (realmA && realmB && realmA !== realmB) {
-      setRealmTruce(realmA, realmB, 5, w);
+      setRealmTruce(realmA, realmB, 8, w);
       const ra = w.realms?.find((r) => r.id === realmA);
       const rb = w.realms?.find((r) => r.id === realmB);
+      if (ra) ra.lastWarDeclaredYear = w.currentYear;
+      if (rb) rb.lastWarDeclaredYear = w.currentYear;
       if (ra && rb) {
         ra.diplomaticRelations = ra.diplomaticRelations || {};
         rb.diplomaticRelations = rb.diplomaticRelations || {};
@@ -1877,15 +3025,88 @@ export class SiegeAndPeaceEngine {
     if (!w.history) w.history = [];
     const cbDesc =
       activeWar?.casusBellis && activeWar.casusBellis.length > 1
-        ? `(${activeWar.casusBellis.map((c) => c.label).join('; ')})`
+        ? ` (${activeWar.casusBellis.map((c) => c.label).join('; ')})`
         : '';
     const loserLabel = resolvedLoser?.name || 'the fallen garrison';
-    w.history.unshift({
+    const transferredBurgs = !isDefenderVictory
+      ? collectTransferredBurgs(
+          w,
+          preTreatyBurgSnap,
+          victorRealm?.id,
+          subjugationRes ? undefined : tributaryRes ? cededHoldingsList : allTargetIds
+        )
+      : [];
+    const targetHoldingObjs = (w.holdings || []).filter((h) => allTargetIds.has(h.id));
+    const targetNames = transferredBurgs.length > 0
+      ? transferredBurgs.map((b) => b.name)
+      : targetHoldingObjs.map((h) => h.name).filter(Boolean);
+    const holdingsCount = Math.max(allTargetIds.size, transferredBurgs.length);
+    const holdingsNoun = holdingsCount === 1 ? 'contested holding' : 'contested holdings';
+    const repulsedNoun = holdingsCount === 1 ? 'holding' : 'holdings';
+    const namedTargetsClause =
+      transferredBurgs.length > 0
+        ? formatTransferredSettlementsSummary(transferredBurgs, '').trim()
+        : targetNames.length > 0
+        ? targetNames.join(', ')
+        : `${holdingsCount} ${holdingsNoun}`;
+    const peaceSummary = isDefenderVictory
+      ? `Formal treaty sealed: ${loserLabel} was repulsed from ${targetNames.length > 0 ? targetNames.join(', ') : `${holdingsCount} ${repulsedNoun}`}${cbDesc} and paid ${indemnity}g in war indemnities to ${resolvedVictor.name}.`
+      : subjugationRes
+      ? `Formal treaty sealed: ${initialLoserRealmName || loserLabel} swore fealty to ${victorRealm?.name || resolvedVictor.name} as ${subjugationRes.vassalTitle || 'a sworn vassal fief'}${transferredBurgs.length > 0 ? ` (${formatTransferredSettlementsSummary(transferredBurgs, 'absorbed')})` : ''}${indemnity > 0 ? ` and paid ${indemnity}g in war indemnities` : ''}.`
+      : tributaryRes
+      ? `Formal treaty sealed: ${initialLoserRealmName || loserLabel} entered a 10-year Tributary Treaty under ${victorRealm?.name || resolvedVictor.name} (22% Crown tribute)${transferredBurgs.length > 0 ? `, ceded ${namedTargetsClause},` : ''} and paid ${indemnity}g in war indemnities.`
+      : `Formal treaty sealed: ${loserLabel} ceded sovereignty over ${namedTargetsClause}${cbDesc} and paid ${indemnity}g in war indemnities to ${resolvedVictor.name}.`;
+    if (activeWar) {
+      const warChronicleEv = w.history.find((ev) => ev.warRecord?.warId === activeWar.id);
+      if (warChronicleEv?.warRecord) {
+        const rec = warChronicleEv.warRecord;
+        rec.endYear = w.currentYear;
+        rec.status = isDefenderVictory ? 'Defender Victory' : 'Attacker Victory';
+        rec.battlesFought = Math.max(rec.battlesFought, activeWar.battlesFought || 0);
+        if (activeWar.battleLog && activeWar.battleLog.length > 0) {
+          const existingLog = rec.battleLog || [];
+          const seenIds = new Set(existingLog.map((b) => b.id));
+          rec.battleLog = [
+            ...existingLog,
+            ...activeWar.battleLog.filter((b) => !seenIds.has(b.id)),
+          ].slice(0, 120);
+          const summedCasualties = rec.battleLog.reduce(
+            (sum, b) => sum + Math.abs(b.attackerCasualties || 0) + Math.abs(b.defenderCasualties || 0),
+            0
+          );
+          if (summedCasualties > 0) {
+            rec.totalCasualties = Math.max(rec.totalCasualties || 0, summedCasualties);
+          }
+          rec.battlesFought = Math.max(rec.battlesFought, rec.battleLog.length);
+        }
+        rec.territoryChanged = isDefenderVictory
+          ? 'Status Quo Ante (Invasion Repulsed)'
+          : subjugationRes
+          ? `${initialLoserRealmName || loserLabel} subjugated as ${subjugationRes.vassalTitle || 'vassal'}${transferredBurgs.length > 0 ? ` (${formatTransferredSettlementsSummary(transferredBurgs, 'transferred')})` : ''}`
+          : tributaryRes
+          ? `${initialLoserRealmName || loserLabel} made Tributary${transferredBurgs.length > 0 ? ` (${formatTransferredSettlementsSummary(transferredBurgs, 'ceded')})` : ''}`
+          : transferredBurgs.length > 0
+          ? formatTransferredSettlementsSummary(transferredBurgs, 'ceded')
+          : targetNames.length > 0
+          ? `${targetNames.join(', ')} ceded`
+          : `${holdingsCount} ${holdingsCount === 1 ? 'holding' : 'holdings'} ceded`;
+        rec.treatySummary = peaceSummary;
+        rec.chapters.push({
+          id: generateUniqueId('wch'),
+          year: w.currentYear,
+          title: `Peace Accord: The Treaty of ${contestedHolding.name}`,
+          summary: peaceSummary,
+        });
+        const battleWord = rec.battlesFought === 1 ? 'battle' : 'battles';
+        warChronicleEv.description = `${peaceSummary} (${rec.startYear}–${w.currentYear} AC · ${rec.battlesFought} ${battleWord}).`;
+      }
+    }
+    w.history.push({
       id: generateUniqueId('hist_peace'),
       year: w.currentYear,
       title: `Peace Accord: The Treaty of ${contestedHolding.name}`,
       category: 'War & Conquest',
-      description: `Formal treaty sealed! ${loserLabel} conceded sovereignty over ${allTargetIds.size} contested holding(s) ${cbDesc} and paid ${indemnity}g war indemnities to ${resolvedVictor.name}.`,
+      description: peaceSummary,
       primaryActorId: resolvedVictor.id,
       secondaryActorId: resolvedLoser?.id,
       realmId: resolvedVictor.realmId,
@@ -2245,6 +3466,16 @@ function getWarSideRealms(war: ActiveWar, w: WorldState): { attackerSide: Set<st
   return { attackerSide, defenderSide };
 }
 
+function isOccupiedInActiveCivilWar(h: Holding, ownerRealmId: string | undefined, w: WorldState): boolean {
+  if (!h.occupiedByRealmId || !ownerRealmId || h.occupiedByRealmId !== ownerRealmId) return false;
+  return (w.activeWars || []).some(
+    (war) =>
+      war.attackerRealmId === ownerRealmId &&
+      war.defenderRealmId === ownerRealmId &&
+      (h.ownerId === war.defenderLeaderId || h.ownerId === war.attackerLeaderId)
+  );
+}
+
 function areRealmsAtWarTogether(realmAId: string | undefined, realmBId: string | undefined, w: WorldState): boolean {
   if (!realmAId || !realmBId || realmAId === realmBId) return false;
   for (const war of w.activeWars || []) {
@@ -2259,14 +3490,238 @@ function areRealmsAtWarTogether(realmAId: string | undefined, realmBId: string |
   return false;
 }
 
+export interface SettlementWarValueReport {
+  holdingId: string;
+  burgId?: string;
+  devScore: number;
+  econScore: number;
+  culturalReligiousScore: number;
+  locationScore: number;
+  totalStrategicValue: number;
+  isWarGoal: boolean;
+  isOccupied: boolean;
+  warscoreWeight: number;
+  peaceCost: number;
+  overextensionImpact: number;
+  aeImpact: number;
+  reasons: string[];
+}
+
+export function evaluateSettlementWarValue(
+  holding: Holding,
+  w: WorldState,
+  war?: ActiveWar,
+  victorRealmId?: string
+): SettlementWarValueReport {
+  const burg = w.burgs?.find(
+    (b) => b.id === holding.id || `holding_${b.id}` === holding.id || holding.id.endsWith(b.id)
+  );
+  const county =
+    (burg?.countyId ? w.counties?.find((c) => c.id === burg.countyId) : undefined) ||
+    w.counties?.find((c) => c.id === holding.provinceId);
+  const prov = w.provinces?.find((p) => p.id === holding.provinceId || p.id === county?.id);
+  const victorRealm = victorRealmId ? w.realms?.find((r) => r.id === victorRealmId) : undefined;
+
+  const devLevel = burg?.developmentLevel ?? county?.development ?? 6;
+  const devScore = Math.max(2, Math.min(24, Math.round(devLevel * 0.48)));
+
+  const popPart = Math.min(10, Math.round((burg?.population || 600) / 1400));
+  const activeRouteCount = burg
+    ? burg.connectedRouteCount ??
+      (w.tradeNetwork?.routes || []).filter((tr) => tr.fromBurgId === burg.id || tr.toBurgId === burg.id).length
+    : 0;
+  const tradePart = Math.min(8, activeRouteCount * 2);
+  const activeMines = (burg?.mines || []).filter((m) => !m.exhausted);
+  let minePart = 0;
+  for (const m of activeMines) {
+    const isPrecious = m.commodity === 'Gold' || m.commodity === 'Silver' || m.commodity === 'Gems' || m.commodity === 'Alchemical Mercury';
+    const gradeBoost = m.grade === 'Imperial Motherlode' ? 4 : m.grade === 'Rich Lode' ? 3 : 2;
+    minePart += gradeBoost + (isPrecious ? 2 : 0);
+  }
+  minePart = Math.min(10, minePart);
+  const econScore = Math.min(24, Math.max(2, popPart + tradePart + minePart));
+
+  const isHolySite = Boolean(
+    burg?.isHolySite ||
+      (burg && (w.religions || []).some((rel) => rel.holySiteBurgId === burg.id || rel.centerBurgId === burg.id))
+  );
+  const settlementCultId = burg?.cultureId || county?.cultureId || county?.culture || burg?.culture;
+  const victorCultId = victorRealm?.cultureId || victorRealm?.culture;
+  const settlementRelId = burg?.religionId || county?.religionId || county?.religion;
+  const victorRelId = victorRealm?.religionId || victorRealm?.religion;
+  const foreignCulture = Boolean(victorCultId && settlementCultId && victorCultId !== settlementCultId);
+  const foreignReligion = Boolean(victorRelId && settlementRelId && victorRelId !== settlementRelId);
+
+  let culturalReligiousScore = 2;
+  if (isHolySite) culturalReligiousScore += 9;
+  if (foreignCulture) culturalReligiousScore += 4;
+  if (foreignReligion) culturalReligiousScore += 4;
+  culturalReligiousScore = Math.min(18, culturalReligiousScore);
+
+  const ownerRealmId = burg?.stateId || county?.realmId;
+  const ownerRealm = ownerRealmId ? w.realms?.find((r) => r.id === ownerRealmId) : undefined;
+  const isCapital = Boolean(
+    burg?.isCapital ||
+      burg?.type === 'Capital Citadel' ||
+      (ownerRealm && burg && ownerRealm.capitalBurgId === burg.id)
+  );
+  const ownerOtherBurgCount = ownerRealmId
+    ? (w.burgs || []).filter((b) => b.stateId === ownerRealmId && b.id !== burg?.id).length
+    : 0;
+  const isPort = Boolean(
+    burg &&
+      (burg.type?.includes('Port') ||
+        burg.settlementSite === 'Estuary Harbor' ||
+        (burg.cellIndex !== undefined && w.cells?.[burg.cellIndex]?.isCoast))
+  );
+  const isFortress = Boolean(
+    burg?.type === 'Border Fortress' || burg?.type === 'Royal Metropolis' || holding.estateType === 'Castle'
+  );
+  const isNexus = (prov?.neighbors?.length || 0) >= 4;
+
+  let locationScore = 2;
+  if (isCapital) locationScore += 14;
+  if (isPort) locationScore += 4;
+  if (isFortress) locationScore += 4;
+  if (isNexus) locationScore += 2;
+  locationScore = Math.min(24, locationScore);
+
+  const totalStrategicValue = devScore + econScore + culturalReligiousScore + locationScore;
+  const isWarGoal = Boolean(war?.targetHoldingIds?.includes(holding.id));
+  const isOccupied = Boolean(victorRealmId && holding.occupiedByRealmId === victorRealmId);
+
+  const warscoreWeight = Math.max(
+    8,
+    Math.min(54, Math.round(6 + totalStrategicValue * 0.42) + (isWarGoal ? 8 : 0) + (isCapital ? 8 : 0))
+  );
+
+  let peaceCost = Math.max(12, Math.min(72, Math.round(10 + totalStrategicValue * 0.68)));
+  if (isWarGoal) peaceCost = Math.round(peaceCost * (isCapital ? 0.92 : 0.8));
+  if (isOccupied) peaceCost = Math.round(peaceCost * (isCapital ? 0.86 : 0.72));
+  if (isCapital) {
+    // Claiming or annexing a foreign country's capital is extraordinarily expensive while outer provinces stand
+    const capitalFloor =
+      ownerOtherBurgCount >= 4 ? 92 : ownerOtherBurgCount >= 2 ? 82 : ownerOtherBurgCount === 1 ? 68 : 54;
+    peaceCost = Math.max(capitalFloor, Math.min(98, peaceCost + (ownerOtherBurgCount >= 2 ? 32 : 16)));
+  } else {
+    peaceCost = Math.max(10, Math.min(68, peaceCost));
+  }
+
+  const rawOE =
+    4 + totalStrategicValue * 0.44 + (foreignCulture ? 4.5 : 0) + (foreignReligion ? 3.5 : 0);
+  const overextensionImpact = Math.round((isCapital ? rawOE * 1.75 : rawOE) * 10) / 10;
+  const rawAE =
+    6 + totalStrategicValue * 0.36 + (isHolySite ? 6 : 0) + (isCapital ? 18 : 0) + (isWarGoal ? -2 : 4);
+  const aeImpact = Math.round(isCapital ? rawAE * 1.9 : rawAE);
+
+  const reasons: string[] = [`Dev ${Math.round(devLevel)}`];
+  if (activeMines.length > 0) reasons.push(`${activeMines.length} Mine${activeMines.length > 1 ? 's' : ''}`);
+  if (activeRouteCount > 0) reasons.push(`${activeRouteCount} Trade`);
+  if (isHolySite) reasons.push('Holy Site');
+  if (isCapital) reasons.push(ownerOtherBurgCount >= 2 ? 'Sovereign Capital (Protected)' : 'Capital');
+  else if (isPort) reasons.push('Port');
+  else if (isFortress) reasons.push('Fortress');
+  if (foreignCulture || foreignReligion) reasons.push('Foreign');
+
+  return {
+    holdingId: holding.id,
+    burgId: burg?.id,
+    devScore,
+    econScore,
+    culturalReligiousScore,
+    locationScore,
+    totalStrategicValue,
+    isWarGoal,
+    isOccupied,
+    warscoreWeight,
+    peaceCost,
+    overextensionImpact,
+    aeImpact,
+    reasons,
+  };
+}
+
+export function applySettlementPeaceConsequences(
+  cededHoldingIds: string[],
+  victorRealmId: string | undefined,
+  loserRealmId: string | undefined,
+  victorChar: Character | undefined,
+  w: WorldState,
+  war?: ActiveWar,
+  extraAE: number = 0,
+  extraOverextension: number = 0
+): { totalCost: number; totalOverextension: number; totalAE: number; reports: SettlementWarValueReport[] } {
+  const reports: SettlementWarValueReport[] = [];
+  let totalCost = 0;
+  let totalOverextension = extraOverextension;
+  let totalAE = extraAE;
+
+  const victorRealm = victorRealmId ? w.realms?.find((r) => r.id === victorRealmId) : undefined;
+  const curYear = w.currentYear || 1042;
+
+  for (const hid of cededHoldingIds) {
+    const h = (w.holdings || []).find((x) => x.id === hid);
+    if (!h) continue;
+    const report = evaluateSettlementWarValue(h, w, war, victorRealmId);
+    reports.push(report);
+    totalCost += report.peaceCost;
+    totalOverextension += report.overextensionImpact;
+    totalAE += report.aeImpact;
+
+    if (report.burgId) {
+      const burg = (w.burgs || []).find((b) => b.id === report.burgId);
+      if (burg) {
+        const unrestSpike = Math.min(35, Math.round(6 + report.overextensionImpact * 0.45));
+        burg.unrest = Math.min(100, (burg.unrest || 0) + unrestSpike);
+        burg.lastConqueredYear = curYear;
+      }
+    }
+  }
+
+  if (victorRealm && totalOverextension > 0) {
+    victorRealm.overextensionScore = Math.min(
+      200,
+      Math.round(((victorRealm.overextensionScore || 0) + totalOverextension) * 10) / 10
+    );
+    const oeStrain = Math.min(0.65, victorRealm.overextensionScore / 160);
+    if (victorChar) {
+      victorChar.overextensionPenalty = Math.min(
+        0.9,
+        Math.round(Math.max(victorChar.overextensionPenalty || 0, oeStrain) * 100) / 100
+      );
+    }
+    if (victorRealm.overextensionScore >= 25) {
+      victorRealm.pacificationPenaltyUntilYear = Math.max(
+        victorRealm.pacificationPenaltyUntilYear || 0,
+        curYear + 6
+      );
+      victorRealm.pacificationPenaltyRate = Math.min(
+        55,
+        Math.round(((victorRealm.pacificationPenaltyRate || 0) + totalOverextension * 0.14) * 10) / 10
+      );
+    }
+    if (loserRealmId && victorRealmId !== loserRealmId) {
+      victorRealm.diplomaticRelations = victorRealm.diplomaticRelations || {};
+      victorRealm.diplomaticRelations[loserRealmId] = Math.max(
+        -100,
+        (victorRealm.diplomaticRelations[loserRealmId] ?? 0) - Math.min(25, Math.round(totalAE * 0.35))
+      );
+    }
+  }
+
+  return {
+    totalCost,
+    totalOverextension: Math.round(totalOverextension * 10) / 10,
+    totalAE: Math.round(totalAE),
+    reports,
+  };
+}
+
 function computeHoldingSettlementWeight(holding: Holding, war: ActiveWar, w: WorldState): number {
-  const burg = w.burgs?.find((b) => b.id === holding.id || `holding_${b.id}` === holding.id || holding.id.endsWith(b.id));
-  let base = 10;
-  if (burg?.type === 'Capital Citadel' || burg?.isCapital) base = 34;
-  else if (burg?.type === 'Royal Metropolis' || burg?.type === 'Trade Port' || burg?.type === 'Border Fortress') base = 22;
-  else if (burg?.type === 'Market Town' || holding.estateType === 'Castle' || holding.estateType === 'City') base = 14;
-  const isGoal = (war.targetHoldingIds || []).includes(holding.id);
-  return isGoal ? base + 8 : base;
+  const ownerRealmId = getHoldingOwnerRealmId(holding, w);
+  const opposingRealmId =
+    ownerRealmId === war.attackerRealmId ? war.defenderRealmId : war.attackerRealmId;
+  return evaluateSettlementWarValue(holding, w, war, holding.occupiedByRealmId || opposingRealmId).warscoreWeight;
 }
 
 /**
@@ -2278,6 +3733,7 @@ export function recomputeWarScores(w: WorldState): void {
   if (!w.activeWars || w.activeWars.length === 0) return;
 
   for (const war of w.activeWars) {
+    const isCivilWar = war.attackerRealmId === war.defenderRealmId;
     const { attackerSide, defenderSide } = getWarSideRealms(war, w);
     const battlePart =
       war.battleWarScore !== undefined
@@ -2291,8 +3747,12 @@ export function recomputeWarScores(w: WorldState): void {
       const ownerRealmId = getHoldingOwnerRealmId(h, w);
       if (!ownerRealmId) continue;
 
-      const belongsToDef = defenderSide.has(ownerRealmId);
-      const belongsToAtk = attackerSide.has(ownerRealmId);
+      const belongsToDef = isCivilWar
+        ? h.ownerId === war.defenderLeaderId
+        : defenderSide.has(ownerRealmId);
+      const belongsToAtk = isCivilWar
+        ? h.ownerId === war.attackerLeaderId
+        : attackerSide.has(ownerRealmId);
       if (!belongsToDef && !belongsToAtk) continue;
 
       let bucket = provHoldingsById.get(h.provinceId);
@@ -2303,13 +3763,13 @@ export function recomputeWarScores(w: WorldState): void {
 
       if (belongsToDef) {
         bucket.totalDef++;
-        if (h.occupiedByRealmId && attackerSide.has(h.occupiedByRealmId)) {
+        if (h.occupiedByRealmId && (isCivilWar ? h.occupiedByRealmId === war.attackerRealmId : attackerSide.has(h.occupiedByRealmId))) {
           bucket.occByAtk++;
           occupationDelta += computeHoldingSettlementWeight(h, war, w);
         }
       } else if (belongsToAtk) {
         bucket.totalAtk++;
-        if (h.occupiedByRealmId && defenderSide.has(h.occupiedByRealmId)) {
+        if (h.occupiedByRealmId && (isCivilWar ? h.occupiedByRealmId === war.defenderRealmId : defenderSide.has(h.occupiedByRealmId))) {
           bucket.occByDef++;
           occupationDelta -= computeHoldingSettlementWeight(h, war, w);
         }
@@ -2326,7 +3786,10 @@ export function recomputeWarScores(w: WorldState): void {
       }
     }
 
-    war.warScore = Math.max(-100, Math.min(100, Math.round(battlePart + occupationDelta)));
+    const hostageBonus =
+      war.capturedLeaderSide === 'defender' ? 32 : war.capturedLeaderSide === 'attacker' ? -32 : 0;
+
+    war.warScore = Math.max(-100, Math.min(100, Math.round(battlePart + occupationDelta + hostageBonus)));
   }
 }
 
@@ -2344,7 +3807,7 @@ export function clearOccupationForBelligerents(w: WorldState, realmIds: Set<stri
       realmIds.has(h.occupiedByRealmId) || (ownerRealmId ? realmIds.has(ownerRealmId) : false);
     if (!involvesBelligerent) continue;
 
-    if (!areRealmsAtWarTogether(h.occupiedByRealmId, ownerRealmId, w)) {
+    if (!isOccupiedInActiveCivilWar(h, ownerRealmId, w) && !areRealmsAtWarTogether(h.occupiedByRealmId, ownerRealmId, w)) {
       h.occupiedByRealmId = undefined;
       h.occupiedSinceYear = undefined;
       clearedAny = true;
@@ -2367,7 +3830,10 @@ export function sanitizeWarsArmiesAndOccupations(w: WorldState): void {
   for (const h of w.holdings || []) {
     if (!h.occupiedByRealmId) continue;
     const ownerRealmId = getHoldingOwnerRealmId(h, w);
-    if (h.occupiedByRealmId === ownerRealmId || !areRealmsAtWarTogether(h.occupiedByRealmId, ownerRealmId, w)) {
+    if (
+      !isOccupiedInActiveCivilWar(h, ownerRealmId, w) &&
+      (h.occupiedByRealmId === ownerRealmId || !areRealmsAtWarTogether(h.occupiedByRealmId, ownerRealmId, w))
+    ) {
       h.occupiedByRealmId = undefined;
       h.occupiedSinceYear = undefined;
       clearedOccupation = true;

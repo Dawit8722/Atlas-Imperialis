@@ -21,12 +21,14 @@ import {
   AppMode,
 } from '../../types/world';
 import {
-  generateWorld,
+  generateWorldWithWarmupProgress,
+  WarmupProgress,
   generateWorldSeedFromNamingEngine,
   createBlankOceanWorld,
   createWorldFromHeightmap,
 } from '../../engine/worldGenerator';
 import { serializeWorldArchive } from '../../engine/storageManager';
+import { AtlasLoadingOverlay } from '../AtlasLoadingOverlay';
 
 export interface NewWorldModalProps {
   isOpen: boolean;
@@ -100,11 +102,14 @@ export const NewWorldModal: React.FC<NewWorldModalProps> = ({
   );
   const [continentCount, setContinentCount] = useState<number>(currentSettings.continentCount ?? 2);
   const [realmCount, setRealmCount] = useState<number>(currentSettings.realmCount ?? 10);
-  const [cultureCount, setCultureCount] = useState<number>(currentSettings.cultureCount ?? 5);
+  const [cultureCount, setCultureCount] = useState<number>(currentSettings.cultureCount ?? 7);
+  const [worldName, setWorldName] = useState<string>('');
+  const [startYear, setStartYear] = useState<number>(currentSettings.year ?? 1042);
   const [startMode, setStartMode] = useState<AppMode>('builder');
   const [seaLevel, setSeaLevel] = useState<number>(currentSettings.terrainSim?.seaLevel ?? 0.28);
 
   const [isGenerating, setIsGenerating] = useState(false);
+  const [warmupProgress, setWarmupProgress] = useState<WarmupProgress | null>(null);
   const [createError, setCreateError] = useState<string | null>(null);
 
   // Heightmap upload state
@@ -125,14 +130,17 @@ export const NewWorldModal: React.FC<NewWorldModalProps> = ({
       setClimate(currentSettings.climateTemplate || 'Temperate Hearth');
       setContinentCount(currentSettings.continentCount ?? 2);
       setRealmCount(currentSettings.realmCount ?? 10);
-      setCultureCount(currentSettings.cultureCount ?? 5);
-      setSeaLevel(clampSeaLevel(currentSettings.terrainSim?.seaLevel ?? 0.28, mode));
+      setCultureCount(currentSettings.cultureCount ?? 7);
+      setWorldName('');
+      setStartYear(currentSettings.year ?? 1042);
+      setSeaLevel(clampSeaLevel(currentSettings.terrainSim?.seaLevel ?? 0.28, 'procedural'));
       setCreateError(null);
       setUploadError(null);
       setIsGenerating(false);
+      setWarmupProgress(null);
     }
     prevOpenRef.current = isOpen;
-  }, [isOpen, currentSettings, mode]);
+  }, [isOpen, currentSettings]);
 
   // Close on Escape
   useEffect(() => {
@@ -292,43 +300,73 @@ export const NewWorldModal: React.FC<NewWorldModalProps> = ({
     setCreateError(null);
     setIsGenerating(true);
 
+    const cleanSeed = seed.trim() || makeFreshSeed();
+
+    if (mode === 'procedural') {
+      const cleanName = worldName.trim() || undefined;
+      const cleanYear = Number.isFinite(startYear) ? Math.max(1, Math.min(9999, Math.round(startYear))) : 1042;
+      setWarmupProgress({
+        phase: 'terrain',
+        completedYears: 0,
+        totalYears: 10,
+        currentYear: cleanYear - 10,
+        targetYear: cleanYear,
+        percent: 4,
+        message: 'Sculpting continents, rivers, and realms',
+      });
+
+      void generateWorldWithWarmupProgress(
+        {
+          ...currentSettings,
+          name: cleanName,
+          year: cleanYear,
+          seed: cleanSeed,
+          template,
+          climateTemplate: climate,
+          continentCount,
+          realmCount,
+          cultureCount,
+          seaLevel,
+          terrainSim: {
+            ...currentSettings.terrainSim,
+            seaLevel,
+            brushMode: 'inspect',
+          },
+        },
+        (p) => setWarmupProgress(p)
+      )
+        .then((nextWorld) => {
+          nextWorld.appMode = startMode;
+          nextWorld.builderBaselineArchive = serializeWorldArchive(nextWorld);
+          onCreateWorld(nextWorld);
+          onNotify?.(
+            `Generated ${template} world (${cleanSeed}) in ${startMode === 'builder' ? 'Builder' : 'Simulator'} mode.`
+          );
+          onClose();
+        })
+        .catch((err) => {
+          setCreateError(err instanceof Error ? err.message : 'Failed to create world.');
+        })
+        .finally(() => {
+          setIsGenerating(false);
+          setWarmupProgress(null);
+        });
+      return;
+    }
+
+    setWarmupProgress(null);
     // Yield a frame so the loading state renders before heavy Voronoi/world generation runs
     requestAnimationFrame(() => {
       setTimeout(() => {
         try {
-          const cleanSeed = seed.trim() || makeFreshSeed();
-
-          if (mode === 'procedural') {
-            const nextWorld = generateWorld({
-              ...currentSettings,
-              name: undefined,
-              seed: cleanSeed,
-              template,
-              climateTemplate: climate,
-              continentCount,
-              realmCount,
-              cultureCount,
-              seaLevel,
-              terrainSim: {
-                ...currentSettings.terrainSim,
-                seaLevel,
-                brushMode: 'inspect',
-              },
-            });
-            nextWorld.appMode = startMode;
-            nextWorld.builderBaselineArchive = serializeWorldArchive(nextWorld);
-            onCreateWorld(nextWorld);
-            onNotify?.(
-              `Generated ${template} world (${cleanSeed}) in ${startMode === 'builder' ? 'Builder' : 'Simulator'} mode.`
-            );
-            onClose();
-            return;
-          }
 
           if (mode === 'blank') {
+            const cleanName = worldName.trim() || undefined;
+            const cleanYear = Number.isFinite(startYear) ? Math.max(1, Math.min(9999, Math.round(startYear))) : 1042;
             const blank = createBlankOceanWorld(cleanSeed, {
               ...currentSettings,
-              name: undefined,
+              name: cleanName,
+              year: cleanYear,
               climateTemplate: climate,
               seaLevel,
               terrainSim: {
@@ -352,6 +390,8 @@ export const NewWorldModal: React.FC<NewWorldModalProps> = ({
               ? heightmapBuffer.data.map((v) => 1 - v)
               : heightmapBuffer.data;
 
+            const cleanName = worldName.trim() || undefined;
+            const cleanYear = Number.isFinite(startYear) ? Math.max(1, Math.min(9999, Math.round(startYear))) : 1042;
             const imported = createWorldFromHeightmap(
               elevationData,
               heightmapBuffer.width,
@@ -359,7 +399,8 @@ export const NewWorldModal: React.FC<NewWorldModalProps> = ({
               cleanSeed,
               {
                 ...currentSettings,
-                name: undefined,
+                name: cleanName,
+                year: cleanYear,
                 climateTemplate: climate,
                 seaLevel,
                 terrainSim: {
@@ -387,7 +428,7 @@ export const NewWorldModal: React.FC<NewWorldModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-2 sm:p-4"
+      className="fixed inset-0 z-[80] flex items-center justify-center bg-black/75 backdrop-blur-sm p-2 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="new-world-modal-title"
@@ -564,6 +605,43 @@ export const NewWorldModal: React.FC<NewWorldModalProps> = ({
             )}
           </div>
 
+          {/* Optional World Name & Starting Year */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="sm:col-span-2 space-y-1">
+              <label
+                htmlFor="world-name-input"
+                className="text-[11px] font-semibold uppercase tracking-wider text-stone-400"
+              >
+                World Name <span className="font-normal normal-case text-stone-500">(optional)</span>
+              </label>
+              <input
+                id="world-name-input"
+                type="text"
+                value={worldName}
+                onChange={(e) => setWorldName(e.target.value)}
+                placeholder="Auto-generated if left blank..."
+                className="w-full px-3 py-1.5 rounded-lg bg-stone-900 border border-stone-700 text-xs text-stone-100 focus:outline-none focus:border-amber-500"
+              />
+            </div>
+            <div className="space-y-1">
+              <label
+                htmlFor="world-year-input"
+                className="text-[11px] font-semibold uppercase tracking-wider text-stone-400"
+              >
+                Starting Year (AC)
+              </label>
+              <input
+                id="world-year-input"
+                type="number"
+                min={1}
+                max={9999}
+                value={startYear}
+                onChange={(e) => setStartYear(Number(e.target.value) || 1042)}
+                className="w-full px-3 py-1.5 rounded-lg bg-stone-900 border border-stone-700 font-mono text-xs text-stone-100 focus:outline-none focus:border-amber-500"
+              />
+            </div>
+          </div>
+
           {/* Mode-Specific Controls */}
           {mode === 'procedural' && (
             <div className="p-4 rounded-xl bg-stone-900/55 border border-stone-800 space-y-4">
@@ -651,8 +729,8 @@ export const NewWorldModal: React.FC<NewWorldModalProps> = ({
                   <input
                     id="cultures-range"
                     type="range"
-                    min={3}
-                    max={8}
+                    min={4}
+                    max={16}
                     step={1}
                     value={cultureCount}
                     onChange={(e) => setCultureCount(Number(e.target.value))}
@@ -862,6 +940,17 @@ export const NewWorldModal: React.FC<NewWorldModalProps> = ({
                       <RefreshCw className="w-3 h-3" />
                       Invert Elevation (Dark = Land)
                     </button>
+
+                    {(landRatio < 3 || landRatio > 95) && (
+                      <div className="flex items-center gap-2 text-[11px] text-amber-200 bg-amber-950/50 border border-amber-600/50 rounded-lg px-2.5 py-1.5">
+                        <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        <span>
+                          {landRatio < 3
+                            ? 'Almost all ocean detected — lower Sea Level Cutoff or toggle Invert Elevation.'
+                            : 'Almost all landmass detected — raise Sea Level Cutoff or toggle Invert Elevation.'}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -903,6 +992,32 @@ export const NewWorldModal: React.FC<NewWorldModalProps> = ({
           </button>
         </div>
       </div>
+      <AtlasLoadingOverlay
+        visible={isGenerating}
+        title={
+          mode === 'procedural'
+            ? warmupProgress?.phase === 'terrain'
+              ? 'Charting continents & realms'
+              : warmupProgress?.phase === 'finalizing'
+              ? 'Binding the opening chronicles'
+              : 'Simulating ten-year pre-history'
+            : mode === 'blank'
+            ? 'Preparing blank ocean canvas'
+            : 'Importing heightmap terrain'
+        }
+        subtitle={
+          warmupProgress?.message ||
+          (mode === 'blank'
+            ? 'Shaping open waters for sculpting'
+            : 'Converting elevation map into settlements and rivers')
+        }
+        percent={warmupProgress?.percent ?? 0}
+        currentYear={warmupProgress?.currentYear}
+        targetYear={warmupProgress?.targetYear}
+        completedYears={warmupProgress?.completedYears}
+        totalYears={warmupProgress?.totalYears}
+        indeterminate={!warmupProgress}
+      />
     </div>
   );
 };

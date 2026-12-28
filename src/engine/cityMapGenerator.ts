@@ -22,7 +22,9 @@ import {
   generateCityDistrictName,
   generateCityGateName,
   generateCityStreetName,
+  generateWaterBodyName,
 } from './namingEngine';
+import { findNearestWaterBodyForBurg } from './waterBodyNaming';
 
 export type SlotVisualRole =
   | 'fortification'
@@ -270,6 +272,7 @@ export interface CityBlueprint {
   garrisonLevel: number;
   biomeName: string;
   climateLabel: string;
+  geographicArchetype: string;
   elevationMeters: number;
   reliefLabel: string;
   slopeAngle: number;
@@ -278,12 +281,18 @@ export interface CityBlueprint {
   slopeAspectLabel: string;
   waterKind: CityWaterKind;
   waterFeatureLabel: string;
+  waterBodyName?: string;
+  waterLabelPoint?: Point2D;
   riverFlowAngle: number;
   hasCoastalWater: boolean;
   hasRiver: boolean;
   waterAngle: number;
   waterPolygon: Point2D[];
   riverPolygons: Point2D[][];
+  waterfrontPiers: Point2D[][];
+  harborBreakwater?: Point2D[];
+  marshPools?: Array<{ x: number; y: number; rx: number; ry: number; angle: number }>;
+  oasisPool?: { x: number; y: number; rx: number; ry: number };
   contours: CityContourBand[];
   tradeCorridors: CityTradeCorridor[];
   palette: CityClimatePalette;
@@ -1152,23 +1161,52 @@ export function generateCityBlueprint(world: WorldState, burg: Burg): CityBluepr
     gradY += (dy / d) * dElev * invD * 28;
   }
 
-  // Water body detection strictly inspects immediate topological Voronoi neighbors (or tight <= 24u adjacency)
-  // so cities away from coasts, lakes, or rivers NEVER display phantom water bodies.
+  // Water body detection inspects immediate 1-ring Voronoi neighbors (full weight)
+  // AND 2-ring nearby water cells (<= 48u, half weight) so any city on OR near a coast,
+  // sea, lake, or river clearly displays that water body in its true compass direction.
   const meshNeighborsIdx: number[] | undefined =
     homeCell && world.mesh?.r_neighbors?.[homeCell.index]
       ? (world.mesh.r_neighbors[homeCell.index] as number[])
       : undefined;
+  const ring1Indices = new Set<number>(meshNeighborsIdx || []);
   const immediateWaterNeighbors = homeCell
     ? meshNeighborsIdx
       ? meshNeighborsIdx.map((idx) => cells[idx]).filter(Boolean)
-      : cells.filter((c) => c.index !== homeCell.index && Math.hypot(c.x - homeCell.x, c.y - homeCell.y) <= 24)
+      : cells.filter((c) => c.index !== homeCell.index && Math.hypot(c.x - homeCell.x, c.y - homeCell.y) <= 26)
     : [];
 
-  for (const nc of immediateWaterNeighbors) {
+  // 2nd-ring neighbors for cities situated slightly inland from a nearby shore or lake
+  const ring2Neighbors: typeof immediateWaterNeighbors = [];
+  if (homeCell) {
+    const ring2Idx = new Set<number>();
+    if (meshNeighborsIdx && world.mesh?.r_neighbors) {
+      for (const n1 of meshNeighborsIdx) {
+        const n2List = world.mesh.r_neighbors[n1] as number[] | undefined;
+        if (!n2List) continue;
+        for (const n2 of n2List) {
+          if (n2 !== homeCell.index && !ring1Indices.has(n2)) ring2Idx.add(n2);
+        }
+      }
+      for (const idx of ring2Idx) {
+        const c = cells[idx];
+        if (c && Math.hypot(c.x - homeCell.x, c.y - homeCell.y) <= 52) {
+          ring2Neighbors.push(c);
+        }
+      }
+    } else {
+      for (const c of cells) {
+        if (c.index === homeCell.index) continue;
+        const d = Math.hypot(c.x - homeCell.x, c.y - homeCell.y);
+        if (d > 26 && d <= 48) ring2Neighbors.push(c);
+      }
+    }
+  }
+
+  const accumulateWaterCell = (nc: WorldState['cells'][number], ringScale: number) => {
     const dx = nc.x - (homeCell?.x ?? burg.x);
     const dy = nc.y - (homeCell?.y ?? burg.y);
     const d = Math.max(1, Math.hypot(dx, dy));
-    const invD = 1 / d;
+    const invD = (1 / d) * ringScale;
 
     if (nc.isEndorheicSea) {
       inlandSeaVecX += (dx / d) * invD;
@@ -1183,12 +1221,49 @@ export function generateCityBlueprint(world: WorldState, burg: Burg): CityBluepr
       oceanVecY += (dy / d) * invD;
       oceanWeight += invD;
     }
+  };
+
+  for (const nc of immediateWaterNeighbors) {
+    accumulateWaterCell(nc, 1.0);
+  }
+  for (const nc of ring2Neighbors) {
+    accumulateWaterCell(nc, 0.55);
   }
 
-  // Also check if homeCell itself is marked river or if a custom river channel runs right beside the burg
+  // If the burg itself is explicitly marked coastal/port/estuary but 1-2 ring scan missed water,
+  // locate the closest water cell within 96 world units so the shoreline orientation is always real.
+  const isMaritimeFlagged = Boolean(
+    homeCell?.isCoast ||
+      burg.type === 'Trade Port' ||
+      burg.type === 'Fishing Port' ||
+      burg.settlementSite === 'Estuary Harbor'
+  );
+  if (isMaritimeFlagged && oceanWeight === 0 && inlandSeaWeight === 0 && lakeWeight === 0 && homeCell) {
+    let closestWater: WorldState['cells'][number] | undefined;
+    let bestWaterD = 96;
+    for (const c of cells) {
+      if (c.isOcean || c.isEndorheicSea || c.isLake || c.elevation < seaLevel) {
+        const d = Math.hypot(c.x - homeCell.x, c.y - homeCell.y);
+        if (d < bestWaterD) {
+          bestWaterD = d;
+          closestWater = c;
+        }
+      }
+    }
+    if (closestWater) {
+      accumulateWaterCell(closestWater, 0.85);
+    } else if (burg.type === 'Trade Port' || burg.type === 'Fishing Port' || burg.settlementSite === 'Estuary Harbor') {
+      oceanVecX = Math.cos(Math.PI * 0.72);
+      oceanVecY = Math.sin(Math.PI * 0.72);
+      oceanWeight = 0.04;
+    }
+  }
+
+  // Check homeCell river flag, nearby custom rivers, world rivers, and immediate river neighbors
   let customRiverAngle: number | null = null;
   let nearCustomRiver = false;
-  let bestCustomRiverDist = 20;
+  let matchedRiverName: string | undefined;
+  let bestCustomRiverDist = 34;
   for (const cr of world.customRivers || []) {
     const pts = cr.points || [];
     for (let i = 0; i < pts.length - 1; i++) {
@@ -1196,15 +1271,42 @@ export function generateCityBlueprint(world: WorldState, burg: Burg): CityBluepr
       if (d < bestCustomRiverDist) {
         bestCustomRiverDist = d;
         nearCustomRiver = true;
+        matchedRiverName = cr.name;
         customRiverAngle = Math.atan2(pts[i + 1].y - pts[i].y, pts[i + 1].x - pts[i].x);
       }
     }
   }
+  for (const wr of world.rivers || []) {
+    const pts = wr.points || [];
+    for (let i = 0; i < pts.length - 1; i++) {
+      const p0: Point2D = { x: pts[i][0], y: pts[i][1] };
+      const p1: Point2D = { x: pts[i + 1][0], y: pts[i + 1][1] };
+      const d = distPointToSegment({ x: burg.x, y: burg.y }, p0, p1);
+      if (d < bestCustomRiverDist) {
+        bestCustomRiverDist = d;
+        nearCustomRiver = true;
+        matchedRiverName = wr.name || matchedRiverName;
+        customRiverAngle = Math.atan2(p1.y - p0.y, p1.x - p0.x);
+      }
+    }
+  }
 
-  // Only inspect immediate Voronoi neighbors for river channel direction if homeCell itself carries a river,
-  // OR if a neighbor river cell polygon is physically right next to the city point (< 16u).
-  if (homeCell?.isRiver || nearCustomRiver) {
-    for (const nc of immediateWaterNeighbors) {
+  const neighborRiverCells = immediateWaterNeighbors.filter((nc) => Boolean(nc.isRiver));
+  const nearNeighborRiver = neighborRiverCells.some(
+    (nc) => Math.hypot(nc.x - (homeCell?.x ?? burg.x), nc.y - (homeCell?.y ?? burg.y)) <= 28
+  );
+  const siteImpliesRiver = /river|estuary|ford|bridge|confluence/i.test(
+    `${burg.settlementSite || ''} ${burg.type || ''}`
+  );
+  const hasRiverSignal = Boolean(
+    homeCell?.isRiver ||
+      nearCustomRiver ||
+      nearNeighborRiver ||
+      siteImpliesRiver
+  );
+
+  if (hasRiverSignal) {
+    for (const nc of [...immediateWaterNeighbors, ...ring2Neighbors]) {
       if (!nc.isRiver) continue;
       const dx = nc.x - (homeCell?.x ?? burg.x);
       const dy = nc.y - (homeCell?.y ?? burg.y);
@@ -1265,7 +1367,7 @@ export function generateCityBlueprint(world: WorldState, burg: Burg): CityBluepr
       ? Math.atan2(lakeVecY, lakeVecX)
       : Math.PI * 0.68 + (prng.next() - 0.5) * 0.5;
 
-  const hasRiver = Boolean(homeCell?.isRiver || nearCustomRiver);
+  const hasRiver = hasRiverSignal;
   const waterKind: CityWaterKind =
     (hasOceanCoast || hasInlandSea) && hasRiver
       ? 'estuary'
@@ -1295,11 +1397,83 @@ export function generateCityBlueprint(world: WorldState, burg: Burg): CityBluepr
       ? 'Riverfront'
       : 'Inland';
 
+  const biomeLow = biomeName.toLowerCase();
+  const isAridBiome = /desert|savanna|arid|scrub|steppe|badland/.test(biomeLow);
+  const isMarshBiome = /marsh|swamp|wetland|bog|fen|mangrove/.test(biomeLow);
+  const isHighlandSite =
+    elevationMeters >= 440 || homeCell?.reliefType === 'mountain' || (homeCell?.reliefType === 'hill' && elevationMeters >= 260);
+  const isSylvanBiome = /forest|taiga|rainforest|woodland|jungle/.test(biomeLow);
+  const isColdBiome = /tundra|glacial|ice|snow|boreal|taiga/.test(biomeLow);
+
+  const geographicArchetype =
+    waterKind === 'estuary'
+      ? blueprint.tierNum >= 3
+        ? 'Estuary Metropolis'
+        : 'Estuary Port'
+      : waterKind === 'coast' || waterKind === 'inland_sea'
+      ? isHighlandSite
+        ? 'Sea-Cliff Harbor'
+        : 'Coastal Harbor'
+      : waterKind === 'lake'
+      ? 'Lakeshore Town'
+      : waterKind === 'river'
+      ? isAridBiome
+        ? 'River Oasis'
+        : isHighlandSite
+        ? 'Gorge Crossing'
+        : 'River Crossing'
+      : isHighlandSite
+      ? elevationMeters >= 720
+        ? 'Alpine Bastion'
+        : 'Highland Citadel'
+      : isAridBiome
+      ? 'Desert Oasis'
+      : isMarshBiome
+      ? 'Marshland Causeway'
+      : isColdBiome
+      ? 'Northern Timberhold'
+      : isSylvanBiome
+      ? 'Sylvan Burgh'
+      : 'Heartland Market';
+
+  const nearestWorldWater =
+    waterKind === 'estuary'
+      ? findNearestWaterBodyForBurg(world, burg, ['bay', 'strait', 'river', 'sea', 'ocean'])
+      : waterKind === 'coast'
+      ? findNearestWaterBodyForBurg(world, burg, ['bay', 'strait', 'sea', 'ocean'])
+      : waterKind === 'inland_sea'
+      ? findNearestWaterBodyForBurg(world, burg, ['sea', 'lake'])
+      : waterKind === 'lake'
+      ? findNearestWaterBodyForBurg(world, burg, ['lake'])
+      : waterKind === 'river'
+      ? findNearestWaterBodyForBurg(world, burg, ['river'])
+      : null;
+
+  const waterCulture =
+    burg.culture || world.realms.find((r) => r.id === burg.stateId)?.culture;
+  const waterSeed = `${world.settings.seed}_${burg.id}_${waterKind}_water`;
+  const waterBodyName: string | undefined =
+    waterKind === 'estuary'
+      ? matchedRiverName
+        ? `${matchedRiverName} Estuary`
+        : nearestWorldWater?.kind === 'river'
+        ? `${nearestWorldWater.name} Estuary`
+        : nearestWorldWater?.name || generateWaterBodyName('bay', waterCulture, waterSeed)
+      : waterKind === 'coast'
+      ? nearestWorldWater?.name || generateWaterBodyName('bay', waterCulture, waterSeed)
+      : waterKind === 'inland_sea'
+      ? nearestWorldWater?.name || generateWaterBodyName('sea', waterCulture, waterSeed)
+      : waterKind === 'lake'
+      ? nearestWorldWater?.name || generateWaterBodyName('lake', waterCulture, waterSeed)
+      : waterKind === 'river'
+      ? matchedRiverName || nearestWorldWater?.name || generateWaterBodyName('river', waterCulture, waterSeed)
+      : undefined;
+
   const riverAngle =
     customRiverAngle !== null
       ? customRiverAngle
       : waterKind === 'estuary'
-      ? waterAngle - Math.PI * 0.16
+      ? waterAngle - Math.PI * 0.14
       : downstreamWeight > 0 && Math.hypot(downstreamVecX, downstreamVecY) > 0.001
       ? Math.atan2(downstreamVecY, downstreamVecX)
       : riverWeight > 0
@@ -1405,29 +1579,47 @@ export function generateCityBlueprint(world: WorldState, burg: Burg): CityBluepr
       : densityFactor >= 0.78
       ? 'Settled Town'
       : 'Sparse Frontier';
-  const parishRadius = Math.round(235 * sizeMult + popBonus * 140);
-  const coreRadius = Math.round(parishRadius * (fortLevel > 0 ? 0.72 : 0.64));
+  // Mountain & highland bastions are more compact & terraced; lowland ports spread along quays
+  const geoCoreMult = isHighlandSite ? 0.88 : isMarshBiome ? 0.92 : 1.0;
+  const parishRadius = Math.round((235 * sizeMult + popBonus * 140) * (isHighlandSite ? 0.94 : 1.0));
+  const coreRadius = Math.round(parishRadius * (fortLevel > 0 ? 0.72 : 0.64) * geoCoreMult);
   const seedCount = Math.round((138 + blueprint.tierNum * 28 + Math.min(45, pop / 450)) * (0.85 + densityFactor * 0.18));
 
   const mesh = buildSpiralCityMesh(width, height, seedCount, prng);
 
-  // Identify coastal ocean basin regions
+  // Compute exact distance from center to canvas boundary along waterAngle so any nearby
+  // ocean, bay, sea, or lake ALWAYS occupies a bold, unmistakable portion of the viewport.
+  const cosW = Math.cos(waterAngle);
+  const sinW = Math.sin(waterAngle);
+  const txEdge = Math.abs(cosW) > 1e-4 ? (cosW > 0 ? (width - center.x) / cosW : -center.x / cosW) : 9999;
+  const tyEdge = Math.abs(sinW) > 1e-4 ? (sinW > 0 ? (height - center.y) / sinW : -center.y / sinW) : 9999;
+  const distToCanvasEdge = Math.min(txEdge, tyEdge);
+  const shoreDist = Math.max(
+    112,
+    Math.min(coreRadius * 0.68, distToCanvasEdge * 0.56)
+  );
+
+  // Identify coastal ocean / sea / lake basin regions
   const waterRegions = new Set<number>();
   if (hasCoastalWater) {
-    const shoreDist = coreRadius * 0.72;
+    const covePhase = prng.next() * Math.PI * 2;
     for (let r = 0; r < mesh.numRegions; r++) {
       const dx = mesh.r_x[r] - center.x;
       const dy = mesh.r_y[r] - center.y;
-      const proj = dx * Math.cos(waterAngle) + dy * Math.sin(waterAngle);
-      const perp = -dx * Math.sin(waterAngle) + dy * Math.cos(waterAngle);
-      const undulation = Math.sin(perp * 0.015 + prng.next() * 0.1) * 18;
-      if (proj > shoreDist + undulation) {
+      const proj = dx * cosW + dy * sinW;
+      const perp = -dx * sinW + dy * cosW;
+      // Natural harbor cove curvature (gently wraps around the town front)
+      const coveCurve =
+        waterKind === 'lake'
+          ? (perp * perp) * 0.00028
+          : Math.sin(perp * 0.013 + covePhase) * 20 - Math.cos(perp * 0.006) * 14;
+      if (proj > shoreDist + coveCurve) {
         waterRegions.add(r);
       }
     }
   }
 
-  // Trace smooth waterfront polygon if coastal
+  // Trace smooth waterfront polygon if coastal, guaranteeing unmistakable visual area (>= 14% of canvas)
   let waterPolygon: Point2D[] = [];
   if (hasCoastalWater && waterRegions.size > 0) {
     const { loops } = traceMergedGroupLoops(mesh, (r) => waterRegions.has(r), width, height, 1);
@@ -1435,41 +1627,53 @@ export function generateCityBlueprint(world: WorldState, burg: Burg): CityBluepr
       waterPolygon = loops.sort((a, b) => polygonArea(b) - polygonArea(a))[0];
     }
   }
-  if (hasCoastalWater && waterPolygon.length < 3) {
-    // Fallback coastal crescent polygon along waterAngle
-    const nx = Math.cos(waterAngle);
-    const ny = Math.sin(waterAngle);
+  const minVisibleWaterArea = width * height * 0.13;
+  if (hasCoastalWater && (waterPolygon.length < 3 || polygonArea(waterPolygon) < minVisibleWaterArea)) {
+    // Organic scalloped shoreline polygon guaranteed to frame the water body clearly
+    const nx = cosW;
+    const ny = sinW;
     const tx = -ny;
     const ty = nx;
-    const baseD = coreRadius * 0.78;
-    waterPolygon = clipPolyToRect(
-      [
-        { x: center.x + nx * baseD - tx * 900, y: center.y + ny * baseD - ty * 900 },
-        { x: center.x + nx * baseD + tx * 900, y: center.y + ny * baseD + ty * 900 },
-        { x: center.x + nx * 950 + tx * 900, y: center.y + ny * 950 + ty * 900 },
-        { x: center.x + nx * 950 - tx * 900, y: center.y + ny * 950 - ty * 900 },
-      ],
-      width,
-      height
+    const baseD = Math.min(shoreDist, distToCanvasEdge * 0.52);
+    const shorePts: Point2D[] = [];
+    const segs = 14;
+    for (let i = 0; i <= segs; i++) {
+      const u = (i / segs - 0.5) * 2;
+      const along = u * 920;
+      const curve =
+        waterKind === 'lake'
+          ? Math.abs(u) * 55
+          : Math.sin(u * Math.PI * 1.8) * 22 + Math.cos(u * Math.PI * 0.9) * 16;
+      const dShore = baseD + curve;
+      shorePts.push({
+        x: center.x + nx * dShore + tx * along,
+        y: center.y + ny * dShore + ty * along,
+      });
+    }
+    shorePts.push(
+      { x: center.x + nx * 1050 + tx * 950, y: center.y + ny * 1050 + ty * 950 },
+      { x: center.x + nx * 1050 - tx * 950, y: center.y + ny * 1050 - ty * 950 }
     );
+    waterPolygon = clipPolyToRect(shorePts, width, height);
   }
 
-  // Build river ribbon if river exists
+  // Build river ribbon if river exists (scaled by flux + settlement tier; flares organically at estuaries)
   const riverPolygons: Point2D[][] = [];
   let riverCenterline: Point2D[] = [];
-  const riverW = (blueprint.tierNum >= 3 ? 28 : 20) * riverWidthScale;
+  const fluxBonus = Math.min(16, Math.round((homeCell?.riverFlow ?? 2) * 3.2));
+  const riverW = (24 + fluxBonus + (blueprint.tierNum >= 3 ? 6 : 0)) * riverWidthScale;
   if (hasRiver) {
     const perp = riverAngle + Math.PI * 0.5;
-    const offsetDist = hasCoastalWater ? coreRadius * 0.25 : coreRadius * 0.42;
+    const offsetDist = hasCoastalWater ? coreRadius * 0.22 : coreRadius * 0.34;
     const anchor = {
       x: center.x + Math.cos(perp) * offsetDist,
       y: center.y + Math.sin(perp) * offsetDist,
     };
-    const steps = 16;
+    const steps = 18;
     const spine: Point2D[] = [];
     for (let i = 0; i <= steps; i++) {
-      const s = (i / steps - 0.5) * 1150;
-      const bend = Math.sin((i / steps) * Math.PI * 2.2) * 32 * organicity;
+      const s = (i / steps - 0.5) * 1220;
+      const bend = Math.sin((i / steps) * Math.PI * 2.15) * 36 * organicity;
       spine.push({
         x: anchor.x + Math.cos(riverAngle) * s + Math.cos(perp) * bend,
         y: anchor.y + Math.sin(riverAngle) * s + Math.sin(perp) * bend,
@@ -1482,12 +1686,125 @@ export function generateCityBlueprint(world: WorldState, burg: Burg): CityBluepr
       const prev = spine[Math.max(0, i - 1)];
       const next = spine[Math.min(spine.length - 1, i + 1)];
       const tang = Math.atan2(next.y - prev.y, next.x - prev.x);
-      const nX = -Math.sin(tang) * riverW * 0.5;
-      const nY = Math.cos(tang) * riverW * 0.5;
+      // Estuary mouths flare wider as the river enters coastal waters
+      const flare =
+        waterKind === 'estuary'
+          ? 0.95 + Math.pow(i / Math.max(1, spine.length - 1), 1.6) * 0.85
+          : 1.0 + Math.sin((i / Math.max(1, spine.length - 1)) * Math.PI) * 0.14;
+      const halfW = riverW * 0.5 * flare;
+      const nX = -Math.sin(tang) * halfW;
+      const nY = Math.cos(tang) * halfW;
       leftBank.push({ x: spine[i].x + nX, y: spine[i].y + nY });
       rightBank.push({ x: spine[i].x - nX, y: spine[i].y - nY });
     }
     riverPolygons.push([...leftBank, ...rightBank.reverse()]);
+  }
+
+  // Compute guaranteed interior label point on the open water body (for cartographic clarity)
+  let waterLabelPoint: Point2D | undefined;
+  if (hasCoastalWater && waterPolygon.length >= 3) {
+    const labelDist = shoreDist + Math.max(46, (distToCanvasEdge - shoreDist) * 0.52);
+    const candidate = {
+      x: Math.max(105, Math.min(width - 105, center.x + cosW * labelDist)),
+      y: Math.max(54, Math.min(height - 58, center.y + sinW * labelDist)),
+    };
+    waterLabelPoint = pointInPolygon(candidate, waterPolygon)
+      ? candidate
+      : polygonCentroid(waterPolygon);
+  } else if (hasRiver && riverCenterline.length >= 6) {
+    const midPt = riverCenterline[Math.floor(riverCenterline.length * 0.68)];
+    waterLabelPoint = {
+      x: Math.max(95, Math.min(width - 95, midPt.x)),
+      y: Math.max(48, Math.min(height - 48, midPt.y)),
+    };
+  }
+
+  // Automatic Waterfront Piers & Protective Harbor Breakwater Mole for coastal/lake/river towns
+  const waterfrontPiers: Point2D[][] = [];
+  let harborBreakwater: Point2D[] | undefined;
+  if (hasCoastalWater && waterPolygon.length >= 3) {
+    const pierCount = Math.max(2, Math.min(5, 2 + harborLevel + (isMaritimeSettlement ? 1 : 0)));
+    const tx = -sinW;
+    const ty = cosW;
+    for (let p = 0; p < pierCount; p++) {
+      const along = (p - (pierCount - 1) * 0.5) * 26;
+      const pLen = 20 + harborLevel * 7 + (p % 2 === 0 ? 6 : 0);
+      // Ray-march from inland outward along waterAngle until hitting waterPolygon edge
+      let shoreHit: Point2D | undefined;
+      for (let d = Math.max(40, shoreDist - 60); d <= shoreDist + 70; d += 6) {
+        const probe = {
+          x: center.x + cosW * d + tx * along,
+          y: center.y + sinW * d + ty * along,
+        };
+        if (pointInPolygon(probe, waterPolygon)) {
+          shoreHit = probe;
+          break;
+        }
+      }
+      if (shoreHit) {
+        waterfrontPiers.push(
+          makeRect(
+            shoreHit.x + cosW * (pLen * 0.45),
+            shoreHit.y + sinW * (pLen * 0.45),
+            pLen,
+            harborLevel >= 2 ? 5.2 : 3.8,
+            waterAngle
+          )
+        );
+      }
+    }
+    // Harbor breakwater stone mole curving out to shelter coastal & estuary bays
+    if (waterKind === 'coast' || waterKind === 'estuary' || waterKind === 'inland_sea') {
+      const moleSide = prng.next() < 0.5 ? 1 : -1;
+      const moleStartDist = shoreDist - 4;
+      const basePt = {
+        x: center.x + cosW * moleStartDist + tx * (moleSide * 78),
+        y: center.y + sinW * moleStartDist + ty * (moleSide * 78),
+      };
+      const elbowPt = {
+        x: basePt.x + cosW * 54 - tx * (moleSide * 10),
+        y: basePt.y + sinW * 54 - ty * (moleSide * 10),
+      };
+      const tipPt = {
+        x: elbowPt.x + cosW * 12 - tx * (moleSide * 56),
+        y: elbowPt.y + sinW * 12 - ty * (moleSide * 56),
+      };
+      if (
+        elbowPt.x > 22 &&
+        elbowPt.x < width - 22 &&
+        elbowPt.y > 22 &&
+        elbowPt.y < height - 22 &&
+        tipPt.x > 22 &&
+        tipPt.x < width - 22 &&
+        tipPt.y > 22 &&
+        tipPt.y < height - 22
+      ) {
+        harborBreakwater = [basePt, elbowPt, tipPt];
+      }
+    }
+  } else if (hasRiver && riverCenterline.length >= 8) {
+    // Riverfront wharves / timber landings on the town-facing riverbank
+    for (const frac of [0.38, 0.56]) {
+      const idx = Math.floor(riverCenterline.length * frac);
+      const rPt = riverCenterline[idx];
+      const nextPt = riverCenterline[Math.min(riverCenterline.length - 1, idx + 1)];
+      const tang = Math.atan2(nextPt.y - rPt.y, nextPt.x - rPt.x);
+      const nx = -Math.sin(tang);
+      const ny = Math.cos(tang);
+      const toCenterSign =
+        (center.x - rPt.x) * nx + (center.y - rPt.y) * ny >= 0 ? 1 : -1;
+      const bankX = rPt.x + nx * toCenterSign * (riverW * 0.44);
+      const bankY = rPt.y + ny * toCenterSign * (riverW * 0.44);
+      waterfrontPiers.push(
+        makeRect(
+          bankX - nx * toCenterSign * 5,
+          bankY - ny * toCenterSign * 5,
+          12,
+          4.0,
+          tang + Math.PI * 0.5
+        )
+      );
+    }
   }
 
   // Classify spiral Voronoi cells into Urban Core, Suburbs, and Rural Farmland
@@ -1553,13 +1870,23 @@ export function generateCityBlueprint(world: WorldState, burg: Burg): CityBluepr
   }
 
   // Build topographic elevation contour bands aligned to world slope vector & citadel knoll
+  // Highland/mountain strongholds receive extra terraced scarp rings for crisp vertical drama.
   const contours: CityContourBand[] = [];
-  const contourTiers = [
-    { offsetPx: 140, rx: 320, ry: 255, elevDelta: -Math.max(12, Math.round(slopeGradePct * 2.1)), isUpland: false },
-    { offsetPx: 45, rx: 245, ry: 190, elevDelta: 0, isUpland: false },
-    { offsetPx: -65, rx: 165, ry: 132, elevDelta: Math.max(18, Math.round(slopeGradePct * 2.6)), isUpland: true },
-    { offsetPx: -120, rx: 92, ry: 74, elevDelta: Math.max(38, Math.round(slopeGradePct * 4.5)), isUpland: true },
-  ];
+  const contourTiers = isHighlandSite
+    ? [
+        { offsetPx: 165, rx: 355, ry: 280, elevDelta: -Math.max(24, Math.round(slopeGradePct * 2.8)), isUpland: false },
+        { offsetPx: 85, rx: 285, ry: 225, elevDelta: -Math.max(10, Math.round(slopeGradePct * 1.4)), isUpland: false },
+        { offsetPx: 15, rx: 225, ry: 175, elevDelta: 0, isUpland: true },
+        { offsetPx: -45, rx: 165, ry: 132, elevDelta: Math.max(24, Math.round(slopeGradePct * 3.0)), isUpland: true },
+        { offsetPx: -95, rx: 112, ry: 88, elevDelta: Math.max(48, Math.round(slopeGradePct * 4.8)), isUpland: true },
+        { offsetPx: -130, rx: 66, ry: 52, elevDelta: Math.max(76, Math.round(slopeGradePct * 6.4)), isUpland: true },
+      ]
+    : [
+        { offsetPx: 140, rx: 320, ry: 255, elevDelta: -Math.max(12, Math.round(slopeGradePct * 2.1)), isUpland: false },
+        { offsetPx: 45, rx: 245, ry: 190, elevDelta: 0, isUpland: false },
+        { offsetPx: -65, rx: 165, ry: 132, elevDelta: Math.max(18, Math.round(slopeGradePct * 2.6)), isUpland: true },
+        { offsetPx: -120, rx: 92, ry: 74, elevDelta: Math.max(38, Math.round(slopeGradePct * 4.5)), isUpland: true },
+      ];
   const ux = Math.cos(slopeAngle);
   const uy = Math.sin(slopeAngle);
   contourTiers.forEach((tier, idx) => {
@@ -3016,15 +3343,21 @@ export function generateCityBlueprint(world: WorldState, burg: Burg): CityBluepr
           ? 'noble'
           : 'burgher';
 
-      const courtyardChance = quarterType === 'noble' ? 0.34 : 0.16;
+      const courtyardChance = isAridBiome
+        ? quarterType === 'noble'
+          ? 0.68
+          : 0.48
+        : quarterType === 'noble'
+        ? 0.34
+        : 0.16;
       const hasCourtyard =
         !isRuined &&
         wardKind !== 'suburb' &&
-        fpArea > 135 &&
+        fpArea > (isAridBiome ? 102 : 135) &&
         prng.next() < courtyardChance;
       const courtyardHole = hasCourtyard ? insetPolygon(fp, 0.36) : undefined;
-      const courtyardIsGarden = hasCourtyard && (quarterType === 'noble' || prng.next() < 0.55);
-      const hasChimney = !isRuined && !hasCourtyard && prng.next() < 0.36;
+      const courtyardIsGarden = hasCourtyard && (quarterType === 'noble' || isAridBiome || prng.next() < 0.55);
+      const hasChimney = !isRuined && !hasCourtyard && !isAridBiome && prng.next() < (isColdBiome ? 0.58 : 0.36);
       const chimney =
         hasChimney && ridge
           ? {
@@ -3035,6 +3368,8 @@ export function generateCityBlueprint(world: WorldState, burg: Burg): CityBluepr
 
       const roofColor = isRuined
         ? '#3b3530'
+        : isHighlandSite && prng.next() < 0.45
+        ? '#58626e'
         : quarterType === 'noble' && prng.next() < 0.48
         ? '#525e6b'
         : palette.roofs[prng.range(0, palette.roofs.length - 1)];
@@ -3154,14 +3489,69 @@ export function generateCityBlueprint(world: WorldState, burg: Burg): CityBluepr
     };
   });
 
-  // 12. Moored Ships & River Barges
+  // Ensure every river city has at least one prominent stone bridge if arteries missed the channel
+  if (hasRiver && bridges.length === 0 && riverCenterline.length >= 6) {
+    const midIdx = Math.floor(riverCenterline.length * 0.5);
+    const hit = riverCenterline[midIdx];
+    const nextPt = riverCenterline[Math.min(riverCenterline.length - 1, midIdx + 1)];
+    if (!isInCoastalWater(hit)) {
+      const rTang = Math.atan2(nextPt.y - hit.y, nextPt.x - hit.x);
+      bridges.push({
+        id: 'bridge_main_crossing',
+        name: generateCityBridgeName(burg.culture, waterFeatureLabel, 0, burg.id),
+        center: hit,
+        angle: rTang + Math.PI * 0.5,
+        width: 11.5,
+        length: riverW + 12,
+      });
+    }
+  }
+
+  // Geographic Terrain Landmarks: Marshland Wetland Pools & Desert Oasis Spring
+  const marshPools: Array<{ x: number; y: number; rx: number; ry: number; angle: number }> = [];
+  if (isMarshBiome) {
+    for (let i = 0; i < 6; i++) {
+      const a = (i * 1.15 + prng.next() * 0.5) % (Math.PI * 2);
+      const rad = coreRadius + 46 + prng.next() * 88;
+      const mx = center.x + Math.cos(a) * rad;
+      const my = center.y + Math.sin(a) * rad;
+      if (mx > 45 && mx < width - 45 && my > 45 && my < height - 45 && !isInCoastalWater({ x: mx, y: my })) {
+        marshPools.push({
+          x: mx,
+          y: my,
+          rx: 18 + prng.next() * 20,
+          ry: 9 + prng.next() * 12,
+          angle: prng.next() * Math.PI,
+        });
+      }
+    }
+  }
+
+  let oasisPool: { x: number; y: number; rx: number; ry: number } | undefined;
+  if (isAridBiome && !hasCoastalWater && !hasRiver) {
+    const oAng = slopeDownhillAngle + 0.35;
+    const oRad = coreRadius + 38;
+    const ox = Math.max(80, Math.min(width - 80, center.x + Math.cos(oAng) * oRad));
+    const oy = Math.max(70, Math.min(height - 70, center.y + Math.sin(oAng) * oRad));
+    oasisPool = { x: ox, y: oy, rx: 32, ry: 20 };
+    // Ring the desert oasis pool with palm trees
+    for (let p = 0; p < 7; p++) {
+      const pa = (p / 7) * Math.PI * 2 + 0.2;
+      treeClusters.push({
+        x: ox + Math.cos(pa) * 38,
+        y: oy + Math.sin(pa) * 26,
+        r: 6 + prng.next() * 3.5,
+      });
+    }
+  }
+
+  // 12. Moored Ships & River Barges (ensures nearby water bodies read unmistakably as navigable water)
   const ships: CityShipSilhouette[] = [];
   if (hasCoastalWater && waterPolygon.length >= 3) {
-    const harborAnchor = slotFeatures.find((sf) => sf.role === 'harbor')?.center;
-    const shipTargetCount = Math.min(5, 1 + harborLevel + (isMaritimeSettlement ? 1 : 0));
+    const shipTargetCount = Math.max(2, Math.min(6, 2 + harborLevel + (isMaritimeSettlement ? 1 : 0)));
     for (let sIdx = 0; sIdx < shipTargetCount; sIdx++) {
-      const baseAng = waterAngle + (sIdx - (shipTargetCount - 1) * 0.5) * 0.28;
-      const distOut = coreRadius * (0.98 + (sIdx % 2) * 0.24) + (harborAnchor ? 24 : 0);
+      const baseAng = waterAngle + (sIdx - (shipTargetCount - 1) * 0.5) * 0.24;
+      const distOut = shoreDist + 28 + (sIdx % 3) * 24;
       const sx = center.x + Math.cos(baseAng) * distOut;
       const sy = center.y + Math.sin(baseAng) * distOut;
       if (sx > 25 && sx < width - 25 && sy > 25 && sy < height - 25 && pointInPolygon({ x: sx, y: sy }, waterPolygon)) {
@@ -3169,16 +3559,16 @@ export function generateCityBlueprint(world: WorldState, burg: Burg): CityBluepr
           id: `ship_sea_${sIdx}`,
           x: sx,
           y: sy,
-          angle: baseAng + Math.PI * 0.45 + (sIdx % 2 === 0 ? 0.2 : -0.2),
-          length: sIdx === 0 && harborLevel >= 2 ? 22 : 16,
-          beam: sIdx === 0 && harborLevel >= 2 ? 7.5 : 5.5,
-          kind: sIdx === 0 && harborLevel >= 2 ? 'caravel' : 'cog',
+          angle: baseAng + Math.PI * 0.48 + (sIdx % 2 === 0 ? 0.18 : -0.18),
+          length: sIdx === 0 && harborLevel >= 2 ? 22 : waterKind === 'lake' ? 14 : 17,
+          beam: sIdx === 0 && harborLevel >= 2 ? 7.5 : waterKind === 'lake' ? 4.8 : 5.8,
+          kind: sIdx === 0 && harborLevel >= 2 ? 'caravel' : waterKind === 'lake' ? 'barge' : 'cog',
         });
       }
     }
   }
   if (hasRiver && riverCenterline.length >= 8) {
-    for (const frac of [0.28, 0.72]) {
+    for (const frac of [0.26, 0.72]) {
       const idx = Math.floor(riverCenterline.length * frac);
       const pt = riverCenterline[idx];
       const nextPt = riverCenterline[Math.min(riverCenterline.length - 1, idx + 1)];
@@ -3189,8 +3579,8 @@ export function generateCityBlueprint(world: WorldState, burg: Burg): CityBluepr
           x: pt.x,
           y: pt.y,
           angle: Math.atan2(nextPt.y - pt.y, nextPt.x - pt.x),
-          length: 13,
-          beam: 4.5,
+          length: 14,
+          beam: 4.8,
           kind: 'barge',
         });
       }
@@ -3525,6 +3915,7 @@ export function generateCityBlueprint(world: WorldState, burg: Burg): CityBluepr
     garrisonLevel,
     biomeName,
     climateLabel,
+    geographicArchetype,
     elevationMeters,
     reliefLabel,
     slopeAngle,
@@ -3533,12 +3924,18 @@ export function generateCityBlueprint(world: WorldState, burg: Burg): CityBluepr
     slopeAspectLabel,
     waterKind,
     waterFeatureLabel,
+    waterBodyName,
+    waterLabelPoint,
     riverFlowAngle,
     hasCoastalWater,
     hasRiver,
     waterAngle,
     waterPolygon,
     riverPolygons,
+    waterfrontPiers,
+    harborBreakwater,
+    marshPools: marshPools.length > 0 ? marshPools : undefined,
+    oasisPool,
     contours,
     tradeCorridors,
     palette,

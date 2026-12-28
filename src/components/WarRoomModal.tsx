@@ -4,6 +4,7 @@ import { ActiveWar, Army, BattleRoundReport, Regiment, SiegeState, UnitCategory,
 import { Holding, WorldState } from '../types/world';
 import { HeraldryShield } from './HeraldryShield';
 import { ClaimAndWarEngine } from '../engine/v17GrandStrategyEngine';
+import { evaluateSettlementWarValue, type SettlementWarValueReport } from '../engine/warfareEngine';
 import { evaluateCommanderWarfareProfile } from '../engine/battleStrategy';
 import { cloneWorldState } from '../utils/cloneWorldState';
 import {
@@ -56,6 +57,7 @@ export const WarRoomModal: React.FC<WarRoomModalProps> = ({
   const [selectedHoldingIds, setSelectedHoldingIds] = useState<string[]>([]);
   const [wantReparations, setWantReparations] = useState(false);
   const [wantVassalize, setWantVassalize] = useState(false);
+  const [wantTribute, setWantTribute] = useState(false);
   const [observerSide, setObserverSide] = useState<'attacker' | 'defender'>('attacker');
 
   useEffect(() => {
@@ -63,6 +65,7 @@ export const WarRoomModal: React.FC<WarRoomModalProps> = ({
       setSelectedHoldingIds([]);
       setWantReparations(false);
       setWantVassalize(false);
+      setWantTribute(false);
       setSelectedBattleId(war.battleLog?.[0]?.id ?? null);
       setActiveTab('battles');
     }
@@ -106,6 +109,7 @@ export const WarRoomModal: React.FC<WarRoomModalProps> = ({
     const results: Array<{
       holding: Holding;
       cost: number;
+      valuation: SettlementWarValueReport;
       isOccupiedByUs: boolean;
       isWarGoal: boolean;
     }> = [];
@@ -113,17 +117,25 @@ export const WarRoomModal: React.FC<WarRoomModalProps> = ({
     for (const h of world.holdings || []) {
       const owner = world.characters.find((c) => c.id === h.ownerId);
       if (owner?.realmId !== loserRealm.id) continue;
-      const isOccupiedByUs = h.occupiedByRealmId === winnerRealm.id;
-      const isWarGoal = (war.targetHoldingIds || []).includes(h.id);
-      const baseCost = isWarGoal ? 28 : 34;
-      const cost = isOccupiedByUs ? Math.max(15, baseCost - 10) : baseCost;
-      results.push({ holding: h, cost, isOccupiedByUs, isWarGoal });
+      const valuation = evaluateSettlementWarValue(h, world, war, winnerRealm.id);
+      results.push({
+        holding: h,
+        cost: valuation.peaceCost,
+        valuation,
+        isOccupiedByUs: valuation.isOccupied,
+        isWarGoal: valuation.isWarGoal,
+      });
     }
 
     return results
-      .sort((a, b) => Number(b.isOccupiedByUs) - Number(a.isOccupiedByUs) || Number(b.isWarGoal) - Number(a.isWarGoal))
+      .sort(
+        (a, b) =>
+          Number(b.isOccupiedByUs) - Number(a.isOccupiedByUs) ||
+          Number(b.isWarGoal) - Number(a.isWarGoal) ||
+          b.valuation.totalStrategicValue - a.valuation.totalStrategicValue
+      )
       .slice(0, 14);
-  }, [war, world.holdings, world.characters, loserRealm, winnerRealm]);
+  }, [war, world, loserRealm, winnerRealm]);
 
   if (!isOpen || !war || !attackerRealm || !defenderRealm || !winnerRealm || !loserRealm) return null;
 
@@ -146,13 +158,24 @@ export const WarRoomModal: React.FC<WarRoomModalProps> = ({
     0
   );
 
-  const holdingCostSum = selectedHoldingIds.reduce((sum, hid) => {
-    const item = claimableHoldings.find((c) => c.holding.id === hid);
-    return sum + (item?.cost || 30);
-  }, 0);
+  const selectedItems = selectedHoldingIds
+    .map((hid) => claimableHoldings.find((c) => c.holding.id === hid))
+    .filter((item): item is NonNullable<typeof item> => Boolean(item));
+  const holdingCostSum = selectedItems.reduce((sum, item) => sum + item.cost, 0);
+  const projectedOverextension =
+    Math.round(
+      (selectedItems.reduce((sum, item) => sum + item.valuation.overextensionImpact, 0) +
+        (wantVassalize ? 24 : 0)) *
+        10
+    ) / 10;
+  const projectedAE = Math.round(
+    selectedItems.reduce((sum, item) => sum + item.valuation.aeImpact, 0) +
+      (wantVassalize ? 26 : wantTribute ? 12 : 0)
+  );
   const repCost = wantReparations ? 15 : 0;
   const vassalCost = wantVassalize ? 75 : 0;
-  const totalDemandCost = holdingCostSum + repCost + vassalCost;
+  const tributeCost = !wantVassalize && wantTribute ? 35 : 0;
+  const totalDemandCost = holdingCostSum + repCost + vassalCost + tributeCost;
   const withinBudget = totalDemandCost <= budget;
 
   const toggleHolding = (hid: string) => {
@@ -176,6 +199,8 @@ export const WarRoomModal: React.FC<WarRoomModalProps> = ({
       cededCountyIds: [],
       reparationsGold,
       vassalizeLoser: wantVassalize,
+      demandTribute: !wantVassalize && wantTribute,
+      tributaryRatePct: !wantVassalize && wantTribute ? 0.22 : undefined,
       totalDemandCost,
     };
 
@@ -555,9 +580,36 @@ export const WarRoomModal: React.FC<WarRoomModalProps> = ({
                           <div className="text-sm font-serif font-bold text-amber-200">
                             Battle of {selectedBattle.holdingName} ({selectedBattle.year} AC)
                           </div>
-                          <div className="text-[11px] text-stone-400">
-                            {selectedBattle.attackerCommanderName} ({selectedBattle.attackerTactic}) vs{' '}
-                            {selectedBattle.defenderCommanderName} ({selectedBattle.defenderTactic})
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-stone-400 mt-0.5">
+                            <span>{selectedBattle.attackerCommanderName} ({selectedBattle.attackerTactic})</span>
+                            {rr?.attackerPosture && (
+                              <span
+                                className={`text-[9px] font-bold uppercase px-1.5 py-0.5 rounded border ${
+                                  rr.attackerPosture === 'offensive'
+                                    ? 'bg-rose-950/60 text-rose-300 border-rose-500/40'
+                                    : rr.attackerPosture === 'defensive'
+                                    ? 'bg-sky-950/60 text-sky-300 border-sky-500/40'
+                                    : 'bg-stone-800 text-stone-300 border-white/15'
+                                }`}
+                              >
+                                {rr.attackerPosture}
+                              </span>
+                            )}
+                            <span>vs</span>
+                            <span>{selectedBattle.defenderCommanderName} ({selectedBattle.defenderTactic})</span>
+                            {rr?.defenderPosture && (
+                              <span
+                                className={`text-[9px] font-bold uppercase px-1.5 py-0.5 rounded border ${
+                                  rr.defenderPosture === 'offensive'
+                                    ? 'bg-rose-950/60 text-rose-300 border-rose-500/40'
+                                    : rr.defenderPosture === 'defensive'
+                                    ? 'bg-sky-950/60 text-sky-300 border-sky-500/40'
+                                    : 'bg-stone-800 text-stone-300 border-white/15'
+                                }`}
+                              >
+                                {rr.defenderPosture}
+                              </span>
+                            )}
                           </div>
                         </div>
                         {rr && (
@@ -593,14 +645,28 @@ export const WarRoomModal: React.FC<WarRoomModalProps> = ({
                         </div>
                       </div>
 
+                      {(rr?.turningPointSummary || selectedBattle.turningPoint) && (
+                        <div className="p-2.5 rounded-lg bg-amber-950/25 border border-amber-500/35 text-[11px] text-amber-100 leading-relaxed">
+                          <span className="text-[10px] uppercase tracking-wider font-bold text-amber-400 mr-1.5">
+                            Decisive Turning Point:
+                          </span>
+                          {rr?.turningPointSummary || selectedBattle.turningPoint}
+                        </div>
+                      )}
+
                       {/* 3-Phase Battle Visualizer */}
                       {rr ? (
                         <div className="space-y-3">
-                          <div className="p-2.5 rounded-lg bg-black/30 border border-white/[0.06] text-[11px] space-y-1">
+                          <div className="p-2.5 rounded-lg bg-black/30 border border-white/[0.06] text-[11px] space-y-1.5">
                             <div className="text-[10px] uppercase tracking-wider font-semibold text-stone-400">
                               Phase I · Opening Skirmish
                             </div>
-                            <div className="text-stone-300">{rr.skirmishPhaseSummary}</div>
+                            <div className="text-stone-200 leading-relaxed">
+                              {rr.phase1Narrative || rr.skirmishPhaseSummary}
+                            </div>
+                            {rr.phase1Narrative && (
+                              <div className="text-[10px] font-mono text-stone-400">{rr.skirmishPhaseSummary}</div>
+                            )}
                           </div>
 
                           <div className="space-y-2.5 p-3 rounded-lg bg-black/35 border border-white/[0.06]">
@@ -617,7 +683,7 @@ export const WarRoomModal: React.FC<WarRoomModalProps> = ({
                                   2d10 [{rr.shockAttackerRoll[0]}+{rr.shockAttackerRoll[1]}]{' '}
                                   {rr.attackerTotalDiceMod >= 0 ? `+${rr.attackerTotalDiceMod}` : rr.attackerTotalDiceMod}
                                 </div>
-                                <div className="w-full h-1.5 bg-stone-900 rounded-full overflow-hidden mt-1.5">
+                                <div className="w-full h-1.5 bg-stone-900 rounded overflow-hidden mt-1.5">
                                   <div
                                     className="h-full bg-rose-500"
                                     style={{ width: `${Math.min(100, Math.max(10, rr.shockAttackerTotal * 3))}%` }}
@@ -633,7 +699,7 @@ export const WarRoomModal: React.FC<WarRoomModalProps> = ({
                                   2d10 [{rr.shockDefenderRoll[0]}+{rr.shockDefenderRoll[1]}]{' '}
                                   {rr.defenderTotalDiceMod >= 0 ? `+${rr.defenderTotalDiceMod}` : rr.defenderTotalDiceMod}
                                 </div>
-                                <div className="w-full h-1.5 bg-stone-900 rounded-full overflow-hidden mt-1.5">
+                                <div className="w-full h-1.5 bg-stone-900 rounded overflow-hidden mt-1.5">
                                   <div
                                     className="h-full bg-sky-500"
                                     style={{ width: `${Math.min(100, Math.max(10, rr.shockDefenderTotal * 3))}%` }}
@@ -641,10 +707,13 @@ export const WarRoomModal: React.FC<WarRoomModalProps> = ({
                                 </div>
                               </div>
                             </div>
-                            <div className="text-[11px] text-stone-300">{rr.shockRollSummary}</div>
+                            {rr.phase2Narrative && (
+                              <div className="text-[11px] text-stone-200 leading-relaxed">{rr.phase2Narrative}</div>
+                            )}
+                            <div className="text-[10px] font-mono text-stone-400">{rr.shockRollSummary}</div>
                           </div>
 
-                          <div className="p-2.5 rounded-lg bg-black/30 border border-white/[0.06] text-[11px] space-y-1">
+                          <div className="p-2.5 rounded-lg bg-black/30 border border-white/[0.06] text-[11px] space-y-1.5">
                             <div className="flex items-center justify-between">
                               <span className="text-[10px] uppercase tracking-wider font-semibold text-stone-400">
                                 Phase III · Pursuit &amp; Retreat Retention
@@ -653,12 +722,17 @@ export const WarRoomModal: React.FC<WarRoomModalProps> = ({
                                 Atk {Math.round(rr.attackerRetreatRetention * 100)}% · Def {Math.round(rr.defenderRetreatRetention * 100)}%
                               </span>
                             </div>
-                            <div className="text-stone-300">{rr.pursuitPhaseSummary}</div>
+                            <div className="text-stone-200 leading-relaxed">
+                              {rr.phase3Narrative || rr.pursuitPhaseSummary}
+                            </div>
+                            {rr.phase3Narrative && (
+                              <div className="text-[10px] font-mono text-stone-400">{rr.pursuitPhaseSummary}</div>
+                            )}
                           </div>
                         </div>
                       ) : (
-                        <div className="p-3 rounded-lg bg-black/35 border border-white/[0.06] text-[11px] text-stone-300">
-                          {selectedBattle.tacticalSummary}
+                        <div className="p-3 rounded-lg bg-black/35 border border-white/[0.06] text-[11px] text-stone-200 leading-relaxed whitespace-pre-line">
+                          {selectedBattle.tacticalNarrative || selectedBattle.tacticalSummary}
                         </div>
                       )}
 
@@ -677,6 +751,17 @@ export const WarRoomModal: React.FC<WarRoomModalProps> = ({
                           </div>
                         </div>
                       </div>
+
+                      {rr?.heroicDeeds && rr.heroicDeeds.length > 0 && (
+                        <div className="p-2.5 rounded bg-emerald-950/25 border border-emerald-500/30 text-[11px] text-emerald-200 space-y-0.5">
+                          <div className="text-[10px] uppercase tracking-wider font-bold text-emerald-400">
+                            Heroic Deeds &amp; Tactical Moments
+                          </div>
+                          {rr.heroicDeeds.map((d, idx) => (
+                            <div key={idx}>• {d}</div>
+                          ))}
+                        </div>
+                      )}
 
                       {(rr?.duelReport || selectedBattle.duelSummary) && (
                         <div className="p-2.5 rounded bg-amber-950/25 border border-amber-500/30 text-[11px] text-amber-200 flex items-start gap-2">
@@ -801,7 +886,7 @@ export const WarRoomModal: React.FC<WarRoomModalProps> = ({
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-1">
-                  {claimableHoldings.map(({ holding, cost, isOccupiedByUs, isWarGoal }) => {
+                  {claimableHoldings.map(({ holding, cost, valuation, isOccupiedByUs, isWarGoal }) => {
                     const checked = selectedHoldingIds.includes(holding.id);
                     return (
                       <button
@@ -816,9 +901,10 @@ export const WarRoomModal: React.FC<WarRoomModalProps> = ({
                       >
                         <div className="min-w-0">
                           <div className="text-xs font-medium truncate">{holding.name}</div>
-                          <div className="text-[10px] text-stone-400 truncate">
+                          <div className="text-[10px] text-stone-400 truncate tabular-nums">
                             {isOccupiedByUs ? 'Occupied' : holding.estateType}
                             {isWarGoal ? ' · War Goal' : ''}
+                            {` · ${valuation.reasons.slice(0, 3).join(' · ')}`}
                           </div>
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0 font-mono text-[11px] tabular-nums">
@@ -838,7 +924,7 @@ export const WarRoomModal: React.FC<WarRoomModalProps> = ({
               </div>
 
               {/* Sovereign Clauses */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 <button
                   type="button"
                   onClick={() => setWantReparations((v) => !v)}
@@ -857,7 +943,35 @@ export const WarRoomModal: React.FC<WarRoomModalProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => setWantVassalize((v) => !v)}
+                  onClick={() => {
+                    setWantTribute((v) => {
+                      const next = !v;
+                      if (next) setWantVassalize(false);
+                      return next;
+                    });
+                  }}
+                  className={`p-3 rounded-lg border text-left transition-colors flex items-center justify-between cursor-pointer ${
+                    wantTribute && !wantVassalize
+                      ? 'bg-amber-950/50 border-amber-500/60'
+                      : 'bg-[#121110] border-white/[0.08] hover:border-white/[0.16]'
+                  }`}
+                >
+                  <div>
+                    <div className="text-xs font-semibold text-stone-100">Demand Tributary</div>
+                    <div className="text-[10px] text-stone-400">22% monthly Crown tribute for 10y</div>
+                  </div>
+                  <span className="font-mono text-xs text-amber-300 tabular-nums">35 pts</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWantVassalize((v) => {
+                      const next = !v;
+                      if (next) setWantTribute(false);
+                      return next;
+                    });
+                  }}
                   className={`p-3 rounded-lg border text-left transition-colors flex items-center justify-between cursor-pointer ${
                     wantVassalize
                       ? 'bg-amber-950/50 border-amber-500/60'
@@ -866,7 +980,7 @@ export const WarRoomModal: React.FC<WarRoomModalProps> = ({
                 >
                   <div>
                     <div className="text-xs font-semibold text-stone-100">Subjugate Rival Crown</div>
-                    <div className="text-[10px] text-stone-400">Swear fealty as tributary vassal</div>
+                    <div className="text-[10px] text-stone-400">Fold realm into sworn vassal fief</div>
                   </div>
                   <span className="font-mono text-xs text-amber-300 tabular-nums">75 pts</span>
                 </button>
@@ -874,13 +988,21 @@ export const WarRoomModal: React.FC<WarRoomModalProps> = ({
 
               {/* Budget Summary & Seal Button */}
               <div className="p-4 rounded-lg bg-[#121110] border border-white/[0.08] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="text-xs tabular-nums">
-                  <span className="text-stone-400">Treaty Cost: </span>
-                  <span className={`font-mono font-bold ${withinBudget ? 'text-emerald-400' : 'text-rose-400'}`}>
-                    {totalDemandCost} / {budget} pts
-                  </span>
+                <div className="text-xs tabular-nums space-y-0.5">
+                  <div>
+                    <span className="text-stone-400">Treaty Cost: </span>
+                    <span className={`font-mono font-bold ${withinBudget ? 'text-emerald-400' : 'text-rose-400'}`}>
+                      {totalDemandCost} / {budget} pts
+                    </span>
+                    {(projectedOverextension > 0 || projectedAE > 0) && (
+                      <span className="text-[11px] text-stone-400 ml-2.5">
+                        · Overextension <span className={projectedOverextension >= 40 ? 'text-rose-300 font-semibold' : 'text-amber-300'}>+{projectedOverextension}</span>
+                        {' '}· Aggression <span className={projectedAE >= 35 ? 'text-rose-300 font-semibold' : 'text-amber-300'}>+{projectedAE} AE</span>
+                      </span>
+                    )}
+                  </div>
                   {!withinBudget && (
-                    <div className="text-[10px] text-rose-400 mt-0.5">
+                    <div className="text-[10px] text-rose-400">
                       Demands exceed warscore leverage. Deselect clauses to proceed.
                     </div>
                   )}

@@ -10,6 +10,7 @@ import {
 } from '../types/world';
 import { buildWorldIndex, type WorldTickIndex } from '../utils/worldIndex';
 import { collectAllCharacterTraits } from './v17TraitDB';
+import { getDepthFlag, nextDeterministicId, worldRand } from './proceduralDepthCore';
 
 export type CrimeCatalogSection =
   | 'Universal Cross-Class'
@@ -223,7 +224,7 @@ export const CRIME_CATALOG: readonly CrimeDefinition[] = [
     id: 'high_treason',
     label: 'High Treason & Armed Rebellion',
     section: 'Sovereign & Dynastic',
-    eligibleTiers: ['high_noble'],
+    eligibleTiers: ['high_noble', 'gentry', 'civic_clergy'],
     courtType: 'Royal',
     gravity: 10,
     isCapital: true,
@@ -509,7 +510,7 @@ export const CRIME_CATALOG: readonly CrimeDefinition[] = [
     id: 'adulterating_goods',
     label: 'Adulterating Wine, Ale & Guild Goods',
     section: 'Civic, Mercantile & Guild',
-    eligibleTiers: ['civic_clergy'],
+    eligibleTiers: ['civic_clergy', 'commoner'],
     courtType: 'Manorial',
     gravity: 4,
     isCapital: false,
@@ -531,7 +532,7 @@ export const CRIME_CATALOG: readonly CrimeDefinition[] = [
   },
   {
     id: 'usury',
-    label: 'Usury & Predatory Debt Bondage',
+    label: 'Predatory Interest & Debt Bondage',
     section: 'Civic, Mercantile & Guild',
     eligibleTiers: ['civic_clergy'],
     courtType: 'Ducal',
@@ -573,13 +574,25 @@ export const CRIME_CATALOG: readonly CrimeDefinition[] = [
     id: 'simony',
     label: 'Simony & Selling Sacred Offices',
     section: 'Ecclesiastical',
-    eligibleTiers: ['civic_clergy'],
+    eligibleTiers: ['high_noble', 'civic_clergy'],
     courtType: 'Ecclesiastical',
     gravity: 6,
     isCapital: false,
     hasVictim: false,
-    description: 'Auctioning parish benefices, abbacies, or ecclesiastical dispensations.',
+    description: 'Auctioning bishoprics, abbacies, parish benefices, or ecclesiastical dispensations.',
     triggerHints: ['Greedy', 'Cynical'],
+  },
+  {
+    id: 'adultery',
+    label: 'Adultery & Conjugal Betrayal',
+    section: 'Ecclesiastical',
+    eligibleTiers: ['high_noble', 'gentry', 'civic_clergy', 'commoner'],
+    courtType: 'Ecclesiastical',
+    gravity: 5,
+    isCapital: false,
+    hasVictim: true,
+    description: 'Breaking sacred marriage vows through an illicit affair or scandalous liaison.',
+    triggerHints: ['Lustful', 'Deceitful', 'scandal'],
   },
   {
     id: 'embezzling_tithes',
@@ -628,6 +641,54 @@ export const CRIME_CATALOG: readonly CrimeDefinition[] = [
     hasVictim: true,
     description: 'Weaponizing heresy tribunals to seize rival lands or settle vendettas.',
     triggerHints: ['Vengeful', 'Deceitful', 'Zealous'],
+  },
+  {
+    id: 'courtship_offense',
+    label: 'Breach of Unwed Wardship & Courtship',
+    section: 'Ecclesiastical',
+    eligibleTiers: ALL_TIERS,
+    courtType: 'Ecclesiastical',
+    gravity: 3,
+    isCapital: false,
+    hasVictim: false,
+    description: 'Unsanctioned unwed cohabitation or handfasting outside canonical banns.',
+    triggerHints: ['Lustful', 'handfasting', 'courtship'],
+  },
+  {
+    id: 'vow_breach',
+    label: 'Breaking Sacred Hearth or Clerical Vows',
+    section: 'Ecclesiastical',
+    eligibleTiers: ALL_TIERS,
+    courtType: 'Ecclesiastical',
+    gravity: 5,
+    isCapital: false,
+    hasVictim: false,
+    description: 'Violating celibate clerical vows or sworn marital hearth covenants.',
+    triggerHints: ['Lustful', 'Deceitful', 'clergy'],
+  },
+  {
+    id: 'ward_seizure',
+    label: 'Unlawful Ward Seizure (Lex Custodia)',
+    section: 'Ecclesiastical',
+    eligibleTiers: ['high_noble', 'gentry'],
+    courtType: 'Ecclesiastical',
+    gravity: 7,
+    isCapital: false,
+    hasVictim: true,
+    description: 'Seizing consecrated wards, refugees, or unwilling subjects outside lawful custom.',
+    triggerHints: ['Callous', 'Wrathful', 'raid'],
+  },
+  {
+    id: 'contempt_of_court',
+    label: 'Contempt of Canonical & Royal Assize',
+    section: 'Civic, Mercantile & Guild',
+    eligibleTiers: ALL_TIERS,
+    courtType: 'Ducal',
+    gravity: 4,
+    isCapital: false,
+    hasVictim: false,
+    description: 'Violating court sumptuary decrees, battlefield truces, or magistrate summons.',
+    triggerHints: ['Arrogant', 'Stubborn', 'Wrathful'],
   },
 
   // ============================================================================
@@ -729,6 +790,291 @@ export const CRIME_CATALOG: readonly CrimeDefinition[] = [
     description: 'Hawking wares outside market hours or violating watch curfew.',
     triggerHints: ['high_tax', 'low_sol'],
   },
+
+  // ============================================================================
+  // G. EXPANDED FEUDAL, POLITICAL, MARTIAL, CIVIC & RURAL CRIMES (24)
+  // ============================================================================
+  {
+    id: 'lese_majeste',
+    label: 'Lèse-Majesté & Royal Defamation',
+    section: 'Sovereign & Dynastic',
+    eligibleTiers: ['high_noble', 'gentry', 'civic_clergy'],
+    courtType: 'Royal',
+    gravity: 7,
+    isCapital: false,
+    hasVictim: true,
+    description: 'Publicly slandering the Crown, mocking royal edicts, or impugning the sovereign’s legitimacy.',
+    triggerHints: ['Arrogant', 'Wrathful', 'Ambitious', 'high_unrest'],
+  },
+  {
+    id: 'illegal_fortification',
+    label: 'Unlicensed Castle Fortification',
+    section: 'Sovereign & Dynastic',
+    eligibleTiers: ['high_noble', 'gentry'],
+    courtType: 'Royal',
+    gravity: 7,
+    isCapital: false,
+    hasVictim: false,
+    description: 'Crenellating keeps and raising earthworks without a royal license to defy Crown authority.',
+    triggerHints: ['Ambitious', 'Paranoid', 'Stubborn'],
+  },
+  {
+    id: 'private_warfare',
+    label: 'Private Warfare & Breach of King’s Peace',
+    section: 'Sovereign & Dynastic',
+    eligibleTiers: ['high_noble'],
+    courtType: 'Royal',
+    gravity: 8,
+    isCapital: false,
+    hasVictim: true,
+    description: 'Launching unauthorized raids and sieges against a fellow vassal within the realm.',
+    triggerHints: ['Wrathful', 'Ambitious', 'rival'],
+  },
+  {
+    id: 'foreign_pension',
+    label: 'Accepting Foreign Crown Pensions',
+    section: 'Sovereign & Dynastic',
+    eligibleTiers: ['high_noble', 'civic_clergy'],
+    courtType: 'Royal',
+    gravity: 8,
+    isCapital: true,
+    hasVictim: false,
+    description: 'Secretly taking gold stipends from a rival monarch in exchange for court counsel and leaks.',
+    triggerHints: ['Greedy', 'Deceitful', 'active_war'],
+  },
+  {
+    id: 'heir_abduction',
+    label: 'Abduction of a Noble Heir',
+    section: 'Sovereign & Dynastic',
+    eligibleTiers: ['high_noble', 'gentry'],
+    courtType: 'Royal',
+    gravity: 9,
+    isCapital: true,
+    hasVictim: true,
+    description: 'Seizing a rival house’s child or ward by force to extort marriages, ransom, or land concessions.',
+    triggerHints: ['Callous', 'Arbitrary', 'Deceitful', 'rival'],
+  },
+  {
+    id: 'succession_fraud',
+    label: 'Forging Royal Succession Charters',
+    section: 'Sovereign & Dynastic',
+    eligibleTiers: ['high_noble', 'civic_clergy'],
+    courtType: 'Royal',
+    gravity: 9,
+    isCapital: true,
+    hasVictim: true,
+    description: 'Counterfeiting wills, wax seals, or birthrolls to redirect an earldom or barony.',
+    triggerHints: ['Deceitful', 'Ambitious', 'Greedy'],
+  },
+  {
+    id: 'unlawful_enclosure',
+    label: 'Unlawful Commons Enclosure',
+    section: 'Sovereign & Dynastic',
+    eligibleTiers: ['high_noble', 'gentry'],
+    courtType: 'Ducal',
+    gravity: 5,
+    isCapital: false,
+    hasVictim: true,
+    description: 'Fencing off village grazing commons and timber rights against customary peasant charters.',
+    triggerHints: ['Greedy', 'Arbitrary', 'Callous'],
+  },
+  {
+    id: 'ransom_betrayal',
+    label: 'Breach of Knightly Ransom Parole',
+    section: 'Military & Gentry',
+    eligibleTiers: ['high_noble', 'gentry'],
+    courtType: 'Military',
+    gravity: 6,
+    isCapital: false,
+    hasVictim: true,
+    description: 'Returning to arms after swearing parole, or withholding a captured lord’s pledged ransom.',
+    triggerHints: ['Deceitful', 'Greedy', 'active_war'],
+  },
+  {
+    id: 'banner_desertion',
+    label: 'Abandoning the Royal Standard',
+    section: 'Military & Gentry',
+    eligibleTiers: ['high_noble', 'gentry'],
+    courtType: 'Military',
+    gravity: 8,
+    isCapital: false,
+    capitalUnderMilitaryLaw: true,
+    hasVictim: false,
+    description: 'Pulling retinues off the field or refusing to rally to the king’s banner during battle.',
+    triggerHints: ['Craven', 'Cynical', 'active_war'],
+  },
+  {
+    id: 'plundering_allies',
+    label: 'Sacking Friendly or Truce Lands',
+    section: 'Military & Gentry',
+    eligibleTiers: ['gentry', 'high_noble'],
+    courtType: 'Military',
+    gravity: 6,
+    isCapital: false,
+    hasVictim: true,
+    description: 'Foraging ruthlessly and burning hamlets belonging to sworn allies or under formal truce.',
+    triggerHints: ['Sadistic', 'Wrathful', 'Greedy', 'active_war'],
+  },
+  {
+    id: 'unlawful_dueling',
+    label: 'Illegal Trial by Steel / Blood Duel',
+    section: 'Military & Gentry',
+    eligibleTiers: ['high_noble', 'gentry'],
+    courtType: 'Ducal',
+    gravity: 6,
+    isCapital: false,
+    capitalIfFatal: true,
+    hasVictim: true,
+    description: 'Slaying or maiming a rival in a forbidden private duel outside royal lists.',
+    triggerHints: ['Wrathful', 'Brave', 'Arrogant', 'rival'],
+  },
+  {
+    id: 'mercenary_treachery',
+    label: 'Double-Dealing with Free Companies',
+    section: 'Military & Gentry',
+    eligibleTiers: ['high_noble', 'gentry'],
+    courtType: 'Military',
+    gravity: 8,
+    isCapital: true,
+    hasVictim: false,
+    description: 'Bribing contracted sellswords to stand idle, switch sides, or raid rival estates.',
+    triggerHints: ['Deceitful', 'Greedy', 'active_war'],
+  },
+  {
+    id: 'border_raiding',
+    label: 'Unauthorized Border Reiving',
+    section: 'Military & Gentry',
+    eligibleTiers: ['high_noble', 'gentry'],
+    courtType: 'Ducal',
+    gravity: 6,
+    isCapital: false,
+    hasVictim: true,
+    description: 'Leading night-riders across a march to burn steads and drive off cattle, risking war.',
+    triggerHints: ['Wrathful', 'Greedy', 'Brave'],
+  },
+  {
+    id: 'monastic_scandal',
+    label: 'Breaking Cloister Vows & Debauchery',
+    section: 'Ecclesiastical',
+    eligibleTiers: ['civic_clergy', 'high_noble'],
+    courtType: 'Ecclesiastical',
+    gravity: 5,
+    isCapital: false,
+    hasVictim: false,
+    description: 'Public drunkenness, illicit affairs, or gambling inside consecrated abbey walls.',
+    triggerHints: ['Lustful', 'Drunkard', 'Cynical'],
+  },
+  {
+    id: 'relic_forgery',
+    label: 'Forging Sacred Relics & Indulgences',
+    section: 'Ecclesiastical',
+    eligibleTiers: ['civic_clergy', 'commoner'],
+    courtType: 'Ecclesiastical',
+    gravity: 6,
+    isCapital: false,
+    capitalIfEcclesiasticalOrZealous: true,
+    hasVictim: false,
+    description: 'Peddling painted bones and counterfeit pardons to gullible pilgrims for silver.',
+    triggerHints: ['Deceitful', 'Greedy', 'Cynical'],
+  },
+  {
+    id: 'usury_predation',
+    label: 'Illegal Usury & Debt Bondage',
+    section: 'Civic, Mercantile & Guild',
+    eligibleTiers: ['civic_clergy', 'high_noble', 'gentry'],
+    courtType: 'Ducal',
+    gravity: 5,
+    isCapital: false,
+    hasVictim: true,
+    description: 'Charging ruinous forbidden interest and seizing peasant holdings for small debts.',
+    triggerHints: ['Greedy', 'Callous'],
+  },
+  {
+    id: 'false_weights',
+    label: 'Rigged Market Weights & Adulteration',
+    section: 'Civic, Mercantile & Guild',
+    eligibleTiers: ['civic_clergy', 'commoner'],
+    courtType: 'Manorial',
+    gravity: 4,
+    isCapital: false,
+    hasVictim: true,
+    description: 'Cutting flour with chalk, watering ale, and using shaved balance weights at market.',
+    triggerHints: ['Greedy', 'Deceitful'],
+  },
+  {
+    id: 'seditious_libel',
+    label: 'Seditious Pamphleteering & Libel',
+    section: 'Civic, Mercantile & Guild',
+    eligibleTiers: ['civic_clergy', 'gentry', 'commoner'],
+    courtType: 'Royal',
+    gravity: 6,
+    isCapital: false,
+    hasVictim: true,
+    description: 'Spreading broadsheets and tavern ballads inciting burghers to reject royal taxes.',
+    triggerHints: ['Cynical', 'Wrathful', 'high_unrest'],
+  },
+  {
+    id: 'harbor_wrecking',
+    label: 'False Beacon Wrecking & Salvage Piracy',
+    section: 'Civic, Mercantile & Guild',
+    eligibleTiers: ['civic_clergy', 'commoner', 'gentry'],
+    courtType: 'Ducal',
+    gravity: 7,
+    isCapital: false,
+    capitalIfFatal: true,
+    hasVictim: true,
+    description: 'Lighting deceptive cliff fires to lure merchant cogs onto shoals and loot their cargo.',
+    triggerHints: ['Greedy', 'Callous', 'embargo'],
+  },
+  {
+    id: 'bridge_toll_fraud',
+    label: 'Illegal Roadblocks & Toll Extortion',
+    section: 'Commoner, Rural & Outcast',
+    eligibleTiers: ['commoner', 'gentry'],
+    courtType: 'Manorial',
+    gravity: 4,
+    isCapital: false,
+    hasVictim: true,
+    description: 'Chaining fords and bridges to wring coin from travelers without a guild or royal patent.',
+    triggerHints: ['Greedy', 'Arbitrary'],
+  },
+  {
+    id: 'well_poisoning',
+    label: 'Poisoning Village Wells & Granaries',
+    section: 'Commoner, Rural & Outcast',
+    eligibleTiers: ['high_noble', 'gentry', 'commoner'],
+    courtType: 'Royal',
+    gravity: 9,
+    isCapital: true,
+    hasVictim: true,
+    description: 'Fouling communal wells or tainting grain stores during bitter feuds or plague panic.',
+    triggerHints: ['Sadistic', 'Vengeful', 'plague'],
+  },
+  {
+    id: 'corpse_desecration',
+    label: 'Desecrating Shrines & Battlefields',
+    section: 'Commoner, Rural & Outcast',
+    eligibleTiers: ['commoner', 'gentry'],
+    courtType: 'Ecclesiastical',
+    gravity: 6,
+    isCapital: false,
+    hasVictim: false,
+    description: 'Defacing roadside chapels, stripping corpses of consecrated tokens, or violating graves.',
+    triggerHints: ['Cynical', 'Sadistic', 'active_war'],
+  },
+  {
+    id: 'counterfeiting_script',
+    label: 'Passing Clipped & Base Coinage',
+    section: 'Civic, Mercantile & Guild',
+    eligibleTiers: ['civic_clergy', 'commoner'],
+    courtType: 'Royal',
+    gravity: 6,
+    isCapital: false,
+    capitalIfRepeat3Plus: true,
+    hasVictim: false,
+    description: 'Circulating lead-cored silver pennies and shaved florins across local market fairs.',
+    triggerHints: ['Greedy', 'Deceitful'],
+  },
 ];
 
 export const CRIME_BY_ID: ReadonlyMap<string, CrimeDefinition> = new Map(
@@ -755,8 +1101,38 @@ const LEGACY_CRIME_ALIAS: Record<string, string> = {
   'heresy & blasphemy': 'heresy',
   heresy: 'heresy',
   'poaching & forest trespass': 'royal_forest_poaching',
-  'defamation of the liege': 'perjury',
-  adultery: 'clerical_oath_breaking',
+  'defamation of the liege': 'lese_majeste',
+  'lèse-majesté': 'lese_majeste',
+  'lese majeste': 'lese_majeste',
+  'illegal fortification': 'illegal_fortification',
+  'private warfare': 'private_warfare',
+  'foreign pension': 'foreign_pension',
+  'heir abduction': 'heir_abduction',
+  'succession fraud': 'succession_fraud',
+  'unlawful enclosure': 'unlawful_enclosure',
+  'ransom betrayal': 'ransom_betrayal',
+  'banner desertion': 'banner_desertion',
+  'plundering allies': 'plundering_allies',
+  'unlawful dueling': 'unlawful_dueling',
+  'border raiding': 'border_raiding',
+  simony: 'simony',
+  'usury predation': 'usury_predation',
+  'false weights': 'false_weights',
+  'relic forgery': 'relic_forgery',
+  'seditious libel': 'seditious_libel',
+  'harbor wrecking': 'harbor_wrecking',
+  smuggling: 'smuggling',
+  arson: 'arson',
+  witchcraft: 'witchcraft',
+  poaching: 'royal_forest_poaching',
+  bribery: 'bribery',
+  perjury: 'perjury',
+  poisoning: 'poisoning',
+  adultery: 'adultery',
+  sorcery: 'witchcraft',
+  contempt: 'contempt_of_court',
+  courtship: 'courtship_offense',
+  ward: 'ward_seizure',
 };
 
 export function getCrimeDefinition(idOrLabel?: string): CrimeDefinition | undefined {
@@ -776,6 +1152,37 @@ export function getCrimeDefinition(idOrLabel?: string): CrimeDefinition | undefi
     }
   }
   return undefined;
+}
+
+const rulerSetCache = new WeakMap<NonNullable<WorldState['realms']>, { len: number; set: Set<string> }>();
+const cmdSetCache = new WeakMap<NonNullable<WorldState['armies']>, { len: number; set: Set<string> }>();
+
+function getRulerIdSet(realms?: WorldState['realms']): Set<string> | undefined {
+  if (!realms || realms.length === 0) return undefined;
+  let cached = rulerSetCache.get(realms);
+  if (!cached || cached.len !== realms.length) {
+    const set = new Set<string>();
+    for (let i = 0; i < realms.length; i++) {
+      if (realms[i].rulerId) set.add(realms[i].rulerId);
+    }
+    cached = { len: realms.length, set };
+    rulerSetCache.set(realms, cached);
+  }
+  return cached.set;
+}
+
+function getCommanderIdSet(armies?: WorldState['armies']): Set<string> | undefined {
+  if (!armies || armies.length === 0) return undefined;
+  let cached = cmdSetCache.get(armies);
+  if (!cached || cached.len !== armies.length) {
+    const set = new Set<string>();
+    for (let i = 0; i < armies.length; i++) {
+      if (armies[i].commanderId) set.add(armies[i].commanderId!);
+    }
+    cached = { len: armies.length, set };
+    cmdSetCache.set(armies, cached);
+  }
+  return cached.set;
 }
 
 export function getCharacterSocialTier(char: Character, world?: WorldState): SocialTier {
@@ -798,7 +1205,7 @@ export function getCharacterSocialTier(char: Character, world?: WorldState): Soc
     role === 'Cadet Prince' ||
     role === 'Cadet Princess' ||
     role === 'Noble Scion' ||
-    (world?.realms || []).some((r) => r.rulerId === char.id)
+    Boolean(world?.realms && getRulerIdSet(world.realms)?.has(char.id))
   ) {
     return 'high_noble';
   }
@@ -811,7 +1218,7 @@ export function getCharacterSocialTier(char: Character, world?: WorldState): Soc
     role === 'Grand Equerry' ||
     role === 'Hedge Knight' ||
     role === 'Captain of the Guard' ||
-    (world?.armies || []).some((a) => a.commanderId === char.id)
+    Boolean(world?.armies && getCommanderIdSet(world.armies)?.has(char.id))
   ) {
     return 'gentry';
   }
@@ -847,7 +1254,9 @@ export function resolveCrimeIsCapital(
 ): boolean {
   if (def.isCapital) return true;
   if (def.capitalIfRepeat3Plus && (accused.crimes?.length || 0) >= 3) return true;
-  if (def.capitalUnderMilitaryLaw && (courtType === 'Military' || world.realmLaws?.justice === 'Draconian')) {
+  const accusedRealm = world.realms?.find((r) => r.id === accused.realmId);
+  const justiceLaw = accusedRealm?.realmLaws?.justice || world.realmLaws?.justice;
+  if (def.capitalUnderMilitaryLaw && (courtType === 'Military' || justiceLaw === 'Draconian')) {
     return true;
   }
   if (def.capitalIfEcclesiasticalOrZealous && courtType === 'Ecclesiastical') {
@@ -877,7 +1286,7 @@ export function createCrimeRecord(params: {
   const isCapital = resolveCrimeIsCapital(def, accused, courtType, world);
 
   return {
-    id: `cr_${world.currentYear}_${world.month || 1}_${Math.random().toString(36).slice(2, 8)}`,
+    id: nextDeterministicId(world, 'cr'),
     crimeId: def.id,
     label: def.label,
     gravity: def.gravity,
@@ -931,14 +1340,20 @@ export function acquireBurgCommonerForCrime(
       (c.homeBurgId === burg.id || c.countyId === burg.countyId)
   );
   if (existing.length > 0) {
-    return existing[Math.floor(Math.random() * existing.length)];
+    return existing[Math.floor(worldRand(world, 'crime_commoner', burg.id, 'reuse') * existing.length)];
   }
 
   // Respect bounded commoner ceiling across the entire world so fast-forward stays crisp
-  const totalCommoners = (world.characters || []).filter(
-    (c) => c.isAlive !== false && getCharacterSocialTier(c, world) === 'commoner'
-  ).length;
   const maxPool = Math.max(40, Math.min(260, (world.burgs?.length || 20) * 2));
+  let totalCommoners = 0;
+  const allChars = world.characters || [];
+  for (let i = 0; i < allChars.length; i++) {
+    const c = allChars[i];
+    if (c.isAlive !== false && getCharacterSocialTier(c, world) === 'commoner') {
+      totalCommoners++;
+      if (totalCommoners >= maxPool) break;
+    }
+  }
   if (totalCommoners >= maxPool) {
     const anyCommoner = livingInRealm.find(
       (c) => c.isAlive !== false && !c.isImprisoned && getCharacterSocialTier(c, world) === 'commoner'
@@ -946,8 +1361,9 @@ export function acquireBurgCommonerForCrime(
     if (anyCommoner) return anyCommoner;
   }
 
-  const gender: 'male' | 'female' = Math.random() < 0.65 ? 'male' : 'female';
-  const seed = Math.floor(Math.random() * 9999);
+  const gender: 'male' | 'female' =
+    worldRand(world, 'crime_commoner', burg.id, 'gender') < 0.65 ? 'male' : 'female';
+  const seed = Math.floor(worldRand(world, 'crime_commoner', burg.id, 'seed') * 9999);
   const firstRaw =
     gender === 'male'
       ? pickDeterministic(COMMONER_FIRST_NAMES_M, seed)
@@ -956,7 +1372,7 @@ export function acquireBurgCommonerForCrime(
   const surname = pickDeterministic(COMMONER_SURNAMES, seed * 7 + burg.population);
   const roles: Character['role'][] = ['Yeoman Miller', 'Master Artisan', 'Village Herbalist', 'Village Bailiff', 'Wandering Bard'];
   const role = pickDeterministic(roles, seed + 3);
-  const id = `char_cmn_${burg.id}_${world.currentYear}_${Math.random().toString(36).slice(2, 7)}`;
+  const id = nextDeterministicId(world, `char_cmn_${burg.id}`);
 
   const char: Character = {
     id,
@@ -1027,7 +1443,7 @@ export function stepCrimeEmergence(
   if (realms.length === 0) return { spawned: 0, caught: 0, coldCases: 0, framed: 0 };
 
   const markets = world.economy?.burgMarkets || world.burgMarkets || {};
-  const targetSampleCount = 3 + Math.floor(Math.random() * 4); // 3..6 crimes globally per quarter
+  const targetSampleCount = 3 + Math.floor(worldRand(world, 'crime_emerge', 'global', 'count') * 4); // 3..6 crimes globally per quarter
   let spawned = 0;
   let caught = 0;
   let coldCases = 0;
@@ -1040,7 +1456,7 @@ export function stepCrimeEmergence(
   }
 
   for (let s = 0; s < targetSampleCount; s++) {
-    const realm = realms[Math.floor(Math.random() * realms.length)];
+    const realm = realms[Math.floor(worldRand(world, 'crime_emerge', 'realm', s) * realms.length)];
     if (!realm) continue;
     const realmChars = (idx.livingByRealm.get(realm.id) || []).filter(
       (c) => c.isAlive !== false && !c.isImprisoned && !c.isBanished && c.age >= 16
@@ -1051,7 +1467,7 @@ export function stepCrimeEmergence(
     // Pick a stressed/troubled burg first if one exists
     const troubledBurg =
       realmBurgs.find((b) => b.foodSecurity === 'FAMINE' || (b.unrest || 0) >= 40 || (b.devastation || 0) >= 20) ||
-      realmBurgs[Math.floor(Math.random() * realmBurgs.length)];
+      realmBurgs[Math.floor(worldRand(world, 'crime_emerge', realm.id, `burg_${s}`) * realmBurgs.length)];
     const burgMarket = markets[troubledBurg.id];
     const isFamine = troubledBurg.foodSecurity === 'FAMINE' || troubledBurg.foodSecurity === 'RATIONED' || troubledBurg.isStarving;
     const taxPolicy = realm.budget?.taxPolicy || 'Normal';
@@ -1077,8 +1493,8 @@ export function stepCrimeEmergence(
         (c.baseIntrigue || 8) >= 11
       );
     });
-    if (framers.length > 0 && Math.random() < 0.16) {
-      const framer = framers[Math.floor(Math.random() * framers.length)];
+    if (framers.length > 0 && worldRand(world, 'crime_frame', realm.id, `roll_${s}`) < 0.16) {
+      const framer = framers[Math.floor(worldRand(world, 'crime_frame', realm.id, `framer_${s}`) * framers.length)];
       const frameTarget = realmChars.find(
         (c) =>
           c.id !== framer.id &&
@@ -1088,7 +1504,9 @@ export function stepCrimeEmergence(
       if (frameTarget) {
         const targetTier = getCharacterSocialTier(frameTarget, world);
         const candidates = CRIME_CATALOG.filter((cd) => cd.eligibleTiers.includes(targetTier) && cd.gravity >= 5);
-        const pickedDef = candidates[Math.floor(Math.random() * candidates.length)] || CRIME_BY_ID.get('treasonable_correspondence')!;
+        const pickedDef =
+          candidates[Math.floor(worldRand(world, 'crime_frame', frameTarget.id, `def_${s}`) * candidates.length)] ||
+          CRIME_BY_ID.get('treasonable_correspondence')!;
         const frameRecord = createCrimeRecord({
           def: pickedDef,
           accused: frameTarget,
@@ -1112,17 +1530,18 @@ export function stepCrimeEmergence(
     let victim: Character | undefined;
     let patron: Character | undefined;
 
-    const triggerRoll = Math.random();
+    const triggerRoll = worldRand(world, 'crime_emerge', troubledBurg.id, `trig_${s}`);
     if (isFamine && triggerRoll < 0.45) {
-      if (Math.random() < 0.55) {
+      if (worldRand(world, 'crime_emerge', troubledBurg.id, `famine_${s}`) < 0.55) {
         // Commoner bread theft (only during FAMINE/RATIONED or destitute)
         accused = acquireBurgCommonerForCrime(troubledBurg, world, realmChars, true);
         crimeDef = CRIME_BY_ID.get('bread_grain_theft');
       } else {
         // Civic merchant/mayor grain hoarding
+        const fallbackOwner = idx.charById.get(troubledBurg.ownerId || '');
         accused =
           realmChars.find((c) => getCharacterSocialTier(c, world) === 'civic_clergy') ||
-          idx.charById.get(troubledBurg.ownerId || '');
+          (fallbackOwner && (fallbackOwner.age ?? 0) >= 16 ? fallbackOwner : undefined);
         if (accused && getCharacterSocialTier(accused, world) !== 'civic_clergy') {
           accused = realmChars.find((c) => c.role === 'Steward' || c.role === 'Lord Mayor' || c.role === 'Guildmaster');
         }
@@ -1135,7 +1554,7 @@ export function stepCrimeEmergence(
       accused =
         realmChars.find((c) => c.role === 'Smuggler King' || c.role === 'Portmaster' || getCharacterSocialTier(c, world) === 'civic_clergy') ||
         acquireBurgCommonerForCrime(troubledBurg, world, realmChars, true);
-      crimeDef = CRIME_BY_ID.get(getCharacterSocialTier(accused!, world) === 'civic_clergy' && Math.random() < 0.5 ? 'customs_fraud' : 'smuggling');
+      crimeDef = CRIME_BY_ID.get(getCharacterSocialTier(accused!, world) === 'civic_clergy' && worldRand(world, 'crime_emerge', troubledBurg.id, `emb_${s}`) < 0.5 ? 'customs_fraud' : 'smuggling');
       patron = realmChars.find((c) => getCharacterSocialTier(c, world) === 'high_noble' && collectAllCharacterTraits(c).includes('Greedy'));
     } else if (hasPlague && triggerRoll < 0.3) {
       accused = realmChars.find((c) => c.role === 'Village Herbalist' || c.role === 'Court Physician') || acquireBurgCommonerForCrime(troubledBurg, world, realmChars, true);
@@ -1145,16 +1564,20 @@ export function stepCrimeEmergence(
       crimeDef = CRIME_BY_ID.get('royal_forest_poaching');
     } else if ((troubledBurg.unrest || 0) >= 45 && triggerRoll < 0.4) {
       accused = acquireBurgCommonerForCrime(troubledBurg, world, realmChars, true);
-      crimeDef = CRIME_BY_ID.get(Math.random() < 0.45 ? 'arson' : 'guild_sabotage');
+      crimeDef = CRIME_BY_ID.get(worldRand(world, 'crime_emerge', troubledBurg.id, `unrest_${s}`) < 0.45 ? 'arson' : 'guild_sabotage');
     } else if (isAtWar && triggerRoll < 0.35) {
       const knights = realmChars.filter((c) => getCharacterSocialTier(c, world) === 'gentry');
-      if (knights.length > 0 && Math.random() < 0.6) {
-        accused = knights[Math.floor(Math.random() * knights.length)];
+      if (knights.length > 0 && worldRand(world, 'crime_emerge', troubledBurg.id, `war_k_${s}`) < 0.65) {
+        accused = knights[Math.floor(worldRand(world, 'crime_emerge', troubledBurg.id, `knight_${s}`) * knights.length)];
         const steelDeficit = (burgMarket?.markets?.['Steel Arms & Armor']?.stockpile || 0) <= 0.5;
-        crimeDef = CRIME_BY_ID.get(steelDeficit ? 'embezzling_garrison' : 'cowardice_desertion');
+        const warCrimePool = steelDeficit
+          ? ['embezzling_garrison', 'plundering_allies', 'border_raiding', 'ransom_betrayal', 'mercenary_treachery']
+          : ['banner_desertion', 'cowardice_desertion', 'unlawful_dueling', 'plundering_allies', 'border_raiding', 'ransom_betrayal'];
+        const pickedWarId = warCrimePool[Math.floor(worldRand(world, 'crime_emerge', troubledBurg.id, `wcp_${s}`) * warCrimePool.length)];
+        crimeDef = CRIME_BY_ID.get(pickedWarId);
       } else {
         accused = acquireBurgCommonerForCrime(troubledBurg, world, realmChars, true);
-        crimeDef = CRIME_BY_ID.get('grave_robbing');
+        crimeDef = CRIME_BY_ID.get(worldRand(world, 'crime_emerge', troubledBurg.id, `war_c_${s}`) < 0.5 ? 'grave_robbing' : 'corpse_desecration');
       }
     } else {
       // Trait & grudge-driven crime across nobles, clergy, gentry, or commoners
@@ -1174,8 +1597,8 @@ export function stepCrimeEmergence(
       });
       accused =
         criminalCandidates.length > 0
-          ? criminalCandidates[Math.floor(Math.random() * criminalCandidates.length)]
-          : realmChars[Math.floor(Math.random() * realmChars.length)];
+          ? criminalCandidates[Math.floor(worldRand(world, 'crime_emerge', realm.id, `acc_c_${s}`) * criminalCandidates.length)]
+          : realmChars[Math.floor(worldRand(world, 'crime_emerge', realm.id, `acc_r_${s}`) * realmChars.length)];
 
       if (accused) {
         const tier = getCharacterSocialTier(accused, world);
@@ -1190,12 +1613,17 @@ export function stepCrimeEmergence(
           if (cd.id === 'royal_forest_poaching' && !isForest) return false;
           return true;
         });
-        // Bias selection by traits & live local triggers
-        if ((ts.includes('Deceitful') || hasMercury) && (accused.baseIntrigue || 8) >= 12 && Math.random() < (hasMercury ? 0.45 : 0.35)) {
+        // Bias selection by traits & live local triggers (broad, balanced pool instead of defaulting to embezzlement)
+        const pickFromIds = (ids: readonly string[], tag: string) => {
+          const valid = ids.map((id) => CRIME_BY_ID.get(id)).filter((d): d is CrimeDefinition => Boolean(d && d.eligibleTiers.includes(tier)));
+          if (valid.length === 0) return undefined;
+          return valid[Math.floor(worldRand(world, 'crime_trait', accused!.id, `${tag}_${s}`) * valid.length)];
+        };
+        if ((ts.includes('Deceitful') || hasMercury) && (accused.baseIntrigue || 8) >= 12 && worldRand(world, 'crime_trait', accused.id, `poison_${s}`) < (hasMercury ? 0.30 : 0.18)) {
           crimeDef = CRIME_BY_ID.get('poisoning');
-        } else if ((ts.includes('Sadistic') || ts.includes('Wrathful')) && accused.rivalId && Math.random() < 0.35) {
+        } else if ((ts.includes('Sadistic') || ts.includes('Wrathful')) && accused.rivalId && worldRand(world, 'crime_trait', accused.id, `rival_${s}`) < 0.25) {
           const riv = idx.charById.get(accused.rivalId);
-          if (riv && riv.isAlive) {
+          if (riv && riv.isAlive && riv.realmId === realm.id && (riv.age ?? 0) >= 16) {
             victim = riv;
             const isKin =
               (accused.houseName && riv.houseName && accused.houseName === riv.houseName) ||
@@ -1204,29 +1632,62 @@ export function stepCrimeEmergence(
               riv.knownFatherId === accused.id;
             crimeDef = CRIME_BY_ID.get(isKin ? 'kinslaying' : 'premeditated_murder');
           }
-        } else if ((ts.includes('Drunkard') || (hasTavern && ts.includes('Wrathful'))) && Math.random() < 0.4) {
-          crimeDef = CRIME_BY_ID.get('manslaughter');
-        } else if (ts.includes('Cynical') && Math.random() < 0.35) {
-          crimeDef = CRIME_BY_ID.get(Math.random() < 0.5 ? 'heresy' : 'blasphemy');
-        } else if (ts.includes('Greedy') && tier === 'high_noble' && Math.random() < 0.4) {
-          crimeDef = CRIME_BY_ID.get('crown_fisc_embezzlement');
+        } else if ((ts.includes('Drunkard') || (hasTavern && ts.includes('Wrathful'))) && worldRand(world, 'crime_trait', accused.id, `mansl_${s}`) < 0.28) {
+          crimeDef = pickFromIds(['manslaughter', 'unlawful_dueling', 'monastic_scandal', 'lese_majeste'], 'drunk');
+        } else if (ts.includes('Ambitious') && worldRand(world, 'crime_trait', accused.id, `amb_${s}`) < 0.34) {
+          crimeDef = pickFromIds(['illegal_fortification', 'succession_fraud', 'private_warfare', 'foreign_pension', 'lese_majeste', 'heir_abduction'], 'amb_p');
+        } else if ((ts.includes('Wrathful') || ts.includes('Arrogant')) && worldRand(world, 'crime_trait', accused.id, `wrath_${s}`) < 0.32) {
+          crimeDef = pickFromIds(['unlawful_dueling', 'border_raiding', 'private_warfare', 'lese_majeste', 'plundering_allies', 'seditious_libel'], 'wrath_p');
+        } else if (ts.includes('Deceitful') && worldRand(world, 'crime_trait', accused.id, `dec_${s}`) < 0.34) {
+          crimeDef = pickFromIds(['foreign_pension', 'succession_fraud', 'mercenary_treachery', 'relic_forgery', 'false_weights', 'counterfeiting_script', 'seditious_libel'], 'dec_p');
+        } else if (ts.includes('Cynical') && worldRand(world, 'crime_trait', accused.id, `heresy_${s}`) < 0.30) {
+          crimeDef = pickFromIds(['heresy', 'blasphemy', 'simony', 'relic_forgery', 'corpse_desecration'], 'cyn_p');
+        } else if (ts.includes('Lustful') && worldRand(world, 'crime_trait', accused.id, `lust_${s}`) < 0.28) {
+          crimeDef = pickFromIds(['monastic_scandal', 'vow_breach', 'heir_abduction'], 'lust_p');
+        } else if ((ts.includes('Arbitrary') || ts.includes('Callous')) && worldRand(world, 'crime_trait', accused.id, `arb_${s}`) < 0.30) {
+          crimeDef = pickFromIds(['unlawful_enclosure', 'usury_predation', 'bridge_toll_fraud', 'harbor_wrecking', 'well_poisoning'], 'arb_p');
+        } else if (ts.includes('Greedy') && worldRand(world, 'crime_trait', accused.id, `greedy_${s}`) < 0.34) {
+          crimeDef = pickFromIds(
+            ['unlawful_enclosure', 'usury_predation', 'foreign_pension', 'customs_fraud', 'ransom_betrayal', 'simony', 'false_weights', 'harbor_wrecking', 'counterfeiting_script', 'bribery', 'bridge_toll_fraud', 'crown_fisc_embezzlement'],
+            'greedy_p'
+          );
         }
 
         if (!crimeDef && eligible.length > 0) {
-          crimeDef = eligible[Math.floor(Math.random() * eligible.length)];
+          if (getDepthFlag(world, 'affordance_generator') === 'LIVE') {
+            const slotKeys = Object.keys(troubledBurg.buildingSlots || {}).filter(
+              (k) => (troubledBurg.buildingSlots?.[k]?.level || 0) > 0
+            );
+            const hasMint = slotKeys.some((k) => /mint|bank/i.test(k));
+            const hasScriptorium = slotKeys.some((k) => /scriptor|chancery|university|archive/i.test(k));
+            const hasHarbor = slotKeys.some((k) => /harbor|jetty|shipyard|customs/i.test(k));
+            const weighted = eligible.filter(
+              (cd) =>
+                (hasMint && cd.id === 'mint_clipping') ||
+                (hasScriptorium && (cd.id === 'forging_merchant_bills' || cd.id === 'usurpation')) ||
+                (hasHarbor && (cd.id === 'customs_fraud' || cd.id === 'smuggling'))
+            );
+            const activePool = weighted.length > 0 ? weighted : eligible;
+            crimeDef = activePool[Math.floor(worldRand(world, 'crime_emerge', accused.id, `aff_${s}`) * activePool.length)];
+          } else {
+            crimeDef = eligible[Math.floor(worldRand(world, 'crime_emerge', accused.id, `elig_${s}`) * eligible.length)];
+          }
         }
       }
     }
 
-    if (!accused || !crimeDef) continue;
+    if (!accused || (accused.age ?? 0) < 16 || !crimeDef) continue;
 
-    // Assign a realistic victim when hasVictim is true and none picked yet
-    if (crimeDef.hasVictim && !victim) {
+    // Assign a realistic victim when hasVictim is true (or Crown embezzlement against local monarch)
+    if ((crimeDef.id === 'crown_fisc_embezzlement' || crimeDef.id === 'crown_embezzlement') && monarch && monarch.id !== accused.id) {
+      victim = monarch;
+    } else if (crimeDef.hasVictim && !victim) {
       if (crimeDef.isKinslaying) {
         const kin = realmChars.find(
           (c) =>
             c.id !== accused!.id &&
             c.isAlive &&
+            (c.age ?? 0) >= 16 &&
             (c.id === accused!.spouseId ||
               c.id === accused!.knownFatherId ||
               c.id === accused!.motherId ||
@@ -1238,8 +1699,22 @@ export function stepCrimeEmergence(
         }
       }
       if (!victim) {
-        const pool = realmChars.filter((c) => c.id !== accused!.id && c.isAlive);
-        victim = pool.length > 0 ? pool[Math.floor(Math.random() * pool.length)] : undefined;
+        const openFatalVictimIds = new Set<string>();
+        for (const ch of realmChars) {
+          for (const cr of ch.crimes || []) {
+            if (!cr.resolved && cr.victimId && (cr.isCapital || (cr.gravity ?? 0) >= 9)) {
+              openFatalVictimIds.add(cr.victimId);
+            }
+          }
+        }
+        const pool = realmChars.filter(
+          (c) =>
+            c.id !== accused!.id &&
+            c.isAlive &&
+            (c.age ?? 0) >= 16 &&
+            !openFatalVictimIds.has(c.id)
+        );
+        victim = pool.length > 0 ? pool[Math.floor(worldRand(world, 'crime_victim', accused.id, `v_${s}`) * pool.length)] : undefined;
       }
     }
 
@@ -1254,7 +1729,7 @@ export function stepCrimeEmergence(
       (spymaster ? Math.floor((spymaster.baseIntrigue || 8) * 0.55) : 2) +
       ((troubledBurg.unrest || 0) >= 60 ? -2 : 0);
     const criminalSneak = 6 + (accused.baseIntrigue || 7) + (collectAllCharacterTraits(accused).includes('Deceitful') ? 3 : 0);
-    const detectRoll = Math.floor(Math.random() * 12) + 2 + (watchScore - criminalSneak);
+    const detectRoll = Math.floor(worldRand(world, 'crime_detect', accused.id, `det_${s}`) * 12) + 2 + (watchScore - criminalSneak);
 
     if (detectRoll >= 10) {
       const evidenceStrength: EvidenceStrength = detectRoll >= 16 ? 'Proven' : 'Circumstantial';

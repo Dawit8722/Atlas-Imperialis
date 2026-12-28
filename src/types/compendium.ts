@@ -7,7 +7,17 @@ export type CompendiumVoice =
   | 'dm_gazetteer';      // TTRPG rumors, quest hooks, faction tensions & NPC tells
 
 export interface CompendiumPlate {
-  type: 'heraldry' | 'region_map' | 'city_plan' | 'pedigree';
+  type:
+    | 'heraldry'
+    | 'region_map'
+    | 'city_plan'
+    | 'pedigree'
+    | 'culture_crest'
+    | 'timeline'
+    | 'economy_chart'
+    | 'realm_diplomacy'
+    | 'battle_diagram'
+    | 'continental_atlas';
   targetId: string;
   caption: string;
 }
@@ -26,6 +36,17 @@ export interface ScriptoriumFictionOptions {
   endYear?: number;
 }
 
+export type SummaryChronicleScope = 'full_history' | 'recent_20_years' | 'decade_volumes' | 'custom_window';
+
+export interface SummaryChronicleOptions {
+  scope: SummaryChronicleScope;
+  startYear?: number;
+  endYear?: number;
+  focusRealmId?: string;
+  decadeVolumeIndex?: number;
+  completeDecadeCoverage?: boolean;
+}
+
 export interface CompendiumBookConfig {
   bookTitle: string;
   subtitle: string;
@@ -35,6 +56,8 @@ export interface CompendiumBookConfig {
   includeVisualPlates: boolean;
   includeFictionVolume?: boolean;
   fictionOptions?: ScriptoriumFictionOptions;
+  includeSummaryChronicle?: boolean;
+  summaryChronicleOptions?: SummaryChronicleOptions;
 }
 
 export type CompendiumVolumeId =
@@ -44,7 +67,8 @@ export type CompendiumVolumeId =
   | 'settlements'
   | 'eras'
   | 'tales'
-  | 'fiction';
+  | 'fiction'
+  | 'summary_chronicle';
 
 export interface CompendiumVolumeDef {
   id: CompendiumVolumeId;
@@ -97,6 +121,7 @@ export interface CompendiumChapter {
   stateId?: string;
   burgId?: string;
   characterId?: string;
+  houseName?: string;
   eraId?: string;
   sagaId?: string;
   warId?: string;
@@ -112,3 +137,39 @@ export interface CompiledCompendiumBook {
   eras: HistoricalEraCluster[];
   entityLinkTargets: Array<{ id: string; name: string; aliases: string[] }>;
 }
+
+export type CompendiumExportScope = 'custom_volumes' | 'active_chapter';
+export type CompendiumExportPlateMode = 'all' | 'vectors_only' | 'none';
+export type CompendiumExportPresetId =
+  | 'summary_chronicle_20p'
+  | 'lightweight'
+  | 'full'
+  | 'text_only'
+  | 'active_chapter';
+
+export interface CompendiumExportOptions {
+  scope: CompendiumExportScope;
+  activeChapterId?: string;
+  includedVolumes: CompendiumVolumeId[];
+  notableEntitiesOnly: boolean;
+  plateMode: CompendiumExportPlateMode;
+  includeBacklinks: boolean;
+  includeSpoilers: boolean;
+}
+
+export interface CompendiumExportStats {
+  totalChapters: number;
+  selectedChapters: number;
+  selectedVolumesCount: number;
+  totalPlates: number;
+  rasterPlateCount: number;
+  vectorPlateCount: number;
+  estimatedBytesByFormat: {
+    pdf: number;
+    html: number;
+    obsidian: number;
+    markdown: number;
+    json: number;
+  };
+}
+

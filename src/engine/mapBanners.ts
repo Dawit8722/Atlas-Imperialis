@@ -2,6 +2,7 @@ import type { Burg, CoatOfArmsData, County, Realm } from '../types/world';
 import { toDataUrl } from './heraldry';
 import { resolveHeraldryResult } from '../utils/heraldryBridge';
 
+const MAX_CACHE_ENTRIES = 400;
 const shieldImageCache = new Map<string, HTMLImageElement | null>();
 
 function getOrLoadHeraldryImage(
@@ -14,6 +15,11 @@ function getOrLoadHeraldryImage(
   }
   if (typeof window === 'undefined' || typeof Image === 'undefined') return null;
 
+  if (shieldImageCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = shieldImageCache.keys().next().value;
+    if (oldestKey !== undefined) shieldImageCache.delete(oldestKey);
+  }
+
   try {
     const res = resolveHeraldryResult(coa, seed);
     if (!res?.svg) {
@@ -21,6 +27,9 @@ function getOrLoadHeraldryImage(
       return null;
     }
     const img = new Image();
+    img.onerror = () => {
+      shieldImageCache.set(key, null);
+    };
     img.src = toDataUrl(res.svg);
     shieldImageCache.set(key, img);
     return img;
@@ -28,6 +37,50 @@ function getOrLoadHeraldryImage(
     shieldImageCache.set(key, null);
     return null;
   }
+}
+
+function getCoaSignature(coa: CoatOfArmsData | undefined): string {
+  if (!coa) return '';
+  if (coa.config) {
+    const c = coa.config;
+    return [
+      c.seed,
+      c.shape,
+      c.field.division,
+      c.field.primary,
+      c.field.secondary ?? '',
+      c.ordinary.type,
+      c.ordinary.tincture ?? '',
+      c.charge?.type ?? '',
+      c.charge?.tincture ?? '',
+      c.cadency.length,
+    ].join('|');
+  }
+  return `${coa.blazon || ''}_${coa.bg || ''}_${coa.fg || ''}`;
+}
+
+function traceBannerClothPath(
+  ctx: CanvasRenderingContext2D,
+  bx: number,
+  by: number,
+  bannerW: number,
+  bannerH: number,
+  isState: boolean
+): void {
+  ctx.beginPath();
+  if (isState) {
+    ctx.moveTo(bx, by);
+    ctx.lineTo(bx + bannerW, by);
+    ctx.lineTo(bx + bannerW, by + bannerH);
+    ctx.lineTo(bx + bannerW * 0.5, by + bannerH * 0.78);
+    ctx.lineTo(bx, by + bannerH);
+  } else {
+    ctx.moveTo(bx, by);
+    ctx.lineTo(bx + bannerW, by + bannerH * 0.28);
+    ctx.lineTo(bx + bannerW * 0.85, by + bannerH * 0.86);
+    ctx.lineTo(bx, by + bannerH);
+  }
+  ctx.closePath();
 }
 
 function drawPoleAndBanner(
@@ -80,7 +133,7 @@ function drawPoleAndBanner(
     ctx.stroke();
   }
 
-  // Banner cloth silhouette (swallowtail for State, pointed pennon for Duchy)
+  // Banner cloth silhouette (swallowtail for State, tapered pennon for Duchy)
   const bx = 1.2 * scale;
   const by = topY + (isState ? 2.5 : 1.5) * scale;
   ctx.save();
@@ -88,21 +141,7 @@ function drawPoleAndBanner(
   ctx.shadowBlur = 4 * scale;
   ctx.shadowOffsetY = 1.5 * scale;
 
-  ctx.beginPath();
-  if (isState) {
-    ctx.moveTo(bx, by);
-    ctx.lineTo(bx + bannerW, by);
-    ctx.lineTo(bx + bannerW, by + bannerH);
-    ctx.lineTo(bx + bannerW * 0.5, by + bannerH * 0.78);
-    ctx.lineTo(bx, by + bannerH);
-    ctx.closePath();
-  } else {
-    ctx.moveTo(bx, by);
-    ctx.lineTo(bx + bannerW, by + bannerH * 0.28);
-    ctx.lineTo(bx + bannerW * 0.85, by + bannerH * 0.86);
-    ctx.lineTo(bx, by + bannerH);
-    ctx.closePath();
-  }
+  traceBannerClothPath(ctx, bx, by, bannerW, bannerH, isState);
   ctx.fillStyle = primaryColor || '#7f1d1d';
   ctx.fill();
   ctx.restore();
@@ -112,37 +151,47 @@ function drawPoleAndBanner(
   ctx.lineWidth = Math.max(0.8, (isState ? 1.3 : 1.0) * scale);
   ctx.stroke();
 
-  // Heraldic Coat of Arms shield inside banner
+  // Heraldic Coat of Arms shield inside banner (true 200:240 = 1:1.2 aspect, clipped to cloth)
+  const shieldW = bannerW * (isState ? 0.68 : 0.52);
+  const shieldH = shieldW * 1.2;
+  const sx = isState ? bx + (bannerW - shieldW) * 0.5 : bx + bannerW * 0.09;
+  const sy = isState
+    ? by + (bannerH * 0.76 - shieldH) * 0.5
+    : by + (bannerH - shieldH) * 0.5;
+
   if (img && img.complete && img.naturalWidth > 0) {
-    const shieldW = bannerW * (isState ? 0.76 : 0.72);
-    const shieldH = shieldW * 1.15;
-    const sx = bx + (bannerW - shieldW) * 0.5;
-    const sy = by + (bannerH * 0.72 - shieldH) * 0.5;
+    ctx.save();
+    traceBannerClothPath(ctx, bx, by, bannerW, bannerH, isState);
+    ctx.clip();
     ctx.drawImage(img, sx, sy, shieldW, shieldH);
+    ctx.restore();
   } else {
     // Clean geometric crest fallback while image loads
     ctx.fillStyle = accentColor || '#fef08a';
     ctx.beginPath();
-    ctx.arc(bx + bannerW * 0.5, by + bannerH * 0.42, bannerW * 0.22, 0, Math.PI * 2);
+    ctx.arc(sx + shieldW * 0.5, sy + shieldH * 0.45, shieldW * 0.3, 0, Math.PI * 2);
     ctx.fill();
   }
 
   // Optional crisp micro-label under pole
   if (showLabel && label) {
-    ctx.font = `600 ${Math.max(8, Math.round((isState ? 9.5 : 8) * scale))}px Cinzel, Georgia, serif`;
+    const fontSize = Math.max(8, Math.round((isState ? 9.5 : 8) * scale));
+    ctx.font = `600 ${fontSize}px Cinzel, Georgia, serif`;
     ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.75)';
+    ctx.textBaseline = 'middle';
     const metrics = ctx.measureText(label);
-    const padX = 4 * scale;
+    const padX = Math.max(3.5, 4 * scale);
     const boxW = metrics.width + padX * 2;
-    const boxH = (isState ? 12 : 10) * scale;
-    ctx.fillRect(-boxW / 2, 3 * scale, boxW, boxH);
+    const boxH = Math.max(fontSize + 4, (isState ? 12 : 10) * scale);
+    const boxY = 3 * scale;
+
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+    ctx.fillRect(-boxW / 2, boxY, boxW, boxH);
     ctx.strokeStyle = isState ? 'rgba(251, 191, 36, 0.55)' : 'rgba(148, 163, 184, 0.45)';
     ctx.lineWidth = 0.75;
-    ctx.strokeRect(-boxW / 2, 3 * scale, boxW, boxH);
+    ctx.strokeRect(-boxW / 2, boxY, boxW, boxH);
     ctx.fillStyle = isState ? '#fef3c7' : '#e2e8f0';
-    ctx.fillText(label, 0, 4.5 * scale);
+    ctx.fillText(label, 0, boxY + boxH * 0.5 + 0.5);
   }
 
   ctx.restore();
@@ -163,21 +212,50 @@ export function drawStateAndDuchyBanners(
   if (!realms || realms.length === 0 || !burgs || burgs.length === 0) return;
 
   const invScale = Math.max(0.55, Math.min(1.25, 1.0 / Math.pow(Math.max(0.45, zoom), 0.55)));
-  const placedPoints: { x: number; y: number }[] = [];
+  const placedPoints: Array<{ x: number; y: number }> = [];
+  const capitalBurgIds = new Set<string>();
+
+  // Build O(1) lookup indices so panning/zooming doesn't linearly scan arrays every frame
+  const realmById = new Map<string, Realm>();
+  for (const r of realms) realmById.set(r.id, r);
+
+  const burgById = new Map<string, Burg>();
+  const burgByCountyId = new Map<string, Burg>();
+  const capitalByStateId = new Map<string, Burg>();
+  const firstBurgByStateId = new Map<string, Burg>();
+
+  for (const b of burgs) {
+    burgById.set(b.id, b);
+    if (b.countyId && !burgByCountyId.has(b.countyId)) {
+      burgByCountyId.set(b.countyId, b);
+    }
+    if (b.stateId) {
+      if (!firstBurgByStateId.has(b.stateId)) {
+        firstBurgByStateId.set(b.stateId, b);
+      }
+      if (b.isCapital && !capitalByStateId.has(b.stateId)) {
+        capitalByStateId.set(b.stateId, b);
+      }
+    }
+  }
 
   // 1. State (Realm) Royal Banners at each capital
   for (const realm of realms) {
     const capBurg =
-      burgs.find((b) => b.id === realm.capitalBurgId) ||
-      burgs.find((b) => b.stateId === realm.id && b.isCapital) ||
-      burgs.find((b) => b.stateId === realm.id);
+      (realm.capitalBurgId ? burgById.get(realm.capitalBurgId) : undefined) ||
+      capitalByStateId.get(realm.id) ||
+      firstBurgByStateId.get(realm.id);
     if (!capBurg) continue;
 
+    capitalBurgIds.add(capBurg.id);
     const px = capBurg.x + 8 * invScale;
     const py = projectY(capBurg.x, capBurg.y) - 6 * invScale;
     const coa = realm.coatOfArms || realm.heraldry;
-    const coaSig = coa?.config ? JSON.stringify(coa.config) : `${coa?.blazon || ''}_${coa?.bg || ''}`;
-    const img = getOrLoadHeraldryImage(`state_${realm.id}_${coaSig}`, coa, `realm_${realm.id}`);
+    const img = getOrLoadHeraldryImage(
+      `state_${realm.id}_${getCoaSignature(coa)}`,
+      coa,
+      `realm_${realm.id}`
+    );
     drawPoleAndBanner(
       ctx,
       px,
@@ -195,31 +273,41 @@ export function drawStateAndDuchyBanners(
 
   // 2. Duchy Heraldic Banners at each Grand Duchy seat (excluding Royal Duchies that overlap the capital)
   const seenDuchyIds = new Set<string>();
-  const minSeparation = 22 * invScale;
+  const sepX = 26 * invScale;
+  const sepY = 24 * invScale;
 
   for (const county of counties || []) {
     if (county.tier !== 'Duchy') continue;
     const duchyKey = county.duchyId || county.id;
     if (seenDuchyIds.has(duchyKey)) continue;
-    seenDuchyIds.add(duchyKey);
 
     const seatBurg =
-      burgs.find((b) => b.id === county.capitalBurgId) ||
-      burgs.find((b) => b.countyId === county.id);
-    if (!seatBurg || seatBurg.isCapital) continue;
+      (county.capitalBurgId ? burgById.get(county.capitalBurgId) : undefined) ||
+      burgByCountyId.get(county.id);
+    if (!seatBurg) continue;
+
+    seenDuchyIds.add(duchyKey);
+    if (seatBurg.isCapital || capitalBurgIds.has(seatBurg.id)) continue;
 
     const px = seatBurg.x + 6 * invScale;
     const py = projectY(seatBurg.x, seatBurg.y) - 5 * invScale;
 
-    // Avoid visual clutter right on top of a State banner
-    const collides = placedPoints.some((pt) => Math.hypot(pt.x - px, pt.y - py) < minSeparation);
+    // Avoid visual clutter right on top of a State banner or nearby Duchy banner
+    const collides = placedPoints.some(
+      (pt) => Math.abs(pt.x - px) < sepX && Math.abs(pt.y - py) < sepY
+    );
     if (collides) continue;
 
-    const parentRealm = realms.find((r) => r.id === county.realmId);
+    const parentRealm = county.realmId ? realmById.get(county.realmId) : undefined;
     const coa = county.coatOfArms || parentRealm?.coatOfArms || parentRealm?.heraldry;
-    const coaSig = coa?.config ? JSON.stringify(coa.config) : `${coa?.blazon || ''}_${coa?.bg || ''}`;
-    const img = getOrLoadHeraldryImage(`duchy_${county.id}_${coaSig}`, coa, `duchy_${county.id}`);
-    const shortName = (county.duchyName || county.name).replace(/^Grand Duchy of\s+/i, '').replace(/^Duchy of\s+/i, '');
+    const img = getOrLoadHeraldryImage(
+      `duchy_${county.id}_${getCoaSignature(coa)}`,
+      coa,
+      `duchy_${county.id}`
+    );
+    const shortName = (county.duchyName || county.name)
+      .replace(/^Grand Duchy of\s+/i, '')
+      .replace(/^Duchy of\s+/i, '');
 
     drawPoleAndBanner(
       ctx,

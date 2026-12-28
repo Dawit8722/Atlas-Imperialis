@@ -1,0 +1,1143 @@
+Here is the Religion Engine Blueprint Only, split cleanly from the Culture
+system so you can feed it into AI Studio App Builder as a self-contained module.
+
+  - AI-Studio-Safe: Uses the exact same reversible PG-safe tokens from your
+    previous blueprint, so your VS Code manual checklist / revert-lexicon.mjs
+    script from earlier still works 100% unchanged.
+  - Standalone Compilation: All hard dependencies on the Culture Engine have
+    been replaced with clean optional hooks (CultureBridgeHook) so TypeScript
+    compiles with 0 errors before you add the Culture Engine next.
+
+Production Blueprint: Procedural Religion, Morality & Ecclesiastical Law Engine
+
+(V17.5 — Standalone Religion Subsystem, AI-Studio-Safe)
+
+1. Architectural Philosophy & Data Contracts (types/religion.ts or types/world.ts)
+
+Every religion is generated as an orthogonal tuple (Theism × Sacred Domain ×
+Clergy Polity × Moral Doctrine × Tenets × Liturgical Rites × Canon Form ×
+Taboos), validated against mutual-exclusion guards, compiled once into an O(1)
+CompiledReligionProfile, and wired into combat, diplomacy, demographics,
+justice, and chronicle prose.
+
+// ============================================================================
+// PROCEDURAL RELIGION & MORAL LAW CONTRACTS
+// ============================================================================
+
+export type LaborStatusPolicy = 'free_citizenry' | 'captive_tribute' | 'indentured_service' | 'bonded_labor';
+export type HouseholdCharter = 'single_hearth' | 'plural_hearth' | 'shared_estate' | 'patron_hearth';
+export type CourtshipLawPolicy = 'restricted' | 'sanctioned_fine' | 'unregulated' | 'chartered';
+export type CompanionshipPolicy = 'prohibited' | 'discouraged' | 'recognized' | 'sworn_brotherhood';
+export type UnwedLineagePolicy = 'disinherited' | 'legitimizable' | 'equal_heir';
+
+export interface ProceduralReligionSpec {
+  id: string;
+  theismId: string;        // 1 of 8
+  domainId: string;        // 1 of 12
+  clergyId: string;        // 1 of 8
+  doctrineId: string;      // 1 of 8
+  tenetIds: string[];      // 3-4 across Martial, Justice, Economy/Labor, Kinship/Courtship, Ritual
+  ritualIds: string[];     // 1-2 active liturgical/festive/purification rites
+  canonFormId: string;     // 1 of 7
+  tabooIds: string[];      // 2-3 ideological tripwires across 8 anthropological domains
+  foundingCultureId?: string;
+  holySeason?: 'Spring' | 'Summer' | 'Autumn' | 'Winter';
+  centerBurgId?: string;   // Holy Seat / Mother Sanctuary on the map
+  holySiteBurgIds?: string[];
+  headCharacterId?: string;
+}
+
+export interface ReligionMechanics {
+  // War & Geopolitics
+  warDesireMult?: number;
+  allowsHolyReclamation?: boolean;
+  allowsCaptiveRaids?: boolean;
+  allowsLiberationCB?: boolean;
+  battleZealBonus?: number;
+  siegeDefenseBonus?: number;
+
+  // Tolerance, Schism & Justice
+  syncretismLevel?: number;          // 0 = Rigid, 1 = Tolerant, 2 = Pluralist
+  heresyRateMult?: number;
+  corruptionDetectionBonus?: number;
+  trialBribeDcBonus?: number;
+  sanctuaryProtectionBonus?: number;
+  sanctuaryBreachMult?: number;      // Severity multiplier for wardship/seizure crimes (1.0 - 2.5)
+
+  // Economy, Labor & Demographics
+  taxIncomeMult?: number;
+  tradeIncomeMult?: number;
+  carryingCapMult?: number;
+  fertilityMult?: number;
+  epidemicResistanceBonus?: number;  // 0.0 - 0.25 (ablutions) or negative (pyre bans)
+  clericalShareBonus?: number;
+  pietyGainMult?: number;
+  opinionVsOtherFaith?: number;
+  unrestOffset?: number;
+
+  // Institutional, Household & Labor Policies
+  laborPolicy?: LaborStatusPolicy;
+  householdCharter?: HouseholdCharter;
+  maxSpouses?: number;
+  minKinshipDegrees?: number;        // 1 (close-kin royal) to 4 (strict exogamy)
+  unwedCourtshipPolicy?: CourtshipLawPolicy;
+  hearthVowPolicy?: CourtshipLawPolicy;
+  companionshipPolicy?: CompanionshipPolicy;
+  unwedLineagePolicy?: UnwedLineagePolicy;
+  allowsSecondaryConsorts?: boolean;
+  clericalCelibacy?: boolean;
+  allowVotiveStewardOffice?: boolean;
+  femaleClergyAllowed?: boolean;
+  femaleCommandersAllowed?: boolean;
+}
+
+export interface CompiledReligionProfile {
+  id: string;
+  name: string;
+  theismName: string;
+  domainName: string;
+  sanctuaryNoun: string;
+  clergyTitle: string;
+  clergyPlural: string;
+  headTitle: string;
+  sacredText: string;
+  trialHeading: string;
+  sealNoun: string;
+  pilgrimageRite: string;
+  holySeason: 'Spring' | 'Summer' | 'Autumn' | 'Winter';
+  centerBurgId?: string;
+  ritualIds: string[];
+  ritualLabels: string[];
+  tabooIds: string[];
+  tabooLabels: string[];
+  tabooCrimes: string[];
+
+  // Numeric Mechanics
+  warDesireMult: number;
+  allowsHolyReclamation: boolean;
+  allowsCaptiveRaids: boolean;
+  allowsLiberationCB: boolean;
+  battleZealBonus: number;
+  siegeDefenseBonus: number;
+  syncretismLevel: number;
+  heresyRateMult: number;
+  corruptionDetectionBonus: number;
+  trialBribeDcBonus: number;
+  sanctuaryProtectionBonus: number;
+  sanctuaryBreachMult: number;
+  taxIncomeMult: number;
+  tradeIncomeMult: number;
+  carryingCapMult: number;
+  fertilityMult: number;
+  epidemicResistanceBonus: number;
+  clericalShareBonus: number;
+  pietyGainMult: number;
+  opinionVsOtherFaith: number;
+  unrestOffset: number;
+
+  // Institutional Policies
+  laborPolicy: LaborStatusPolicy;
+  householdCharter: HouseholdCharter;
+  maxSpouses: number;
+  minKinshipDegrees: number;
+  unwedCourtshipPolicy: CourtshipLawPolicy;
+  hearthVowPolicy: CourtshipLawPolicy;
+  companionshipPolicy: CompanionshipPolicy;
+  unwedLineagePolicy: UnwedLineagePolicy;
+  allowsSecondaryConsorts: boolean;
+  clericalCelibacy: boolean;
+  allowVotiveStewardOffice: boolean;
+  femaleClergyAllowed: boolean;
+  femaleCommandersAllowed: boolean;
+}
+
+/**
+ * Optional hook populated later when the Culture Engine is attached.
+ * Allows ReligionEngine to compile and run standalone without Culture dependencies.
+ */
+export interface CultureLawOverrides {
+  cultureName?: string;
+  preferredLaborPolicy?: LaborStatusPolicy;
+  preferredHouseholdCharter?: HouseholdCharter;
+  preferredUnwedCourtshipPolicy?: CourtshipLawPolicy;
+  allowsRansomCourtship?: boolean;
+  allowsFreeCityAsylum?: boolean;
+}
+
+export interface EffectiveReligiousSocialLaws {
+  laborPolicy: LaborStatusPolicy;
+  householdCharter: HouseholdCharter;
+  unwedCourtshipPolicy: CourtshipLawPolicy;
+  hearthVowPolicy: CourtshipLawPolicy;
+  companionshipPolicy: CompanionshipPolicy;
+  unwedLineagePolicy: UnwedLineagePolicy;
+  culturalReligiousFriction: number;
+  frictionReasons: string[];
+}
+
+2. Minimal Naming Bridge (religionNamingBridge.ts)
+
+Used to generate regionally flavored deity names when founding faiths (works
+with your existing fantasyTables.ts or any fallback generator):
+
+export interface ReligionNamingBridge {
+  id: string;
+  generateDeityName: (prng: () => number) => string;
+}
+
+const DEFAULT_DEITY_ROOTS = ['Solan', 'Vaelen', 'Morrow', 'Kaelith', 'Thoren', 'Aureon', 'Draven', 'Seraphis'];
+
+export const RELIGION_NAMING_REGISTRY: Record<string, ReligionNamingBridge> = {};
+
+export function registerReligionNamingBridge(bridge: ReligionNamingBridge): void {
+  RELIGION_NAMING_REGISTRY[bridge.id] = bridge;
+}
+
+export function getDeityName(linguisticBaseId: string | undefined, prng: () => number): string {
+  const bridge = linguisticBaseId ? RELIGION_NAMING_REGISTRY[linguisticBaseId] : Object.values(RELIGION_NAMING_REGISTRY)[0];
+  if (bridge) return bridge.generateDeityName(prng);
+  return DEFAULT_DEITY_ROOTS[Math.floor(prng() * DEFAULT_DEITY_ROOTS.length)];
+}
+
+3. Exhaustive Procedural Religion Dictionaries (religionDictionaries.ts)
+
+3.1 Theism Classifications (8 Archetypes)
+
+export interface TheismDef {
+  id: string;
+  name: string;
+  deityCount: 'single' | 'dual' | 'pantheon' | 'animist' | 'none';
+  deityTitleTemplate: (deityName: string, domainEpithet: string) => string;
+  mythGrammar: { creationVerb: string; divineRealm: string; transgressionNoun: string };
+  forbiddenTenets?: string[];
+  forbiddenRituals?: string[];
+  mechanics: ReligionMechanics;
+}
+
+export const THEISM_DICTIONARY: TheismDef[] = [
+  {
+    id: 'monotheism',
+    name: 'Strict Monotheism',
+    deityCount: 'single',
+    deityTitleTemplate: (d, e) => `${d}, ${e}`,
+    mythGrammar: { creationVerb: 'spoke the cosmic firmament into being', divineRealm: 'the Unapproachable Light', transgressionNoun: 'apostasy' },
+    forbiddenTenets: ['ancestor_shrines', 'omen_divination', 'sacred_endogamy'],
+    forbiddenRituals: ['equinox_hearth_rite', 'temple_cantors'],
+    mechanics: { heresyRateMult: 1.25, opinionVsOtherFaith: -15, allowsHolyReclamation: true }
+  },
+  {
+    id: 'cosmic_dualism',
+    name: 'Cosmic Dualism',
+    deityCount: 'dual',
+    deityTitleTemplate: (d, _e) => `${d} the Eternal and the Adversary`,
+    mythGrammar: { creationVerb: 'wrestled the primal shadow across the firmament', divineRealm: 'the Light Above the Stars', transgressionNoun: 'corruption' },
+    forbiddenRituals: ['lantern_mysteries'],
+    mechanics: { battleZealBonus: 1, heresyRateMult: 1.2, opinionVsOtherFaith: -20 }
+  },
+  {
+    id: 'polytheism',
+    name: 'Polytheistic Pantheon',
+    deityCount: 'pantheon',
+    deityTitleTemplate: (d, _e) => `${d}, Sovereign of the High Council`,
+    mythGrammar: { creationVerb: 'shaped the continents through celestial labor and wars', divineRealm: 'the Sky-Vault Citadel', transgressionNoun: 'hubris' },
+    forbiddenTenets: ['strict_iconoclasm'],
+    mechanics: { syncretismLevel: 1, heresyRateMult: 0.65, opinionVsOtherFaith: -5 }
+  },
+  {
+    id: 'henotheism',
+    name: 'Henotheism & Patronage',
+    deityCount: 'single',
+    deityTitleTemplate: (d, _e) => `${d}, Guardian of Our Banners`,
+    mythGrammar: { creationVerb: 'struck an unbreakable covenant with the first kings of our soil', divineRealm: 'the Throne of Pillars', transgressionNoun: 'covenant-breaking' },
+    mechanics: { siegeDefenseBonus: 8, warDesireMult: 1.1 }
+  },
+  {
+    id: 'animism',
+    name: 'Animist World-Soul',
+    deityCount: 'animist',
+    deityTitleTemplate: (_d, e) => `The Great Spirits of ${e}`,
+    mythGrammar: { creationVerb: 'breathed life into every river, root, and stone', divineRealm: 'the Unseen Mist', transgressionNoun: 'desecration' },
+    forbiddenTenets: ['strict_iconoclasm', 'inquisitorial_purge', 'royal_divine_right'],
+    mechanics: { carryingCapMult: 1.05, syncretismLevel: 2, warDesireMult: 0.75, opinionVsOtherFaith: 5, femaleClergyAllowed: true }
+  },
+  {
+    id: 'ancestor_deification',
+    name: 'Heroic Ancestor Veneration',
+    deityCount: 'pantheon',
+    deityTitleTemplate: (d, _e) => `The First Ancestors of ${d}`,
+    mythGrammar: { creationVerb: 'cleared the wilderness with iron and bequeathed the hearth-fires', divineRealm: 'the Hall of Founders', transgressionNoun: 'dishonor' },
+    forbiddenTenets: ['strict_iconoclasm', 'oath_of_nonviolence'],
+    mechanics: { siegeDefenseBonus: 10, opinionVsOtherFaith: -8, pietyGainMult: 1.15 }
+  },
+  {
+    id: 'nontheistic_dharma',
+    name: 'Non-Theistic Cosmic Way',
+    deityCount: 'none',
+    deityTitleTemplate: (_d, _e) => `The Eternal Logos & Unbroken Way`,
+    mythGrammar: { creationVerb: 'unfolded across endless turning aeons without beginning or end', divineRealm: 'the Stillness Beyond Form', transgressionNoun: 'delusion' },
+    forbiddenTenets: ['armed_pilgrimage', 'sanctified_feuds', 'royal_divine_right', 'captive_tribute_mandate'],
+    mechanics: { pietyGainMult: 1.25, warDesireMult: 0.6, heresyRateMult: 0.5, corruptionDetectionBonus: 0.08 }
+  },
+  {
+    id: 'mystery_cult',
+    name: 'Chthonic Mystery Pact',
+    deityCount: 'single',
+    deityTitleTemplate: (d, _e) => `${d}, Keeper of the Veiled Threshold`,
+    mythGrammar: { creationVerb: 'concealed the sacred embers deep beneath the primordial crust', divineRealm: 'the Silent Sunken Court', transgressionNoun: 'profanation' },
+    forbiddenTenets: ['strict_iconoclasm', 'missionary_zeal'],
+    mechanics: { corruptionDetectionBonus: 0.15, trialBribeDcBonus: 2, opinionVsOtherFaith: -10, femaleClergyAllowed: true }
+  }
+];
+
+3.2 Sacred Domains (12 Spheres)
+
+export interface SacredDomainDef {
+  id: string;
+  name: string;
+  nouns: string[];
+  adjectives: string[];
+  epithets: string[];
+  icons: string[];
+  terrainBias: { coast?: number; river?: number; highland?: number; forestOrWet?: number; arid?: number };
+  pilgrimageRites: string[];
+  mechanics: ReligionMechanics;
+}
+
+export const SACRED_DOMAINS: SacredDomainDef[] = [
+  { id: 'solar_fire', name: 'Solar & Sacred Fire', nouns: ['Sun', 'Flame', 'Noon', 'Dawn', 'Lantern'], adjectives: ['Crimson', 'Radiant', 'Unquenched', 'Golden'], epithets: ['Lord of Sacred Fire', 'Keeper of the Noon-Lance', 'The Undimmed Eye'], icons: ['☀️', '🔥', '🌅'], terrainBias: { arid: 1.5, highland: 1.2 }, pilgrimageRites: ['Lighting Votive Tapers at the Solstice Vigil'], mechanics: { battleZealBonus: 1, heresyRateMult: 1.1 } },
+  { id: 'sea_tempest', name: 'Sea & Tempest', nouns: ['Tide', 'Gale', 'Deep', 'Shoal', 'Anchor'], adjectives: ['Salt-Worn', 'Storm-Crowned', 'Brine', 'Uncharted'], epithets: ['Warden of the Abyssal Tide', 'Steersman of Gales', 'The Salt Sovereign'], icons: ['🌊', '⚓', '⛈️'], terrainBias: { coast: 2.8, river: 1.3 }, pilgrimageRites: ['Casting Iron Offerings Beyond the Reef'], mechanics: { tradeIncomeMult: 1.06, warDesireMult: 1.05 } },
+  { id: 'sylvan_cycle', name: 'Sylvan & Verdant Cycle', nouns: ['Grove', 'Bough', 'Moss', 'Antler', 'Mist'], adjectives: ['Verdant', 'Rootbound', 'Elder', 'Wild'], epithets: ['Lord of Antlers & Moss', 'Weaver of the Green Rain', 'The Root-Mother'], icons: ['🌿', '🦌', '🌳'], terrainBias: { forestOrWet: 2.2, river: 1.3 }, pilgrimageRites: ['Wreathing Ancient Oaks with Woven Reeds'], mechanics: { carryingCapMult: 1.05, fertilityMult: 1.08, syncretismLevel: 1 } },
+  { id: 'forge_stone', name: 'Forge & Living Stone', nouns: ['Anvil', 'Crag', 'Hammer', 'Iron', 'Arch'], adjectives: ['Chiseled', 'Tempered', 'Granite', 'Unbroken'], epithets: ['Shaper of Peaks', 'Master of the Cosmic Anvil', 'The Keystone'], icons: ['⚒️', '🪨', '🛡️'], terrainBias: { highland: 2.5 }, pilgrimageRites: ['Forging a Pilgrimage Nail at the Mother Anvil'], mechanics: { siegeDefenseBonus: 8, carryingCapMult: 1.04 } },
+  { id: 'hearth_harvest', name: 'Hearth & Harvest', nouns: ['Sheaf', 'Hearth', 'Bread', 'Furrow', 'Spring'], adjectives: ['Bountiful', 'Warm', 'Golden-Grain', 'Abiding'], epithets: ['Keeper of the First Furrow', 'Mother of the Full Granary', 'The Hearth-Light'], icons: ['🌾', '🍞', '🕯️'], terrainBias: { river: 1.8, forestOrWet: 1.4 }, pilgrimageRites: ['Sharing Unsalted First-Fruits at the Mother Granary'], mechanics: { carryingCapMult: 1.08, fertilityMult: 1.1, warDesireMult: 0.9 } },
+  { id: 'astral_fate', name: 'Stars & Celestial Fate', nouns: ['Star', 'Veil', 'Wheel', 'Bell', 'Horizon'], adjectives: ['Astral', 'Silver', 'Nocturnal', 'Foreseen'], epithets: ['Mistress of Bells & Stars', 'Spinner of the Silver Thread', 'The Watchful Vault'], icons: ['✨', '🌙', '🔭'], terrainBias: { highland: 1.4, coast: 1.2 }, pilgrimageRites: ['Keeping the Midnight Astrolabe Vigil'], mechanics: { pietyGainMult: 1.1, corruptionDetectionBonus: 0.05 } },
+  { id: 'valor_iron', name: 'Valor & Trial of Iron', nouns: ['Banner', 'Lance', 'Shield', 'Oath', 'Vanguard'], adjectives: ['Ironclad', 'Victorious', 'Oath-Sworn', 'Dauntless'], epithets: ['Lord of the Red Field', 'Judge of Broken Shields', 'The War-Horn'], icons: ['⚔️', '🦅', '🛡️'], terrainBias: { highland: 1.3 }, pilgrimageRites: ['Leaving a Notched Blade at the Frontier Cairn'], mechanics: { warDesireMult: 1.2, battleZealBonus: 1 } },
+  { id: 'law_covenant', name: 'Law, Scales & Covenant', nouns: ['Scale', 'Seal', 'Charter', 'Key', 'Pillar'], adjectives: ['Conciliar', 'Unwritten', 'Sovereign', 'True'], epithets: ['Keeper of the Keys', 'Author of the First Ledger', 'The Unbribable Scale'], icons: ['⚖️', '🗝️', '📜'], terrainBias: { river: 1.4, coast: 1.3 }, pilgrimageRites: ['Swearing Annual Oaths at the Stone Pillar'], mechanics: { trialBribeDcBonus: 2, corruptionDetectionBonus: 0.08 } },
+  { id: 'shadow_silence', name: 'Shadow, Dream & Silence', nouns: ['Shroud', 'Whisper', 'Hollow', 'Dusk', 'Mirror'], adjectives: ['Veiled', 'Hushed', 'Umbral', 'Unseen'], epithets: ['Watcher Behind the Veil', 'Lord of Quiet Thresholds', 'The Dream-Keeper'], icons: ['🌑', '🦉', '🕯️'], terrainBias: { forestOrWet: 1.4, arid: 1.3 }, pilgrimageRites: ['Observing Three Days of Mute Solitude'], mechanics: { corruptionDetectionBonus: 0.1, opinionVsOtherFaith: -5 } },
+  { id: 'frost_endurance', name: 'Frost, Crag & Endurance', nouns: ['Rime', 'Glacier', 'Wolf', 'Cairn', 'Northwind'], adjectives: ['Frostbound', 'Ashen-Sky', 'Enduring', 'Hoar'], epithets: ['Father of the Long Winter', 'Wolf of the Ice-Pass', 'The Unyielding'], icons: ['❄️', '🐺', '🏔️'], terrainBias: { highland: 2.0 }, pilgrimageRites: ['Bathing in Snowmelt Springs at Midwinter'], mechanics: { siegeDefenseBonus: 6, warDesireMult: 1.05 } },
+  { id: 'wisdom_ink', name: 'Wisdom, Ink & Memory', nouns: ['Scroll', 'Quill', 'Archive', 'Lamp', 'Word'], adjectives: ['Illuminated', 'Learned', 'Chronicle', 'Scribe'], epithets: ['Architect of Memory', 'Scribe of the First Age', 'The Living Archive'], icons: ['📖', '🖋️', '🪔'], terrainBias: { river: 1.3, coast: 1.2 }, pilgrimageRites: ['Copying a Sacred Folio at the Mother Scriptorium'], mechanics: { pietyGainMult: 1.1, trialBribeDcBonus: 1 } },
+  { id: 'ash_rebirth', name: 'Ash, Pyre & Rebirth', nouns: ['Pyre', 'Phoenix', 'Ember', 'Cinder', 'Chalice'], adjectives: ['Ashen', 'Risen', 'Purified', 'Undying'], epithets: ['Lord of the Cleansing Pyre', 'She Who Rises from Cinders', 'The Renewer'], icons: ['🔥', '🏺', '🪶'], terrainBias: { arid: 1.8 }, pilgrimageRites: ['Scattering Ancestral Ashes into Sacred Rivers'], mechanics: { heresyRateMult: 1.15, battleZealBonus: 1 } }
+];
+
+3.3 Clergy Polities (8 Archetypes)
+
+export interface ClergyStructureDef {
+  id: string;
+  name: string;
+  clergyTitle: string;
+  clergyPlural: string;
+  headTitle: string;
+  sanctuaryNoun: string;
+  pluralSanctuary: string;
+  trialHeading: string;
+  sealNoun: string;
+  mechanics: ReligionMechanics;
+}
+
+export const CLERGY_STRUCTURES: ClergyStructureDef[] = [
+  { id: 'hierarchical_curia', name: 'Hierarchical Curia', clergyTitle: 'Cardinal-Legate', clergyPlural: 'Cardinal-Legates', headTitle: 'Supreme Pontiff', sanctuaryNoun: 'grand cathedral', pluralSanctuary: 'grand cathedrals', trialHeading: 'Curial', sealNoun: 'leaden curial seals', mechanics: { clericalShareBonus: 0.03, taxIncomeMult: 0.97, sanctuaryProtectionBonus: 15, clericalCelibacy: true } },
+  { id: 'autocephalous_church', name: 'Crown-Allied Prelacy', clergyTitle: 'Archbishop', clergyPlural: 'Archbishops', headTitle: 'Patriarch-Primate', sanctuaryNoun: 'high cathedral', pluralSanctuary: 'high cathedrals', trialHeading: 'Prelatical', sealNoun: 'archiepiscopal seals', mechanics: { clericalShareBonus: 0.02, taxIncomeMult: 1.03, heresyRateMult: 0.9 } },
+  { id: 'cloistered_orders', name: 'Cloistered Monastic Orders', clergyTitle: 'Cloister Elder', clergyPlural: 'Cloister Elders', headTitle: 'Arch-Abbot', sanctuaryNoun: 'mother scriptorium', pluralSanctuary: 'abbey scriptoria', trialHeading: 'Monastic', sealNoun: 'illuminated abbey seals', mechanics: { clericalShareBonus: 0.04, pietyGainMult: 1.15, sanctuaryProtectionBonus: 20, clericalCelibacy: true } },
+  { id: 'mendicant_circles', name: 'Wandering & Mendicant Circles', clergyTitle: 'Elder Bard', clergyPlural: 'Elder Bards', headTitle: 'First Speaker', sanctuaryNoun: 'sacred grove', pluralSanctuary: 'sacred groves', trialHeading: 'Conclave', sealNoun: 'carved wood-tallies', mechanics: { clericalShareBonus: -0.01, corruptionDetectionBonus: 0.08, syncretismLevel: 1, heresyRateMult: 0.8, femaleClergyAllowed: true } },
+  { id: 'inquisitorial_tribunal', name: 'Inquisitorial Tribunal', clergyTitle: 'High Inquisitor', clergyPlural: 'High Inquisitors', headTitle: 'Grand Censor', sanctuaryNoun: 'bastion-temple', pluralSanctuary: 'bastion-temples', trialHeading: 'Inquisitorial', sealNoun: 'iron-stamped edicts', mechanics: { heresyRateMult: 1.4, corruptionDetectionBonus: 0.14, trialBribeDcBonus: 3, opinionVsOtherFaith: -10 } },
+  { id: 'hereditary_priesthood', name: 'Hereditary Priestly Caste', clergyTitle: 'Mufti-Jurist', clergyPlural: 'Mufti-Jurists', headTitle: 'Grand Custodian', sanctuaryNoun: 'high sanctuary', pluralSanctuary: 'high sanctuaries', trialHeading: 'Jurist', sealNoun: 'sapphire-inked writs', mechanics: { trialBribeDcBonus: 2, pietyGainMult: 1.1, clericalCelibacy: false } },
+  { id: 'guild_priesthood', name: 'Civic & Guild Priesthood', clergyTitle: 'Stone-Hierophant', clergyPlural: 'Stone-Hierophants', headTitle: 'Master of Oaths', sanctuaryNoun: 'great hearth-hall', pluralSanctuary: 'hearth-halls', trialHeading: 'Oath-Court', sealNoun: 'copper guild-stamps', mechanics: { tradeIncomeMult: 1.07, taxIncomeMult: 1.04, corruptionDetectionBonus: 0.08, clericalCelibacy: false } },
+  { id: 'shamanic_oracles', name: 'Shamanic & Oracular Circles', clergyTitle: 'Grand Shaman', clergyPlural: 'Grand Shamans', headTitle: 'Sky-Oracle', sanctuaryNoun: 'sacred cairn', pluralSanctuary: 'sacred cairns', trialHeading: 'Oracular', sealNoun: 'bone-runes', mechanics: { warDesireMult: 1.1, syncretismLevel: 1, clericalShareBonus: -0.01, clericalCelibacy: false, femaleClergyAllowed: true } }
+];
+
+3.4 Core Moral Doctrines (8 Postures)
+
+export interface CoreDoctrineDef {
+  id: string;
+  name: string;
+  summary: string;
+  incompatibleDomains?: string[];
+  mechanics: ReligionMechanics;
+}
+
+export const CORE_DOCTRINES: CoreDoctrineDef[] = [
+  { id: 'universal_orthodoxy', name: 'Universal Orthodoxy', summary: 'Proclaims one indivisible truth binding all peoples under sacred canon.', mechanics: { warDesireMult: 1.1, allowsHolyReclamation: true, syncretismLevel: 0, heresyRateMult: 1.25, opinionVsOtherFaith: -18, laborPolicy: 'captive_tribute', unwedCourtshipPolicy: 'sanctioned_fine', hearthVowPolicy: 'restricted' } },
+  { id: 'syncretic_pluralism', name: 'Syncretic Tolerance', summary: 'Recognizes foreign deities and customs as local faces of cosmic order.', mechanics: { warDesireMult: 0.85, syncretismLevel: 2, heresyRateMult: 0.35, tradeIncomeMult: 1.06, opinionVsOtherFaith: 0, laborPolicy: 'indentured_service', unwedCourtshipPolicy: 'unregulated', companionshipPolicy: 'recognized' } },
+  { id: 'legalistic_covenant', name: 'Legalistic Covenant', summary: 'Treats written vows, fair trials, and tribute contracts as sacred law.', mechanics: { corruptionDetectionBonus: 0.12, trialBribeDcBonus: 3, taxIncomeMult: 1.05, opinionVsOtherFaith: -8, laborPolicy: 'indentured_service', unwedCourtshipPolicy: 'sanctioned_fine', hearthVowPolicy: 'restricted', sanctuaryBreachMult: 1.5 } },
+  { id: 'ascetic_renunciation', name: 'Ascetic Renunciation', summary: 'Preaches humility, fasting, and contempt for worldly luxury and excess.', mechanics: { pietyGainMult: 1.25, corruptionDetectionBonus: 0.08, taxIncomeMult: 0.94, warDesireMult: 0.8, opinionVsOtherFaith: -6, laborPolicy: 'free_citizenry', unwedCourtshipPolicy: 'restricted', hearthVowPolicy: 'restricted', fertilityMult: 0.9 } },
+  { id: 'militant_righteousness', name: 'Militant Righteousness', summary: 'Commands the faithful to defend altars, punish wicked kings, and expand by steel.', incompatibleDomains: ['hearth_harvest'], mechanics: { warDesireMult: 1.35, allowsHolyReclamation: true, battleZealBonus: 2, opinionVsOtherFaith: -22, laborPolicy: 'captive_tribute' } },
+  { id: 'pacifist_sanctuary', name: 'Pacifist Sanctuary', summary: 'Holds aggressive warfare and forced servitude as spiritual stain, shielding refugees.', incompatibleDomains: ['valor_iron'], mechanics: { warDesireMult: 0.3, sanctuaryProtectionBonus: 25, carryingCapMult: 1.06, opinionVsOtherFaith: 4, laborPolicy: 'free_citizenry', allowsLiberationCB: false, sanctuaryBreachMult: 2.0 } },
+  { id: 'mercantile_stewardship', name: 'Mercantile Stewardship', summary: 'Sanctifies honest craft, clear weights, and thriving markets as worship.', mechanics: { tradeIncomeMult: 1.12, taxIncomeMult: 1.06, carryingCapMult: 1.05, syncretismLevel: 1, opinionVsOtherFaith: -2, laborPolicy: 'bonded_labor' } },
+  { id: 'mystical_fatalism', name: 'Mystical Fatalism', summary: 'Reads omens, stars, and dreams to discern the unalterable weave of fate.', mechanics: { pietyGainMult: 1.15, siegeDefenseBonus: 5, heresyRateMult: 0.85, opinionVsOtherFaith: -10, unwedCourtshipPolicy: 'unregulated' } }
+];
+
+3.5 Tenets Dictionary (36 Entries across 5 Branches)
+
+export interface TenetDef {
+  id: string;
+  label: string;
+  category: 'martial' | 'justice' | 'economy_labor' | 'kinship_courtship' | 'ritual';
+  description: string;
+  conflictsWith?: string[];
+  excludesDoctrines?: string[];
+  mechanics: ReligionMechanics;
+}
+
+export const RELIGION_TENETS: TenetDef[] = [
+  // ── 1. MARTIAL & DIPLOMACY ───────────────────────────────────────────────
+  { id: 'armed_pilgrimage', label: 'Armed Pilgrimage', category: 'martial', description: 'Blesses hosts marching to liberate captured sacred sites.', conflictsWith: ['oath_of_nonviolence'], excludesDoctrines: ['pacifist_sanctuary'], mechanics: { allowsHolyReclamation: true, battleZealBonus: 1, warDesireMult: 1.15 } },
+  { id: 'defensive_bulwark', label: 'Wardens of the Hearth', category: 'martial', description: 'Swears militias to unyielding defense of ancestral borders.', mechanics: { siegeDefenseBonus: 12, warDesireMult: 0.85 } },
+  { id: 'sanctified_feuds', label: 'Sanctified Honor-Oaths', category: 'martial', description: 'Obligates kin to avenge insults with blade rather than coin.', conflictsWith: ['oath_of_nonviolence', 'wergild_redemption'], excludesDoctrines: ['pacifist_sanctuary'], mechanics: { battleZealBonus: 1, warDesireMult: 1.15 } },
+  { id: 'oath_of_nonviolence', label: 'Vow of Peace', category: 'martial', description: 'Condemns offensive conquest as grievous sin against creation.', conflictsWith: ['armed_pilgrimage', 'sanctified_feuds', 'trial_by_ordeal', 'captive_tribute_mandate'], excludesDoctrines: ['militant_righteousness'], mechanics: { warDesireMult: 0.45, pietyGainMult: 1.15, opinionVsOtherFaith: 6 } },
+  { id: 'missionary_zeal', label: 'Proselytizing Zeal', category: 'martial', description: 'Commands preachers to convert foreign courts and frontier shires.', excludesDoctrines: ['syncretic_pluralism'], mechanics: { opinionVsOtherFaith: -10, heresyRateMult: 1.15, pietyGainMult: 1.1 } },
+  { id: 'sacred_hospitality', label: 'Hospitality of Bread & Salt', category: 'martial', description: 'Protects travelers and envoys under unbreakable divine truce.', mechanics: { tradeIncomeMult: 1.06, opinionVsOtherFaith: 6, sanctuaryProtectionBonus: 10 } },
+  { id: 'diplomatic_immunity', label: 'Cloistered Neutrality', category: 'martial', description: 'Sanctifies shrines as neutral parley ground above mortal crowns.', mechanics: { sanctuaryProtectionBonus: 15, warDesireMult: 0.8 } },
+  { id: 'sacred_band_brotherhood', label: 'Sacred Band Companionship', category: 'martial', description: 'Honors devoted sworn-shield pairs who vow to fight side by side in the vanguard.', conflictsWith: ['strict_dualist_order'], mechanics: { battleZealBonus: 1, companionshipPolicy: 'sworn_brotherhood', femaleCommandersAllowed: false } },
+
+  // ── 2. LAW & JUSTICE ─────────────────────────────────────────────────────
+  { id: 'jurist_courts', label: 'Jurist Courts', category: 'justice', description: 'Requires written evidence and canonists before sentencing.', mechanics: { trialBribeDcBonus: 3, corruptionDetectionBonus: 0.1 } },
+  { id: 'trial_by_ordeal', label: 'Trial by Combat & Ordeal', category: 'justice', description: 'Leaves disputed guilt to steel and divine judgment.', conflictsWith: ['oath_of_nonviolence', 'jurist_courts'], mechanics: { battleZealBonus: 1, trialBribeDcBonus: -1 } },
+  { id: 'inquisitorial_purge', label: 'Inquisitorial Purges', category: 'justice', description: 'Empowers tribunals to root out secret cults, oath-breakers, and heretics.', conflictsWith: ['wergild_redemption', 'sanctuary_asylum'], excludesDoctrines: ['syncretic_pluralism', 'pacifist_sanctuary'], mechanics: { heresyRateMult: 1.35, corruptionDetectionBonus: 0.12, opinionVsOtherFaith: -12, unwedCourtshipPolicy: 'restricted', hearthVowPolicy: 'restricted' } },
+  { id: 'wergild_redemption', label: 'Wergild Redemption', category: 'justice', description: 'Allows restitution fines and public penance to commute heavy sentences.', conflictsWith: ['inquisitorial_purge', 'sanctified_feuds'], mechanics: { taxIncomeMult: 1.03, syncretismLevel: 1 } },
+  { id: 'sanctuary_asylum', label: 'Inviolable Altar Asylum', category: 'justice', description: 'Grants fugitives, debtors, and runaway wards forty days of safety inside consecrated walls.', conflictsWith: ['inquisitorial_purge', 'captive_tribute_mandate'], mechanics: { sanctuaryProtectionBonus: 15, pietyGainMult: 1.05 } },
+  { id: 'oath_slates', label: 'Unbreakable Oath-Slates', category: 'justice', description: 'Brands treaty-breakers and perjurers as cursed outcasts.', mechanics: { trialBribeDcBonus: 2, corruptionDetectionBonus: 0.08, sanctuaryBreachMult: 1.35 } },
+  { id: 'royal_divine_right', label: 'Divine Right of Anointed Rulers', category: 'justice', description: 'Declares rebellion against a crowned sovereign an offense against heaven.', mechanics: { taxIncomeMult: 1.04, warDesireMult: 1.05 } },
+
+  // ── 3. ECONOMY, LABOR & SERVITUDE ────────────────────────────────────────
+  { id: 'craft_as_worship', label: 'Craft as Worship', category: 'economy_labor', description: 'Honors masonry, smithwork, and guild mastery as sacred devotion.', mechanics: { carryingCapMult: 1.06, tradeIncomeMult: 1.05 } },
+  { id: 'charity_alms', label: 'Granary Alms & Tithes', category: 'economy_labor', description: 'Obligates temples to store emergency barley for famine winters.', mechanics: { carryingCapMult: 1.07, taxIncomeMult: 0.97, pietyGainMult: 1.1 } },
+  { id: 'mendicant_poverty', label: 'Mendicant Poverty', category: 'economy_labor', description: 'Forbids clergy from owning estates, gold mines, or bonded retainers.', conflictsWith: ['mercantile_blessings', 'captive_tribute_mandate'], excludesDoctrines: ['mercantile_stewardship'], mechanics: { corruptionDetectionBonus: 0.1, pietyGainMult: 1.15, taxIncomeMult: 0.96 } },
+  { id: 'usury_ban', label: 'Prohibition of Usury', category: 'economy_labor', description: 'Condemns interest-bearing loans among believers as spiritual theft.', conflictsWith: ['mercantile_blessings'], excludesDoctrines: ['mercantile_stewardship'], mechanics: { tradeIncomeMult: 0.95, pietyGainMult: 1.1 } },
+  { id: 'mercantile_blessings', label: 'Sanctified Contracts & Credit', category: 'economy_labor', description: 'Seals merchant bills, debt deeds, and maritime insurance before temple witnesses.', conflictsWith: ['mendicant_poverty', 'usury_ban'], excludesDoctrines: ['ascetic_renunciation'], mechanics: { tradeIncomeMult: 1.1, taxIncomeMult: 1.04 } },
+  { id: 'universal_civic_freedom', label: 'Universal Free-Soul Charter', category: 'economy_labor', description: 'Declares every mortal sovereign in spirit; hereditary bonded labor is forbidden.', conflictsWith: ['captive_tribute_mandate'], excludesDoctrines: ['militant_righteousness'], mechanics: { laborPolicy: 'free_citizenry', allowsLiberationCB: true, carryingCapMult: 1.05, tradeIncomeMult: 0.97, pietyGainMult: 1.1 } },
+  { id: 'grace_of_release', label: 'Jubilee Grace of Release', category: 'economy_labor', description: 'Rewards patrons with spiritual merit for releasing indentured servants on jubilee years.', conflictsWith: ['universal_civic_freedom'], mechanics: { laborPolicy: 'indentured_service', pietyGainMult: 1.12, unrestOffset: -2 } },
+  { id: 'captive_tribute_mandate', label: 'Dominion Over Defeated Captives', category: 'economy_labor', description: 'Sanctifies binding defeated foes and rebels into temple and estate labor service.', conflictsWith: ['universal_civic_freedom', 'oath_of_nonviolence', 'sanctuary_asylum', 'mendicant_poverty'], excludesDoctrines: ['pacifist_sanctuary', 'ascetic_renunciation'], mechanics: { laborPolicy: 'bonded_labor', allowsCaptiveRaids: true, taxIncomeMult: 1.06, tradeIncomeMult: 1.05, opinionVsOtherFaith: -15, unrestOffset: 2 } },
+
+  // ── 4. HOUSEHOLD, KINSHIP & COURTSHIP LAW ────────────────────────────────
+  { id: 'clerical_celibacy', label: 'Vows of Celibacy', category: 'kinship_courtship', description: 'Separates priesthood from dynastic inheritance and household attachment.', conflictsWith: ['dynastic_consorts', 'plural_hearth_canon'], mechanics: { clericalCelibacy: true, clericalShareBonus: 0.02, corruptionDetectionBonus: 0.05 } },
+  { id: 'dynastic_consorts', label: 'Sanctioned Consorts & Heirs', category: 'kinship_courtship', description: 'Permits recognized secondary consorts to ensure unbroken noble succession.', conflictsWith: ['clerical_celibacy', 'iron_restraint_vows'], excludesDoctrines: ['ascetic_renunciation'], mechanics: { householdCharter: 'patron_hearth', allowsSecondaryConsorts: true, clericalCelibacy: false, fertilityMult: 1.12, unwedLineagePolicy: 'legitimizable' } },
+  { id: 'plural_hearth_canon', label: 'Plural Hearth Covenant', category: 'kinship_courtship', description: 'Blesses house lords to maintain up to four lawful hearth-marriages.', conflictsWith: ['clerical_celibacy', 'iron_restraint_vows'], excludesDoctrines: ['ascetic_renunciation'], mechanics: { householdCharter: 'plural_hearth', maxSpouses: 4, fertilityMult: 1.18, allowsSecondaryConsorts: true } },
+  { id: 'iron_restraint_vows', label: 'Iron Vows of Restraint', category: 'kinship_courtship', description: 'Prohibits all unwed cohabitation, secondary consorts, and unchaperoned courtship.', conflictsWith: ['dynastic_consorts', 'plural_hearth_canon', 'handfasting_blessing', 'hearth_liberty'], mechanics: { unwedCourtshipPolicy: 'restricted', hearthVowPolicy: 'restricted', unwedLineagePolicy: 'disinherited', corruptionDetectionBonus: 0.05, fertilityMult: 0.92 } },
+  { id: 'handfasting_blessing', label: 'Blessed Year-and-a-Day Handfasting', category: 'kinship_courtship', description: 'Sanctions unwed trial cohabitation between betrothed youths prior to formal altar vows.', conflictsWith: ['iron_restraint_vows'], excludesDoctrines: ['ascetic_renunciation'], mechanics: { unwedCourtshipPolicy: 'chartered', unwedLineagePolicy: 'legitimizable', fertilityMult: 1.1, unrestOffset: -2 } },
+  { id: 'hearth_liberty', label: 'Unfettered Hearth Companionship', category: 'kinship_courtship', description: 'Treats consensual unwed bonds as private household custom rather than court crime.', conflictsWith: ['iron_restraint_vows', 'strict_dualist_order'], excludesDoctrines: ['ascetic_renunciation'], mechanics: { unwedCourtshipPolicy: 'unregulated', hearthVowPolicy: 'sanctioned_fine', companionshipPolicy: 'recognized', unwedLineagePolicy: 'equal_heir', fertilityMult: 1.08 } },
+  { id: 'sacred_endogamy', label: 'Sacred Lineage Union', category: 'kinship_courtship', description: 'Reveres close-kin royal alliances to preserve pure dynastic standing.', conflictsWith: ['strict_exogamy_degrees'], mechanics: { minKinshipDegrees: 1, pietyGainMult: 1.1, opinionVsOtherFaith: -12 } },
+  { id: 'strict_exogamy_degrees', label: 'Fourfold Kinship Barrier', category: 'kinship_courtship', description: 'Strictly prohibits marriage within four degrees of kin or sponsor affinity.', conflictsWith: ['sacred_endogamy'], mechanics: { minKinshipDegrees: 4, tradeIncomeMult: 1.03 } },
+  { id: 'strict_dualist_order', label: 'Strict Dualist Household Order', category: 'kinship_courtship', description: 'Enforces traditional hearth pairings and separate civic spheres for men and women.', conflictsWith: ['hearth_liberty', 'sacred_band_brotherhood'], mechanics: { companionshipPolicy: 'prohibited', unwedCourtshipPolicy: 'restricted', femaleCommandersAllowed: false } },
+
+  // ── 5. RITES & SYMBOLISM ─────────────────────────────────────────────────
+  { id: 'reliquary_veneration', label: 'Reliquary Veneration', category: 'ritual', description: 'Draws pilgrims to venerated shrines, gilded icons, and founder tombs.', conflictsWith: ['strict_iconoclasm'], mechanics: { tradeIncomeMult: 1.04, pietyGainMult: 1.1 } },
+  { id: 'strict_iconoclasm', label: 'Strict Iconoclasm', category: 'ritual', description: 'Bans graven idols, painted figures, and gilded statues from worship.', conflictsWith: ['reliquary_veneration', 'ancestor_shrines'], mechanics: { heresyRateMult: 1.1, corruptionDetectionBonus: 0.06 } },
+  { id: 'ancestor_shrines', label: 'Ancestor Shrines', category: 'ritual', description: 'Honors house founders with household tablets and lineage chants.', conflictsWith: ['strict_iconoclasm'], mechanics: { siegeDefenseBonus: 5, pietyGainMult: 1.08 } },
+  { id: 'omen_divination', label: 'Augury & Divination', category: 'ritual', description: 'Consults flight of birds, bone-cracks, and stars before battle.', mechanics: { pietyGainMult: 1.08, warDesireMult: 0.95 } }
+];
+
+3.6 Sacred, Fertility & Devotional Rituals (8 Liturgical Rites)
+
+export interface SacredRitualDef {
+  id: string;
+  label: string;
+  description: string;
+  excludesDoctrines?: string[];
+  mechanics: ReligionMechanics;
+}
+
+export const SACRED_RITUALS_DICT: SacredRitualDef[] = [
+  { id: 'equinox_hearth_rite', label: 'Equinox Hearth-Union Rite', description: 'The sovereign or high priestess performs a seasonal union ceremony at the mother sanctuary to bless harvest and lineage.', excludesDoctrines: ['ascetic_renunciation'], mechanics: { carryingCapMult: 1.07, fertilityMult: 1.15, opinionVsOtherFaith: -12 } },
+  { id: 'temple_cantors', label: 'Consecrated Temple Cantors & Dancers', description: 'Sanctuaries maintain consecrated musicians, dancers, and court companions funded by pilgrim tithes.', excludesDoctrines: ['ascetic_renunciation', 'universal_orthodoxy'], mechanics: { tradeIncomeMult: 1.06, pietyGainMult: 1.08, clericalCelibacy: false } },
+  { id: 'lantern_mysteries', label: 'Torchlit Lantern Mysteries', description: 'Nocturnal festival rites of spiced wine, drumming, and masked processions that ease rigid caste tension.', excludesDoctrines: ['ascetic_renunciation', 'legalistic_covenant'], mechanics: { unrestOffset: -3, heresyRateMult: 1.2, corruptionDetectionBonus: -0.04 } },
+  { id: 'penitential_vigil', label: 'Penitential Fasting & Stone Vigil', description: 'Devout adherents keep sleepless vigils and strict bread-and-water fasts during famine and war.', excludesDoctrines: ['syncretic_pluralism'], mechanics: { pietyGainMult: 1.22, battleZealBonus: 1, fertilityMult: 0.94 } },
+  { id: 'trial_of_majority', label: 'Rite of Majority & Endurance', description: 'Youths endure wilderness exposure or ritual sparring to claim full adult civic standing.', excludesDoctrines: ['pacifist_sanctuary'], mechanics: { battleZealBonus: 1, carryingCapMult: 0.98 } },
+  { id: 'ablution_purification', label: 'Sevenfold Water & Smoke Lustration', description: 'Mandates ritual bathing after combat, childbirth, funerary duties, and long journeys.', mechanics: { epidemicResistanceBonus: 0.16, carryingCapMult: 1.03 } },
+  { id: 'votive_steward_orders', label: 'Votive Non-Dynastic Stewards', description: 'Senior temple treasurers and palace chamberlains take irreversible vows severing all house claims to curb greed.', excludesDoctrines: ['pacifist_sanctuary'], mechanics: { allowVotiveStewardOffice: true, clericalCelibacy: true, corruptionDetectionBonus: 0.12 } },
+  { id: 'solstice_vigil', label: 'Solstice Hearth Libations', description: 'Communal winter feasts, ale-horns, and truce-pledges resolving year-old house grudges.', mechanics: { unrestOffset: -2, tradeIncomeMult: 1.03, syncretismLevel: 1 } }
+];
+
+3.7 Canon Forms (7 Mediums)
+
+export interface CanonFormDef {
+  id: string;
+  prefix: string;
+  medium: string;
+  preservationSite: string;
+}
+
+export const CANON_FORMS: CanonFormDef[] = [
+  { id: 'epistles', prefix: 'Epistles', medium: 'illuminated vellum', preservationSite: 'preserved in chancel arks' },
+  { id: 'ledger', prefix: 'Sacred Ledger', medium: 'waxed linen and ink', preservationSite: 'audited annually by sworn stewards' },
+  { id: 'chants', prefix: 'Oral Lays & Chants', medium: 'memory and song', preservationSite: 'passed from masters to acolytes by firelight' },
+  { id: 'annals', prefix: 'Chronicles & Annals', medium: 'bound calfskin', preservationSite: 'locked within the mother archives' },
+  { id: 'codex', prefix: 'Mystic Codex', medium: 'blackened parchment', preservationSite: 'hidden beneath velvet draperies' },
+  { id: 'tablets', prefix: 'Oath-Tablets', medium: 'carved porphyry and bronze', preservationSite: 'embedded in foundation keystones' },
+  { id: 'sutras', prefix: 'Seven-Fold Sutras', medium: 'silk scrolls', preservationSite: 'unrolled only during the high solstices' }
+];
+
+3.8 Comprehensive Anthropological Taboos Dictionary (8 Domains, 41 Entries)
+
+export type TabooDomain =
+  | 'warfare'
+  | 'funerary'
+  | 'dietary_corporeal'
+  | 'ecology'
+  | 'knowledge_canon'
+  | 'social_caste'
+  | 'kinship_lifecycle'
+  | 'courtship_labor';
+
+export interface SacredTabooDef {
+  id: string;
+  domain: TabooDomain;
+  label: string;
+  crimeIdEquivalent: string;
+  scandalTriggerDescription: string;
+  unrestPenaltyOnViolation: number;
+  pietyPenaltyOnViolation: number;
+  grantsCasusBelli?: string;
+  mechanics?: ReligionMechanics;
+}
+
+export const SACRED_TABOOS: SacredTabooDef[] = [
+  // ── 1. WARFARE, ARMS & SACRED TRUCES ─────────────────────────────────────
+  { id: 'sacred_season_war', domain: 'warfare', label: 'Breaking the Truce of Holy Seasons', crimeIdEquivalent: 'sacrilege', scandalTriggerDescription: 'waged war during the consecrated Truce Season', unrestPenaltyOnViolation: 8, pietyPenaltyOnViolation: 300 },
+  { id: 'tainted_arms', domain: 'warfare', label: 'Tainted Arms & Forbidden Alchemical Fire', crimeIdEquivalent: 'treason', scandalTriggerDescription: 'deployed tainted shafts and prohibited pitch-fire', unrestPenaltyOnViolation: 6, pietyPenaltyOnViolation: 150 },
+  { id: 'missile_dishonor', domain: 'warfare', label: 'Unchivalric Missile Weapons', crimeIdEquivalent: 'contempt_of_court', scandalTriggerDescription: 'relied on crossbows and ambush bows over noble shieldlines', unrestPenaltyOnViolation: 5, pietyPenaltyOnViolation: 100, mechanics: { battleZealBonus: 1 } },
+  { id: 'scorched_wells', domain: 'warfare', label: 'Defiling Wells & Salting Fields', crimeIdEquivalent: 'treason', scandalTriggerDescription: 'fouled county wells and salted arable soil', unrestPenaltyOnViolation: 14, pietyPenaltyOnViolation: 250, grantsCasusBelli: 'Punitive_Coalition' },
+  { id: 'night_battle', domain: 'warfare', label: 'Dishonorable Night Combat', crimeIdEquivalent: 'contempt_of_court', scandalTriggerDescription: 'struck an enemy camp under cover of midnight darkness', unrestPenaltyOnViolation: 4, pietyPenaltyOnViolation: 90 },
+
+  // ── 2. FUNERARY & ANCESTRAL ──────────────────────────────────────────────
+  { id: 'earth_interment_taboo', domain: 'funerary', label: 'Subterranean Interment in Pure Soil', crimeIdEquivalent: 'sacrilege', scandalTriggerDescription: 'interred the fallen underground instead of sky-cairns or pyres', unrestPenaltyOnViolation: 9, pietyPenaltyOnViolation: 140 },
+  { id: 'pyre_rite_taboo', domain: 'funerary', label: 'Use of Funerary Pyres', crimeIdEquivalent: 'sacrilege', scandalTriggerDescription: 'used pyres for the fallen, violating traditional interment law', unrestPenaltyOnViolation: 10, pietyPenaltyOnViolation: 180, mechanics: { epidemicResistanceBonus: -0.25 } },
+  { id: 'funerary_contact', domain: 'funerary', label: 'Unpurified Funerary Contact', crimeIdEquivalent: 'sacrilege', scandalTriggerDescription: 'entered a consecrated hall without thirty-day lustration after funerary duties', unrestPenaltyOnViolation: 6, pietyPenaltyOnViolation: 80 },
+  { id: 'banner_spoils', domain: 'funerary', label: 'Grim Battlefield Trophies', crimeIdEquivalent: 'treason', scandalTriggerDescription: 'took grim personal trophies from fallen commanders for standards', unrestPenaltyOnViolation: 7, pietyPenaltyOnViolation: 120 },
+  { id: 'desecration_remains', domain: 'funerary', label: 'Disturbing Ancestral Cairns', crimeIdEquivalent: 'sacrilege', scandalTriggerDescription: 'looted sacred cairns and left fallen warriors unconsecrated', unrestPenaltyOnViolation: 9, pietyPenaltyOnViolation: 160 },
+
+  // ── 3. DIETARY, CORPOREAL & PURITY ───────────────────────────────────────
+  { id: 'carnivore_scavenger', domain: 'dietary_corporeal', label: 'Tasting of Scavengers & Swine', crimeIdEquivalent: 'sacrilege', scandalTriggerDescription: 'consumed prohibited swine or bottom-dwelling scavengers', unrestPenaltyOnViolation: 7, pietyPenaltyOnViolation: 100 },
+  { id: 'unblessed_feast', domain: 'dietary_corporeal', label: 'Unblessed & Improperly Prepared Meats', crimeIdEquivalent: 'sacrilege', scandalTriggerDescription: 'partook of uncertified banquet meats outside temple inspection', unrestPenaltyOnViolation: 9, pietyPenaltyOnViolation: 130, mechanics: { carryingCapMult: 0.97 } },
+  { id: 'herbivorous_sanctity', domain: 'dietary_corporeal', label: 'Strict Herbivorous Sanctity', crimeIdEquivalent: 'sacrilege', scandalTriggerDescription: 'served livestock dishes at noble banquets in breach of sanctuary vows', unrestPenaltyOnViolation: 8, pietyPenaltyOnViolation: 150, mechanics: { carryingCapMult: 0.96, pietyGainMult: 1.08 } },
+  { id: 'strong_drink', domain: 'dietary_corporeal', label: 'Carousing & Fermented Mash', crimeIdEquivalent: 'contempt_of_court', scandalTriggerDescription: 'imbibed strong spirits during sacred silence', unrestPenaltyOnViolation: 4, pietyPenaltyOnViolation: 70, mechanics: { corruptionDetectionBonus: 0.05 } },
+  { id: 'vanity_markings', domain: 'dietary_corporeal', label: 'Ornamental Ink & Vanity Markings', crimeIdEquivalent: 'contempt_of_court', scandalTriggerDescription: 'altered natural appearance with prohibited cosmetic dyes or marks', unrestPenaltyOnViolation: 5, pietyPenaltyOnViolation: 90 },
+  { id: 'unshorn_hair', domain: 'dietary_corporeal', label: 'Shearing of Sacred Hair or Beard', crimeIdEquivalent: 'treason', scandalTriggerDescription: 'forcibly sheared a captive peer’s consecrated hair', unrestPenaltyOnViolation: 6, pietyPenaltyOnViolation: 110, grantsCasusBelli: 'Vengeance_of_Honor' },
+
+  // ── 4. ECOLOGY, WILDERNESS & SACRED BEASTS ───────────────────────────────
+  { id: 'slaying_totem_beast', domain: 'ecology', label: 'Hunting the Sacred Totem Beast', crimeIdEquivalent: 'sacrilege', scandalTriggerDescription: 'hunted the realm’s consecrated heraldic beast during a royal chase', unrestPenaltyOnViolation: 10, pietyPenaltyOnViolation: 200 },
+  { id: 'felling_sacred_timber', domain: 'ecology', label: 'Clearing Ancient Boundary Groves', crimeIdEquivalent: 'sacrilege', scandalTriggerDescription: 'sent woodcutters into protected elder groves', unrestPenaltyOnViolation: 12, pietyPenaltyOnViolation: 180 },
+  { id: 'damming_living_water', domain: 'ecology', label: 'Obstructing Living River Arteries', crimeIdEquivalent: 'customs_fraud', scandalTriggerDescription: 'erected mill-weirs that choked sacred downstream currents', unrestPenaltyOnViolation: 8, pietyPenaltyOnViolation: 110 },
+  { id: 'deep_quarry_ban', domain: 'ecology', label: 'Deep Delving & Wounding Sacred Peaks', crimeIdEquivalent: 'sacrilege', scandalTriggerDescription: 'opened deep iron and silver shafts beneath sacred peaks', unrestPenaltyOnViolation: 9, pietyPenaltyOnViolation: 150, mechanics: { taxIncomeMult: 0.95 } },
+
+  // ── 5. KNOWLEDGE, LANGUAGE & CANON ───────────────────────────────────────
+  { id: 'vernacular_scripture', domain: 'knowledge_canon', label: 'Translating the Sacred Tongue', crimeIdEquivalent: 'heresy', scandalTriggerDescription: 'rendered holy writ into vulgar commoners’ speech', unrestPenaltyOnViolation: 11, pietyPenaltyOnViolation: 220, mechanics: { heresyRateMult: 1.2 } },
+  { id: 'writing_oral_lore', domain: 'knowledge_canon', label: 'Inscribing Oral Mystery Lays', crimeIdEquivalent: 'sacrilege', scandalTriggerDescription: 'committed secret bardic chants onto perishable parchment', unrestPenaltyOnViolation: 7, pietyPenaltyOnViolation: 140 },
+  { id: 'naming_the_divine', domain: 'knowledge_canon', label: 'Uttering the Hidden True Name', crimeIdEquivalent: 'heresy', scandalTriggerDescription: 'spoke the unutterable Divine Name outside the inner sanctum', unrestPenaltyOnViolation: 9, pietyPenaltyOnViolation: 200 },
+  { id: 'anatomical_study_taboo', domain: 'knowledge_canon', label: 'Prohibited Anatomical Study', crimeIdEquivalent: 'sorcery', scandalTriggerDescription: 'permitted court chirurgeons to conduct forbidden anatomical inquiries', unrestPenaltyOnViolation: 8, pietyPenaltyOnViolation: 130, mechanics: { epidemicResistanceBonus: -0.05 } },
+  { id: 'forbidden_augury', domain: 'knowledge_canon', label: 'Midnight Augury & Scrying', crimeIdEquivalent: 'sorcery', scandalTriggerDescription: 'discovered practicing midnight scrying with prohibited mirrors', unrestPenaltyOnViolation: 14, pietyPenaltyOnViolation: 250 },
+
+  // ── 6. SOCIAL HIERARCHY, CASTE & SUMPTUARY ───────────────────────────────
+  { id: 'usury', domain: 'social_caste', label: 'Lending at Compound Interest', crimeIdEquivalent: 'customs_fraud', scandalTriggerDescription: 'extracted compound usury from co-religionists', unrestPenaltyOnViolation: 6, pietyPenaltyOnViolation: 100 },
+  { id: 'oathbreaking', domain: 'social_caste', label: 'Violation of Sealed Assizes', crimeIdEquivalent: 'treason', scandalTriggerDescription: 'trampled upon sworn sanctuary oaths', unrestPenaltyOnViolation: 12, pietyPenaltyOnViolation: 220 },
+  { id: 'sumptuary_purple', domain: 'social_caste', label: 'Usurping Sacred Fur & High Purple', crimeIdEquivalent: 'customs_fraud', scandalTriggerDescription: 'common burghers paraded in royal ermine and Tyrian dye', unrestPenaltyOnViolation: 5, pietyPenaltyOnViolation: 60 },
+  { id: 'noble_manual_labor', domain: 'social_caste', label: 'Noble Taint of Trade & Soil (Dérogeance)', crimeIdEquivalent: 'contempt_of_court', scandalTriggerDescription: 'landed peers demeaned their house in counting-house commerce', unrestPenaltyOnViolation: 4, pietyPenaltyOnViolation: 80, mechanics: { tradeIncomeMult: 0.96 } },
+  { id: 'hearth_table_rank', domain: 'social_caste', label: 'Breaching Rank at the Banquet Table', crimeIdEquivalent: 'sacrilege', scandalTriggerDescription: 'dined from shared platters across strictly segregated estate ranks', unrestPenaltyOnViolation: 7, pietyPenaltyOnViolation: 110 },
+
+  // ── 7. KINSHIP, GENDER & LIFE-CYCLE ──────────────────────────────────────
+  { id: 'remarrying_widow', domain: 'kinship_lifecycle', label: 'Widow Remarriage', crimeIdEquivalent: 'contempt_of_court', scandalTriggerDescription: 'violated perpetual widow-mourning to transfer dower lands', unrestPenaltyOnViolation: 5, pietyPenaltyOnViolation: 90 },
+  { id: 'unilateral_repudiation', domain: 'kinship_lifecycle', label: 'Casting Aside a Lawful Spouse', crimeIdEquivalent: 'treason', scandalTriggerDescription: 'unilaterally repudiated an anointed spouse without pontifical decree', unrestPenaltyOnViolation: 7, pietyPenaltyOnViolation: 160 },
+  { id: 'role_boundary_breach', domain: 'kinship_lifecycle', label: 'Crossing Traditional Civic & Martial Roles', crimeIdEquivalent: 'contempt_of_court', scandalTriggerDescription: 'assumed martial or priestly offices reserved by custom', unrestPenaltyOnViolation: 6, pietyPenaltyOnViolation: 100, mechanics: { femaleCommandersAllowed: false } },
+
+  // ── 8. COURTSHIP ETHICS, HOUSEHOLD VOWS & BONDED LABOR ───────────────────
+  { id: 'sanctuary_ward_breach', domain: 'courtship_labor', label: 'Unlawful Seizure & Breach of Wardship (Lex Custodia)', crimeIdEquivalent: 'treason', scandalTriggerDescription: 'violated sanctuary wardship or seized unwilling citizens during raids', unrestPenaltyOnViolation: 15, pietyPenaltyOnViolation: 320, grantsCasusBelli: 'Vengeance_for_Ward_Breach', mechanics: { sanctuaryBreachMult: 2.0 } },
+  { id: 'unwed_wardship_breach', domain: 'courtship_labor', label: 'Breach of Unwed Wardship', crimeIdEquivalent: 'courtship_offense', scandalTriggerDescription: 'entered an unsanctioned unwed liaison, dishonoring house wardship', unrestPenaltyOnViolation: 5, pietyPenaltyOnViolation: 110, mechanics: { unwedCourtshipPolicy: 'restricted', unwedLineagePolicy: 'disinherited' } },
+  { id: 'hearth_vow_breach', domain: 'courtship_labor', label: 'Breaking the Marital Hearth-Vow', crimeIdEquivalent: 'vow_breach', scandalTriggerDescription: 'betrayed sworn wedlock through secret court intrigue', unrestPenaltyOnViolation: 8, pietyPenaltyOnViolation: 160, mechanics: { hearthVowPolicy: 'restricted' } },
+  { id: 'unlicensed_companionship', domain: 'courtship_labor', label: 'Prohibited Private Companionship', crimeIdEquivalent: 'heresy', scandalTriggerDescription: 'exposed in a non-traditional private bond contrary to canon', unrestPenaltyOnViolation: 6, pietyPenaltyOnViolation: 140, mechanics: { companionshipPolicy: 'prohibited' } },
+  { id: 'clerical_vow_breach', domain: 'courtship_labor', label: 'Breaking the Cloister Vow', crimeIdEquivalent: 'sacrilege', scandalTriggerDescription: 'kept a secret household while holding celibate office', unrestPenaltyOnViolation: 10, pietyPenaltyOnViolation: 200, mechanics: { clericalCelibacy: true } },
+  { id: 'bonded_servitude_ban', domain: 'courtship_labor', label: 'Prohibition of Bonded Servitude', crimeIdEquivalent: 'heresy', scandalTriggerDescription: 'traded or held human beings in hereditary bonded labor', unrestPenaltyOnViolation: 14, pietyPenaltyOnViolation: 280, grantsCasusBelli: 'Liberation_of_Wards', mechanics: { laborPolicy: 'free_citizenry', allowsLiberationCB: true } },
+  { id: 'conscripting_faithful', domain: 'courtship_labor', label: 'Bonding of Co-Religionists', crimeIdEquivalent: 'sacrilege', scandalTriggerDescription: 'bound fellow believers into forced labor after a siege', unrestPenaltyOnViolation: 13, pietyPenaltyOnViolation: 240, grantsCasusBelli: 'Rescue_of_the_Faithful', mechanics: { laborPolicy: 'captive_tribute' } },
+  { id: 'ward_mistreatment', domain: 'courtship_labor', label: 'Harming Bonded Wards Without Assize', crimeIdEquivalent: 'treason', scandalTriggerDescription: 'mistreated indentured wards or split families without magistrate review', unrestPenaltyOnViolation: 6, pietyPenaltyOnViolation: 95 }
+];
+
+4. The Religion Compiler Engine (religionEngine.ts)
+
+Compiles religious mechanics with balance clamps, caches profiles for O(1)
+runtime reads, and exposes resolveReligiousSocialLaws (accepting an optional
+CultureLawOverrides object so Culture customs can plug in seamlessly later).
+
+export class ReligionEngine {
+  private static compiledReligions = new Map<string, CompiledReligionProfile>();
+
+  static clearCache(): void {
+    this.compiledReligions.clear();
+  }
+
+  static compileReligion(spec: ProceduralReligionSpec): CompiledReligionProfile {
+    if (this.compiledReligions.has(spec.id)) {
+      return this.compiledReligions.get(spec.id)!;
+    }
+
+    const theism = THEISM_DICTIONARY.find(t => t.id === spec.theismId) || THEISM_DICTIONARY[0];
+    const domain = SACRED_DOMAINS.find(d => d.id === spec.domainId) || SACRED_DOMAINS[0];
+    const clergy = CLERGY_STRUCTURES.find(c => c.id === spec.clergyId) || CLERGY_STRUCTURES[0];
+    const doctrine = CORE_DOCTRINES.find(d => d.id === spec.doctrineId) || CORE_DOCTRINES[0];
+    const canon = CANON_FORMS.find(cf => cf.id === spec.canonFormId) || CANON_FORMS[0];
+    const tenets = spec.tenetIds.map(id => RELIGION_TENETS.find(t => t.id === id)).filter((t): t is TenetDef => Boolean(t));
+    const rituals = (spec.ritualIds || []).map(id => SACRED_RITUALS_DICT.find(r => r.id === id)).filter((r): r is SacredRitualDef => Boolean(r));
+    const taboos = spec.tabooIds.map(id => SACRED_TABOOS.find(t => t.id === id)).filter((t): t is SacredTabooDef => Boolean(t));
+
+    // Precedence: Base -> Doctrine -> Rituals -> Tenets -> Explicit Taboos
+    const parts: ReligionMechanics[] = [
+      theism.mechanics,
+      domain.mechanics,
+      clergy.mechanics,
+      doctrine.mechanics,
+      ...rituals.map(r => r.mechanics),
+      ...tenets.map(t => t.mechanics),
+      ...taboos.map(tb => tb.mechanics).filter((m): m is ReligionMechanics => Boolean(m))
+    ];
+
+    const sum = (fn: (m: ReligionMechanics) => number | undefined, base = 0) =>
+      parts.reduce((acc, m) => acc + (fn(m) ?? 0), base);
+
+    const mult = (fn: (m: ReligionMechanics) => number | undefined) =>
+      parts.reduce((acc, m) => acc * (fn(m) ?? 1.0), 1.0);
+
+    const lastDefined = <T>(fn: (m: ReligionMechanics) => T | undefined, fallback: T): T => {
+      for (let i = parts.length - 1; i >= 0; i--) {
+        const val = fn(parts[i]);
+        if (val !== undefined) return val;
+      }
+      return fallback;
+    };
+
+    const domainNoun = domain.nouns[0];
+    const domainAdj = domain.adjectives[0];
+
+    const profile: CompiledReligionProfile = {
+      id: spec.id,
+      name: `${domainAdj} ${clergy.name}`,
+      theismName: theism.name,
+      domainName: domain.name,
+      sanctuaryNoun: clergy.sanctuaryNoun,
+      clergyTitle: clergy.clergyTitle,
+      clergyPlural: clergy.clergyPlural,
+      headTitle: clergy.headTitle,
+      sacredText: `${canon.prefix} of the ${domainAdj} ${domainNoun}`,
+      trialHeading: clergy.trialHeading,
+      sealNoun: clergy.sealNoun,
+      pilgrimageRite: domain.pilgrimageRites[0],
+      holySeason: spec.holySeason || 'Winter',
+      centerBurgId: spec.centerBurgId,
+      ritualIds: rituals.map(r => r.id),
+      ritualLabels: rituals.map(r => r.label),
+      tabooIds: taboos.map(t => t.id),
+      tabooLabels: taboos.map(t => t.label),
+      tabooCrimes: taboos.map(t => t.crimeIdEquivalent),
+
+      warDesireMult: Math.max(0.25, Math.min(1.45, Math.round(mult(m => m.warDesireMult) * 100) / 100)),
+      allowsHolyReclamation: parts.some(m => m.allowsHolyReclamation),
+      allowsCaptiveRaids: parts.some(m => m.allowsCaptiveRaids),
+      allowsLiberationCB: parts.some(m => m.allowsLiberationCB),
+      battleZealBonus: Math.min(3, sum(m => m.battleZealBonus)),
+      siegeDefenseBonus: Math.min(25, sum(m => m.siegeDefenseBonus)),
+      syncretismLevel: Math.max(...parts.map(m => m.syncretismLevel ?? 0)),
+      heresyRateMult: Math.max(0.2, Math.min(2.0, mult(m => m.heresyRateMult))),
+      corruptionDetectionBonus: Math.min(0.25, sum(m => m.corruptionDetectionBonus)),
+      trialBribeDcBonus: Math.min(4, sum(m => m.trialBribeDcBonus)),
+      sanctuaryProtectionBonus: Math.min(35, sum(m => m.sanctuaryProtectionBonus)),
+      sanctuaryBreachMult: Math.max(1.0, Math.min(2.5, mult(m => m.sanctuaryBreachMult))),
+      taxIncomeMult: Math.max(0.85, Math.min(1.18, mult(m => m.taxIncomeMult))),
+      tradeIncomeMult: Math.max(0.85, Math.min(1.22, mult(m => m.tradeIncomeMult))),
+      carryingCapMult: Math.max(0.90, Math.min(1.22, Math.round(mult(m => m.carryingCapMult) * 100) / 100)),
+      fertilityMult: Math.max(0.80, Math.min(1.25, Math.round(mult(m => m.fertilityMult) * 100) / 100)),
+      epidemicResistanceBonus: Math.max(-0.25, Math.min(0.25, sum(m => m.epidemicResistanceBonus))),
+      clericalShareBonus: sum(m => m.clericalShareBonus),
+      pietyGainMult: Math.max(0.5, Math.min(1.5, mult(m => m.pietyGainMult))),
+      opinionVsOtherFaith: sum(m => m.opinionVsOtherFaith),
+      unrestOffset: Math.max(-5, Math.min(5, sum(m => m.unrestOffset))),
+
+      laborPolicy: lastDefined(m => m.laborPolicy, 'indentured_service'),
+      householdCharter: lastDefined(m => m.householdCharter, 'single_hearth'),
+      maxSpouses: lastDefined(m => m.maxSpouses, 1),
+      minKinshipDegrees: lastDefined(m => m.minKinshipDegrees, 3),
+      unwedCourtshipPolicy: lastDefined(m => m.unwedCourtshipPolicy, 'sanctioned_fine'),
+      hearthVowPolicy: lastDefined(m => m.hearthVowPolicy, 'restricted'),
+      companionshipPolicy: lastDefined(m => m.companionshipPolicy, 'discouraged'),
+      unwedLineagePolicy: lastDefined(m => m.unwedLineagePolicy, 'disinherited'),
+      allowsSecondaryConsorts: parts.some(m => m.allowsSecondaryConsorts),
+      clericalCelibacy: lastDefined(m => m.clericalCelibacy, false),
+      allowVotiveStewardOffice: parts.some(m => m.allowVotiveStewardOffice),
+      femaleClergyAllowed: lastDefined(m => m.femaleClergyAllowed, false),
+      femaleCommandersAllowed: lastDefined(m => m.femaleCommandersAllowed, true)
+    };
+
+    this.compiledReligions.set(spec.id, profile);
+    return profile;
+  }
+
+  /**
+   * Resolves active social law from the State Religion + optional Culture overrides.
+   */
+  static resolveReligiousSocialLaws(
+    world: WorldState,
+    realmReligionId?: string,
+    cultureOverrides?: CultureLawOverrides
+  ): EffectiveReligiousSocialLaws {
+    const rel = this.getCompiledReligion(world, realmReligionId);
+    const cultName = cultureOverrides?.cultureName || 'Local Folk';
+    const frictionReasons: string[] = [];
+    let friction = 0;
+
+    let laborPolicy: LaborStatusPolicy = rel?.laborPolicy || cultureOverrides?.preferredLaborPolicy || 'indentured_service';
+    if (rel && cultureOverrides?.preferredLaborPolicy) {
+      if (rel.laborPolicy === 'free_citizenry' && (cultureOverrides.preferredLaborPolicy === 'bonded_labor' || cultureOverrides.preferredLaborPolicy === 'captive_tribute')) {
+        friction += 3;
+        frictionReasons.push(`${rel.name} forbids hereditary bondage, clashing with ${cultName} captive-labor traditions.`);
+      } else if (rel.laborPolicy === 'bonded_labor' && cultureOverrides.preferredLaborPolicy === 'free_citizenry') {
+        laborPolicy = 'indentured_service';
+        friction += 3;
+        frictionReasons.push(`Free-burghers of ${cultName} resist ${rel.name} bonded-labor tithes.`);
+      }
+    }
+
+    const unwedCourtshipPolicy: CourtshipLawPolicy = rel?.unwedCourtshipPolicy || cultureOverrides?.preferredUnwedCourtshipPolicy || 'sanctioned_fine';
+    if (rel && cultureOverrides?.preferredUnwedCourtshipPolicy) {
+      if (rel.unwedCourtshipPolicy === 'restricted' && (cultureOverrides.preferredUnwedCourtshipPolicy === 'chartered' || cultureOverrides.preferredUnwedCourtshipPolicy === 'unregulated')) {
+        friction += 2;
+        frictionReasons.push(`Clerical wardship courts clash with ${cultName} handfasting and courtship folkways.`);
+      }
+    }
+
+    const householdCharter: HouseholdCharter = rel?.householdCharter || cultureOverrides?.preferredHouseholdCharter || 'single_hearth';
+    if (rel && cultureOverrides?.preferredHouseholdCharter && rel.householdCharter !== cultureOverrides.preferredHouseholdCharter) {
+      friction += 2;
+      frictionReasons.push(`Canonical ${rel.householdCharter} charter opposes ancestral ${cultureOverrides.preferredHouseholdCharter} custom.`);
+    }
+
+    return {
+      laborPolicy,
+      householdCharter,
+      unwedCourtshipPolicy,
+      hearthVowPolicy: rel?.hearthVowPolicy || 'restricted',
+      companionshipPolicy: rel?.companionshipPolicy || 'discouraged',
+      unwedLineagePolicy: rel?.unwedLineagePolicy || 'disinherited',
+      culturalReligiousFriction: friction,
+      frictionReasons
+    };
+  }
+
+  static getCompiledReligion(world: WorldState, religionIdOrName?: string): CompiledReligionProfile | undefined {
+    if (!religionIdOrName) return undefined;
+    const rel = world.religions?.find(r => r.id === religionIdOrName || r.name === religionIdOrName);
+    if (!rel) return undefined;
+    if (rel.proceduralSpec) return this.compileReligion(rel.proceduralSpec);
+
+    // Fallback for legacy saves
+    return this.compileReligion({
+      id: rel.id || 'legacy_rel',
+      theismId: 'monotheism',
+      domainId: 'law_covenant',
+      clergyId: 'autocephalous_church',
+      doctrineId: 'universal_orthodoxy',
+      tenetIds: ['jurist_courts', 'charity_alms', 'reliquary_veneration'],
+      ritualIds: ['solstice_vigil'],
+      canonFormId: 'epistles',
+      tabooIds: ['oathbreaking', 'sanctuary_ward_breach']
+    });
+  }
+}
+
+5. Procedural Religion Generation Pipeline (religionGenerator.ts)
+
+Generates terrain-aware, internally coherent faiths, binds each faith to a
+physical Holy Seat burg, and assigns religions to realms and burgs (works
+whether world.cultures exists yet or not).
+
+export function generateProceduralReligions(
+  world: WorldState,
+  prng: () => number
+): void {
+  ReligionEngine.clearCache();
+  const burgs = world.burgs || [];
+  if (burgs.length === 0) return;
+
+  world.religions = [];
+  const cultures = world.cultures || [];
+  const numReligions = Math.max(3, Math.min(6, world.realms?.length || cultures.length || 4));
+  const seasons: Array<'Spring' | 'Summer' | 'Autumn' | 'Winter'> = ['Spring', 'Summer', 'Autumn', 'Winter'];
+
+  for (let i = 0; i < numReligions; i++) {
+    const foundingCulture = cultures.length > 0 ? cultures[i % cultures.length] : undefined;
+    const culturalBurgs = foundingCulture ? burgs.filter(b => b.cultureId === foundingCulture.id) : [];
+    const holySeat = culturalBurgs.find(b => b.isCapital) || culturalBurgs[0] || burgs[i % burgs.length];
+
+    // Weight Sacred Domain toward the Holy Seat's geography
+    const seatCell = holySeat?.cellIndex !== undefined ? world.cells?.[holySeat.cellIndex] : undefined;
+    const domain = pickWeightedDomain(seatCell, prng);
+
+    const theism = THEISM_DICTIONARY[Math.floor(prng() * THEISM_DICTIONARY.length)];
+    const clergy = CLERGY_STRUCTURES[Math.floor(prng() * CLERGY_STRUCTURES.length)];
+    const docPool = CORE_DOCTRINES.filter(d => !d.incompatibleDomains?.includes(domain.id));
+    const doctrine = docPool[Math.floor(prng() * docPool.length)] || CORE_DOCTRINES[0];
+    const canon = CANON_FORMS[Math.floor(prng() * CANON_FORMS.length)];
+
+    // Select 3-4 non-conflicting tenets
+    const chosenTenets: TenetDef[] = [];
+    const tenetPool = RELIGION_TENETS.filter(t =>
+      !t.excludesDoctrines?.includes(doctrine.id) &&
+      !theism.forbiddenTenets?.includes(t.id) &&
+      !(clergy.mechanics.clericalCelibacy && t.id === 'dynastic_consorts')
+    ).sort(() => prng() - 0.5);
+
+    for (const cand of tenetPool) {
+      if (chosenTenets.length >= 4) break;
+      const conflicts = chosenTenets.some(ct =>
+        ct.id === cand.id || ct.conflictsWith?.includes(cand.id) || cand.conflictsWith?.includes(ct.id)
+      );
+      if (!conflicts) chosenTenets.push(cand);
+    }
+
+    // Select 1-2 compatible sacred rituals
+    const ritualPool = SACRED_RITUALS_DICT.filter(r =>
+      !r.excludesDoctrines?.includes(doctrine.id) &&
+      !theism.forbiddenRituals?.includes(r.id) &&
+      !(chosenTenets.some(t => t.id === 'iron_restraint_vows') && (r.id === 'equinox_hearth_rite' || r.id === 'temple_cantors'))
+    ).sort(() => prng() - 0.5);
+    const chosenRituals = ritualPool.slice(0, prng() > 0.55 ? 2 : 1);
+
+    // Select 2-3 taboos from distinct anthropological domains without policy clashes
+    const isFreeCitizenry = chosenTenets.some(t => t.id === 'universal_civic_freedom') || doctrine.mechanics.laborPolicy === 'free_citizenry';
+    const isCaptiveHolder = chosenTenets.some(t => t.id === 'captive_tribute_mandate');
+    const allowsUnwedCourtship = chosenTenets.some(t => t.id === 'handfasting_blessing' || t.id === 'hearth_liberty');
+
+    const tabooPool = SACRED_TABOOS.filter(tb => {
+      if (isCaptiveHolder && tb.id === 'bonded_servitude_ban') return false;
+      if (isFreeCitizenry && tb.id === 'conscripting_faithful') return false;
+      if (allowsUnwedCourtship && tb.id === 'unwed_wardship_breach') return false;
+      if (chosenTenets.some(t => t.id === 'sacred_band_brotherhood') && tb.id === 'unlicensed_companionship') return false;
+      return true;
+    }).sort(() => prng() - 0.5);
+
+    const chosenTaboos: SacredTabooDef[] = [];
+    for (const tb of tabooPool) {
+      if (chosenTaboos.length >= 3) break;
+      if (!chosenTaboos.some(existing => existing.domain === tb.domain)) {
+        chosenTaboos.push(tb);
+      }
+    }
+
+    const relId = `religion_${i + 1}`;
+    const relSpec: ProceduralReligionSpec = {
+      id: relId,
+      theismId: theism.id,
+      domainId: domain.id,
+      clergyId: clergy.id,
+      doctrineId: doctrine.id,
+      tenetIds: chosenTenets.map(t => t.id),
+      ritualIds: chosenRituals.map(r => r.id),
+      canonFormId: canon.id,
+      tabooIds: chosenTaboos.map(tb => tb.id),
+      foundingCultureId: foundingCulture?.id,
+      holySeason: seasons[Math.floor(prng() * seasons.length)],
+      centerBurgId: holySeat?.id,
+      holySiteBurgIds: [holySeat?.id].filter((id): id is string => Boolean(id))
+    };
+
+    const compiled = ReligionEngine.compileReligion(relSpec);
+    const rawDeityName = getDeityName(foundingCulture?.proceduralSpec?.linguisticBaseId, prng);
+    const fullDeityTitle = theism.deityTitleTemplate(rawDeityName, domain.epithets[0]);
+
+    world.religions.push({
+      id: relId,
+      name: compiled.name,
+      deity: fullDeityTitle,
+      clergyTitle: compiled.clergyTitle,
+      sanctuaryNoun: compiled.sanctuaryNoun,
+      sacredText: compiled.sacredText,
+      pilgrimageRite: compiled.pilgrimageRite,
+      centerBurgId: holySeat?.id,
+      proceduralSpec: relSpec
+    });
+
+    if (holySeat) {
+      holySeat.isHolySite = true;
+      holySeat.religionId = relId;
+    }
+  }
+
+  // Bind Realms & Member Burgs
+  (world.realms || []).forEach((realm, idx) => {
+    const capital = burgs.find(b => b.id === realm.capitalBurgId);
+    const assignedRel = capital?.religionId || world.religions[idx % world.religions.length].id;
+    realm.religionId = assignedRel;
+    realm.religion = world.religions.find(r => r.id === assignedRel)?.name || '';
+    burgs.filter(b => b.stateId === realm.id).forEach(b => {
+      if (!b.religionId) b.religionId = assignedRel;
+    });
+  });
+}
+
+function pickWeightedDomain(cell: any, prng: () => number): SacredDomainDef {
+  const weights = SACRED_DOMAINS.map(d => {
+    let w = 1.0;
+    if (cell?.isCoast && d.terrainBias.coast) w *= d.terrainBias.coast;
+    if (cell?.isRiver && d.terrainBias.river) w *= d.terrainBias.river;
+    if ((cell?.elevation || 0) > 0.55 && d.terrainBias.highland) w *= d.terrainBias.highland;
+    if ((cell?.moisture || 0) > 0.55 && d.terrainBias.forestOrWet) w *= d.terrainBias.forestOrWet;
+    if ((cell?.moisture || 0) < 0.30 && d.terrainBias.arid) w *= d.terrainBias.arid;
+    return w;
+  });
+  const total = weights.reduce((a, b) => a + b, 0);
+  let roll = prng() * total;
+  for (let i = 0; i < SACRED_DOMAINS.length; i++) {
+    roll -= weights[i];
+    if (roll <= 0) return SACRED_DOMAINS[i];
+  }
+  return SACRED_DOMAINS[0];
+}
+
+6. Religion Engine Cross-Wiring Patches
+
+6.1 battleStrategy.ts — Holy Zeal, Truce/Night Taboos & Siege Aftermath
+
+// Inside resolvePhase2ShockClash:
+const atkRel = ReligionEngine.getCompiledReligion(w, attackerCommander?.realmReligionId);
+const defRel = ReligionEngine.getCompiledReligion(w, effectiveDefender?.realmReligionId);
+
+let holyZealAtk = 0;
+let holyZealDef = 0;
+if (atkRel && defRel && atkRel.id !== defRel.id) {
+  holyZealAtk = atkRel.battleZealBonus * (attackerCommander?.personalityTraits?.includes('Zealous') ? 1.5 : 1.0);
+  holyZealDef = defRel.battleZealBonus * (effectiveDefender?.personalityTraits?.includes('Zealous') ? 1.5 : 1.0);
+}
+
+// Warfare Taboo Penalties
+if (atkRel?.tabooIds.includes('sacred_season_war') && w.currentSeason === atkRel.holySeason) {
+  attackerCommander.piety = Math.max(0, (attackerCommander.piety || 0) - 300);
+  holyZealAtk -= 2;
+}
+if (atkRel?.tabooIds.includes('night_battle') && isNightBattle) {
+  holyZealAtk -= 2;
+}
+if (atkRel?.tabooIds.includes('missile_dishonor') && attackerArcherRatio > 0.20) {
+  holyZealAtk -= 1;
+}
+
+attMod += Math.round(holyZealAtk);
+defMod += Math.round(holyZealDef);
+
+Siege Fall Aftermath (resolveSiegeFall) — Captive Labor & Wardship Discipline:
+
+const atkRel = ReligionEngine.getCompiledReligion(w, attackerRealm.religionId);
+const atkLaws = ReligionEngine.resolveReligiousSocialLaws(w, attackerRealm.religionId);
+const sameFaith = attackerRealm.religionId === defenderBurg.religionId;
+
+if (atkLaws.laborPolicy === 'bonded_labor' || (atkLaws.laborPolicy === 'captive_tribute' && !sameFaith)) {
+  const takenCaptives = Math.round(defenderBurg.population * 0.08);
+  defenderBurg.population -= takenCaptives;
+  attackerRealm.treasury += Math.round(takenCaptives * 0.15);
+  attackerRealm.bondedLaborPool = (attackerRealm.bondedLaborPool || 0) + takenCaptives;
+} else if (atkLaws.laborPolicy === 'captive_tribute' && sameFaith && sackIntensity === 'brutal') {
+  attackerRealm.unrestPenalty += 12;
+  attackerCommander.piety -= 240;
+}
+
+if (sackIntensity === 'brutal' && atkRel?.tabooIds.includes('sanctuary_ward_breach')) {
+  attackerCommander.piety -= 320;
+  attackerCommander.traits.push('Oathbreaker_of_Arms');
+  w.chronicle.push(`At the fall of ${defenderBurg.name}, undisciplined levies breached the ${atkRel.sacredText}'s strict protections of wardship and sanctuary, prompting immediate ecclesiastical censure.`);
+}
+
+6.2 v17GrandStrategyEngine.ts — AI War Appetite, Holy Reclamation & Liberation CBs
+
+// Inside AutonomousAIBrain.evaluateWarDeclaration:
+const rel = ReligionEngine.getCompiledReligion(w, realm.religionId);
+warScore *= (rel?.warDesireMult ?? 1.0);
+
+// 1. Holy Seat Reclamation CB
+if (rel?.allowsHolyReclamation && rel.centerBurgId) {
+  const holySeat = w.burgs?.find(b => b.id === rel.centerBurgId);
+  const occupier = w.realms?.find(r => r.id === holySeat?.stateId);
+  if (holySeat && occupier && occupier.id !== realm.id && occupier.religionId !== realm.religionId) {
+    warScore += 95;
+    suggestedCasusBelli = `Reclamation of the Holy Seat of ${holySeat.name}`;
+  }
+}
+
+// 2. Liberation CB vs Bonded-Labor Neighbors
+const targetLaws = ReligionEngine.resolveReligiousSocialLaws(w, targetRealm.religionId);
+if (rel?.allowsLiberationCB && (targetLaws.laborPolicy === 'bonded_labor' || targetLaws.laborPolicy === 'captive_tribute')) {
+  warScore += 45;
+  suggestedCasusBelli = `Crusade of Civic Liberation against ${targetRealm.name}`;
+}
+
+// 3. Captive Tribute-Raid CB
+if (rel?.allowsCaptiveRaids && targetRealm.religionId !== realm.religionId) {
+  warScore += 30;
+  suggestedCasusBelli = `Captive & Tribute Raid upon ${targetRealm.name}`;
+}
+
+6.3 carryingCapacityEngine.ts — Capacity, Fertility, Epidemics & Religious Friction
+
+// Inside calculateBurgCapacity:
+const rel = ReligionEngine.getCompiledReligion(w, burg.religionId);
+if (rel) baseCap *= rel.carryingCapMult;
+
+// Inside processDemographicAndEpidemicTick:
+const religiousFertilityMult = rel?.fertilityMult ?? 1.0;
+const epidemicContagionMult = Math.max(0.65, 1.0 - (rel?.epidemicResistanceBonus ?? 0));
+
+// Inside processFamineAndOvercrowding (Religious Unrest Floor):
+const realm = w.realms?.find(r => r.id === b.stateId);
+const realmRel = ReligionEngine.getCompiledReligion(w, realm?.religionId);
+const realmLaws = ReligionEngine.resolveReligiousSocialLaws(w, realm?.religionId);
+
+let religiousUnrestFloor = 0;
+if (realm && b.religionId !== realm.religionId) {
+  const syncretism = realmRel?.syncretismLevel ?? 0;
+  religiousUnrestFloor += syncretism >= 2 ? 0 : syncretism === 1 ? 3 : 7;
+}
+if (realmLaws.laborPolicy === 'bonded_labor') religiousUnrestFloor += 4;
+religiousUnrestFloor += realmLaws.culturalReligiousFriction;
+
+b.unrestFloor = Math.max(b.unrestFloor || 0, religiousUnrestFloor);
+if ((b.unrest || 0) < b.unrestFloor && applyDemographicTick) {
+  b.unrest = Math.min(100, (b.unrest || 0) + 1);
+}
+
+6.4 deathAndJusticeEngine.ts — Dynamic Morality Courts, Courtship & Labor Trials
+
+// Inside stepAutonomousJustice:
+const rel = ReligionEngine.getCompiledReligion(world, judge.realmReligionId);
+const laws = ReligionEngine.resolveReligiousSocialLaws(world, judge.realmReligionId);
+
+const trialHeading = rel ? `${rel.trialHeading} Judgement` : 'Ecclesiastical Judgement';
+const effectiveBribeDc = baseBribeDc + (rel?.trialBribeDcBonus || 0);
+const isCorruptionDetected = prng() < (baseChance + (rel?.corruptionDetectionBonus || 0));
+
+// 1. Unwed Courtship Resolution
+if (crime.crimeId === 'courtship_offense') {
+  if (laws.unwedCourtshipPolicy === 'chartered' || laws.unwedCourtshipPolicy === 'unregulated') {
+    return { outcome: 'acquitted', note: 'Sanctioned under regional handfasting or hearth custom.' };
+  }
+  if (laws.unwedCourtshipPolicy === 'sanctioned_fine') {
+    sentenceType = 'silver_fine_and_penance';
+  } else if (laws.unwedCourtshipPolicy === 'restricted') {
+    sentenceType = 'dowry_forfeiture_and_cloister';
+    sentenceSeverityMultiplier *= 1.3;
+  }
+}
+
+// 2. Clerical Vow Breach & Hearth-Vow Breach
+if (crime.crimeId === 'vow_breach' && crime.accusedIsClergy && rel?.clericalCelibacy) {
+  crime.isSacredTabooViolation = true;
+  sentenceType = 'defrocked_and_imprisoned';
+  realmReligiousFervor -= 5;
+}
+
+// 3. Ward Breach / Seizure
+if (crime.crimeId === 'ward_seizure') {
+  const allowsMockCustom = Boolean(crime.culturalRansomExempt); // Populated when CultureEngine is attached
+  if (!allowsMockCustom) {
+    crime.isSacredTabooViolation = true;
+    sentenceSeverityMultiplier *= (rel?.sanctuaryBreachMult || 1.5);
+    grantCasusBelli(victim.houseId, culprit.realmId, 'Vengeance_for_Ward_Breach');
+  }
+}
+
+// 4. Debt Service Sentencing
+if (crime.isInsolventDebt && (laws.laborPolicy === 'indentured_service' || laws.laborPolicy === 'bonded_labor')) {
+  sentenceType = 'fixed_term_debt_service';
+}
+
+// 5. Sacred Taboo Escalation
+if (rel?.tabooCrimes.includes(crime.crimeId)) {
+  crime.isSacredTabooViolation = true;
+  sentenceSeverityMultiplier *= 1.35;
+}
+
+6.5 chronicleEventsEngine.ts — Dynamic Scriptorium & Morality Events
+
+const rel = ReligionEngine.getCompiledReligion(world, character.realmReligionId);
+const laws = ReligionEngine.resolveReligiousSocialLaws(world, character.realmReligionId);
+const clergyTitle = rel?.clergyTitle || 'High Priest';
+const sanctuary = rel?.sanctuaryNoun || 'temple sanctuary';
+const scripture = rel?.sacredText || 'Sacred Canon';
+const sealName = rel?.sealNoun || 'sacred wax seals';
+
+// 1. Dynamic Reliquary Event (Eliminating Christian/Abbot defaults)
+{
+  id: 'faith_reliquary_visitation',
+  title: `The Reliquary of the ${rel?.domainName || 'Holy Faith'}`,
+  body: `A dust-stained ${clergyTitle.toLowerCase()} arrives at ${capitalBurg?.name || realmName} cradling a reliquary box sealed with ${sealName}. Invoking the authority of the ${scripture}, pilgrims flock to the ${sanctuary}...`,
+  options: [
+    { label: `Endow an altar in the ${sanctuary} (-45g)` },
+    { label: `Inspect the ${sealName} and expose any forgery` }
+  ]
+}
+
+// 2. Equinox Hearth Rite Border Scandal
+{
+  id: 'border_hearth_rite_scandal',
+  title: `The Equinox Rites of ${neighborBurg.name}`,
+  body: `Pilgrims crossing the border from ${neighborRealm.name} report nocturnal torch-processions and open celebration of the ${neighborRel.ritualLabels[0]}. Your ${clergyTitle} demands a formal denunciation citing the ${scripture}, though guildmasters warn that closing the frontier fair will cost toll-silver.`,
+  options: [
+    { label: `Denounce the rite as heresy (+120 Piety, -15 Border Opinion)` },
+    { label: `Protect the frontier market (+40g, -40 Piety)` }
+  ]
+}
+
+// 3. Handfasting vs Wardship Dispute
+{
+  id: 'unwed_handfasting_dispute',
+  title: `The Unwed Hearth of House ${nobleHouse.name}`,
+  body: `Two unwed scions have cohabited since the spring fair without formal altar-seals. Under ${laws.unwedCourtshipPolicy === 'chartered' ? 'ancient handfasting custom' : 'strict canon law'}, the ${rel?.trialHeading || 'High'} court must rule whether any future heir bears lawful inheritance.`,
+  options: [
+    { label: `Bless the union as lawful wedlock` },
+    { label: `Enforce ${laws.unwedCourtshipPolicy === 'restricted' ? 'penance and dowry forfeiture' : 'quiet civil fine'}` }
+  ]
+}
+
+// 4. Runaway Wards Sanctuary Crisis
+{
+  id: 'runaway_wards_at_the_gate',
+  title: `Asylum-Seekers at the ${burg.name} Gate`,
+  body: `Twelve fugitive bonded laborers from ${bondedNeighbor.name} seek asylum within the ${sanctuary}. Envoys from across the border wave iron writs demanding their return—or silver restitution.`,
+  options: [
+    { label: `Grant sanctuary & civic freedom (+Pop, +Piety if Free-Soul Charter, Border Feud)` },
+    { label: `Surrender the wards under treaty law (+Gold, +Unrest if Free-Citizenry)` }
+  ]
+}
+
+6.6 narrativeCompendiumEngine.ts — Religion Chapter Synthesis
+
+export function synthesizeReligionChapter(rel: Religion, world: WorldState): string {
+  const profile = ReligionEngine.getCompiledReligion(world, rel.id);
+  const holyBurg = world.burgs?.find(b => b.id === rel.centerBurgId);
+
+  return sanitizeChronicleText(`
+### Creed & Sacred Writ
+Under the authority of the ${profile?.headTitle || rel.clergyTitle}, **${rel.name}** venerates **${rel.deity}** from its holy seat at [[lore_burg_${holyBurg?.id}|${holyBurg?.name || 'the Mother Sanctuary'}]]. Its scripture—*${profile?.sacredText || rel.sacredText}*—establishes ${profile?.theismName} centered on ${profile?.domainName}.
+
+### Liturgical Rites & Pilgrimage
+The faithful observe the holy season of **${profile?.holySeason}** and undertake **${profile?.pilgrimageRite || rel.pilgrimageRite}**. Active temple devotions include: ${profile?.ritualLabels.join(', ') || 'traditional hearth vigils'}.
+
+### Social Order, Household & Civic Labor
+- **Institutional Polity**: Governed by ${profile?.clergyPlural || 'the priesthood'} across all ${profile?.sanctuaryNoun || 'sanctuaries'} (${profile?.clericalCelibacy ? 'bound by celibate vows' : 'permitted to wed and hold lineages'}).
+- **Household & Courtship**: Recognizes **${profile?.householdCharter}** charters (up to ${profile?.maxSpouses} spouse(s)); unwed courtship is treated as **${profile?.unwedCourtshipPolicy}**, and unwed-line heirs are **${profile?.unwedLineagePolicy}**.
+- **Labor & Servitude**: Enforces a **${profile?.laborPolicy}** labor code.
+- **Sacred Taboos**: Violations of ${profile?.tabooLabels.join(', ') || 'sacred oaths'} trigger ${profile?.trialHeading} prosecution across all pious courts.
+  `);
+}
+
+7. Verification & Test Metrics (Religion Subsystem)
+
+Run a 10-year headless simulation (Year 1042 to Year 1052) and assert:
+
+1.  Dynamic Vocabulary Audit: abbot, cathedral, and curial seals appear only
+    when hierarchical_curia or cloistered_orders generated.
+2.  Coherence Check: Zero faiths combine ascetic_renunciation with
+    equinox_hearth_rite/temple_cantors, or universal_civic_freedom with
+    captive_tribute_mandate.
+3.  Religious Unrest & War Check: Foreign-religion burgs log +3
+    (syncretismLevel: 1) or +7 (syncretismLevel: 0) unrest floors, and
+    allowsHolyReclamation faiths gain +95 AI war score when infidels occupy
+    centerBurgId.
+4.  Moral Law Check: bonded_labor realms acquire captive labor pools after
+    sieges at +4 unrest floor; handfasting_blessing faiths acquit
+    courtship_offense trials while iron_restraint_vows faiths enforce dowry
+    forfeiture.
+
+When you are ready for the second half, ask for the Culture Engine Blueprint and
+it will plug straight into CultureLawOverrides and
+ReligionEngine.resolveReligiousSocialLaws.

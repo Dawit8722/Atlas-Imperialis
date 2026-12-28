@@ -1,3 +1,4 @@
+import { makeUniqueId } from '../utils/uniqueId';
 import {
   WorldState,
   Burg,
@@ -11,7 +12,9 @@ import {
   HistoricalEvent,
   BurgEconomicLedger,
 } from '../types/world';
-import { computeV17StatModifier, V17Stat } from './v17TraitDB';
+import { getV17Trait, V17Stat } from './v17TraitDB';
+import { counterUnit, nextDeterministicId, worldRand } from './proceduralDepthCore';
+import { shouldReportScopedEvent } from './eventScope';
 import {
   getGovernmentProfile,
   getRealmSovereignRank,
@@ -21,17 +24,43 @@ import {
   getHeirStyleForRealm,
   getSubordinateVassalStyle,
   isCharacterRoyalLineage,
+  isImmediateRoyalFamilyChild,
+  isRoyalSiblingOfMonarch,
   sanitizeNonRoyalTitle,
+  type RoyalLineageLookup,
 } from './fantasyTables';
-import { generateNobleArms, syncWorldBanners } from '../utils/heraldryBridge';
+import { buildUsedHeraldrySet, generateUniqueHouseHeraldry, syncWorldBanners } from '../utils/heraldryBridge';
 import {
   generateCultureAwareFirstName,
   generateCultureAwareHouseName,
+  generateHouseMotto,
   sanitizeHouseName,
 } from './namingEngine';
+import { recordRealmBudgetExtra } from './economyEngine';
+import { ReligionEngine } from './religion/religionEngine';
+import { CultureEngine } from './culture/cultureEngine';
+import {
+  computeBiomeClimateHabitability,
+  deriveGeographicMinesForBurg,
+  getBurgMiningSummary,
+} from './miningEngine';
+import { generateOrganicCharacterSecret } from './organicSecretsEngine';
+import {
+  computeSettlementEconomicProfile,
+  syncCountyDevelopmentFromBurgs,
+} from './settlementDevelopmentEngine';
+import { getPrestigeRank } from './characterStandingEngine';
 
 export function hasEqualMartialGenderLaw(realm?: Realm, world?: WorldState): boolean {
-  if (world?.realmLaws?.gender === 'Cognatic') return true;
+  const effectiveGenderLaw = realm?.realmLaws?.gender || world?.realmLaws?.gender;
+  if (effectiveGenderLaw === 'Cognatic') return true;
+  if (realm && world) {
+    const cult = CultureEngine.getCompiledCulture(world, realm.cultureId || realm.culture);
+    const rel = ReligionEngine.getCompiledReligion(world, realm.religionId || realm.religion);
+    if (cult?.femaleCommandersAllowed === true || rel?.femaleCommandersAllowed === true) {
+      return true;
+    }
+  }
   const gov = String(realm?.government || '');
   return /equal|egalitarian|matriarch|amazon|valkyr|cognatic/i.test(gov);
 }
@@ -69,10 +98,26 @@ export function ensureDynastyOnTitleGrant(
   }
 }
 
+function recordRealmBuildingOutlay(realm: Realm | undefined, cost: number): void {
+  if (!realm || cost <= 0) return;
+  if (realm.budget) {
+    realm.budget.pendingCycleTotals = realm.budget.pendingCycleTotals || {};
+    realm.budget.pendingCycleTotals.buildingSubsidies =
+      Math.round(((realm.budget.pendingCycleTotals.buildingSubsidies || 0) + cost) * 10) / 10;
+    if (realm.budget.lastReport) {
+      realm.budget.lastReport.buildingSubsidies =
+        Math.round(((realm.budget.lastReport.buildingSubsidies || 0) + cost) * 10) / 10;
+    }
+  }
+}
+
 let _idCounter = 0;
 function generateFeudalId(prefix: string): string {
   _idCounter = (_idCounter + 1) % 1000000;
-  return `${prefix}_${Date.now()}_${_idCounter}_${Math.random().toString(36).substring(2, 6)}`;
+  const suffix = Math.floor(counterUnit('feudal_id', prefix, _idCounter, 0, 's') * 1679616)
+    .toString(36)
+    .padStart(4, '0');
+  return `${prefix}_${_idCounter}_${suffix}`;
 }
 
 // ============================================================================
@@ -80,19 +125,28 @@ function generateFeudalId(prefix: string): string {
 // ============================================================================
 
 export function calculateDemesneLimit(character: Character): number {
-  const traits = Array.from(
-    new Set([
-      ...(character.v17Traits || []),
-      ...(character.personalityTraits || []),
-      ...(character.congenitalTraits || []),
-      ...(character.physicalHealthTraits || []),
-      ...(character.commanderTraits || []),
-      ...(character.lifestyleTraits || []),
-      ...(character.educationTrait ? [character.educationTrait] : []),
-      ...(character.statusTrait ? [character.statusTrait] : []),
-    ])
-  );
-  const traitBonus = computeV17StatModifier(traits, 'STEWARDSHIP');
+  let traitBonus = 0;
+  const seen = new Set<string>();
+  const addSingle = (t: string | undefined) => {
+    if (!t || seen.has(t)) return;
+    seen.add(t);
+    const mod = getV17Trait(t)?.stats?.STEWARDSHIP;
+    if (mod !== undefined) traitBonus += mod;
+  };
+  const addTraitList = (list?: string[]) => {
+    if (!list) return;
+    for (let i = 0; i < list.length; i++) {
+      addSingle(list[i]);
+    }
+  };
+  addTraitList(character.v17Traits);
+  addTraitList(character.personalityTraits);
+  addTraitList(character.congenitalTraits);
+  addTraitList(character.physicalHealthTraits);
+  addTraitList(character.commanderTraits);
+  addTraitList(character.lifestyleTraits);
+  addSingle(character.educationTrait);
+  addSingle(character.statusTrait);
   const rawStew = character.baseStewardship || 10;
   const effectiveStew = Math.max(0, Math.round(rawStew * (1 + traitBonus)));
 
@@ -174,7 +228,64 @@ export function computeCountyPopulation(county: County, world: WorldState): Popu
   return { urbanPop, ruralPop, totalPop: urbanPop + ruralPop };
 }
 
+function computeConcaveDomainPopulation(rawPop: number): number {
+  const pop = Math.max(0, rawPop);
+  if (pop <= 180000) return pop;
+  return 180000 + Math.sqrt((pop - 180000) * 180000) * 0.55;
+}
+
+export function getMenAtArmsRankCeiling(tier: Character['titleTier'] | undefined): number {
+  switch (tier) {
+    case 'Emperor':
+      return 9500;
+    case 'King':
+      return 6800;
+    case 'Duke':
+      return 2800;
+    case 'Count':
+      return 1100;
+    case 'Baron':
+    case 'Mayor':
+      return 450;
+    default:
+      return 220;
+  }
+}
+
+export function computeFiscalMenAtArmsCap(
+  realm: Realm | undefined,
+  character: Character | undefined,
+  world: WorldState
+): number {
+  const tier = character?.titleTier || (realm?.government === 'Empire' ? 'Emperor' : realm?.government === 'Kingdom' ? 'King' : realm?.government === 'Duchy' ? 'Duke' : 'Count');
+  const rankCeiling = getMenAtArmsRankCeiling(tier);
+  const rankFloor =
+    tier === 'Emperor' || tier === 'King' ? 320 :
+    tier === 'Duke' ? 150 :
+    tier === 'Count' ? 65 : 25;
+
+  const rep = realm?.budget?.lastReport;
+  const realmBurgsCount = realm ? (world.burgs || []).filter((b) => b.stateId === realm.id).length : 1;
+  const grossRev = rep
+    ? Math.max(
+        10,
+        (rep.domainTax || 0) +
+          (rep.vassalTax || 0) +
+          (rep.scutageAndAidsIncome || 0) +
+          (rep.customsTariffs || 0) +
+          (rep.mintingIncome || 0) +
+          (rep.tributeIncome || 0)
+      )
+    : Math.max(18, realmBurgsCount * 22);
+
+  // Sustainable professional force consumes at most ~42% of monthly Crown gross revenue at ~0.018g/man
+  const fiscalSustainable = Math.round((grossRev * 0.42) / 0.018);
+  return Math.max(rankFloor, Math.min(rankCeiling, fiscalSustainable));
+}
+
 export function computeRealmMilitaryBreakdown(realmId: string, world: WorldState): RealmMilitaryBreakdown {
+  const realm = (world.realms || []).find((r) => r.id === realmId);
+  const ruler = realm ? (world.characters || []).find((c) => c.id === realm.rulerId && c.isAlive !== false) : undefined;
   const realmBurgs = (world.burgs || []).filter((b) => b.stateId === realmId);
   const realmCounties = (world.counties || []).filter((c) => c.realmId === realmId);
 
@@ -203,10 +314,12 @@ export function computeRealmMilitaryBreakdown(realmId: string, world: WorldState
   const avgDev = realmCounties.length > 0 ? Math.round(devSum / realmCounties.length) : 35;
   const totalPop = Math.max(1, urbanPop + ruralPop);
 
-  // Population-driven mobilization (~1.3%-1.8% levies, ~0.85%-1.1% professional Men-at-Arms)
+  // Population-driven mobilization with concave Men-at-Arms ceiling so populous realms don't bloat to 49k+
   const devFactor = 0.78 + avgDev / 145;
   const levyCount = Math.round((urbanPop * 0.022 + ruralPop * 0.0115) * (0.80 + avgDev / 180));
-  const menAtArmsTotal = Math.max(320, Math.round(totalPop * 0.0095 * devFactor));
+  const rawPopMaA = Math.round(computeConcaveDomainPopulation(totalPop) * 0.0085 * devFactor);
+  const rankCap = getMenAtArmsRankCeiling(ruler?.titleTier || (realm?.government === 'Empire' ? 'Emperor' : realm?.government === 'Kingdom' ? 'King' : 'Duke'));
+  const menAtArmsTotal = Math.max(240, Math.min(rankCap, rawPopMaA));
 
   const heavyInfantry = Math.round(menAtArmsTotal * 0.30);
   const pikemen = Math.round(menAtArmsTotal * 0.24);
@@ -251,19 +364,41 @@ export interface FeudalStandingMetrics {
   overextensionPenalty: number;
 }
 
+function buildOccupiedBurgIds(world: WorldState): Set<string> {
+  const set = new Set<string>();
+  const holdings = world.holdings;
+  if (!holdings || holdings.length === 0) return set;
+  const burgStateById = new Map<string, string>();
+  for (const b of world.burgs || []) burgStateById.set(b.id, b.stateId);
+  for (let i = 0; i < holdings.length; i++) {
+    const h = holdings[i];
+    if (!h.occupiedByRealmId) continue;
+    const rawBurgId = h.id.startsWith('holding_') ? h.id.slice(8) : h.id;
+    const bState = burgStateById.get(rawBurgId);
+    if (bState !== undefined && h.occupiedByRealmId !== bState) {
+      set.add(rawBurgId);
+    }
+  }
+  return set;
+}
+
+const COMMONER_ROLES_SET = new Set([
+  'Yeoman Miller',
+  'Village Herbalist',
+  'Wandering Bard',
+  'Peasant Folk Hero',
+  'Village Bailiff',
+]);
+
 function computeDirectDemesneMilitary(
   character: Character,
   world: WorldState,
   heldBurgs: Burg[],
-  overextensionPenalty: number
+  overextensionPenalty: number,
+  occupiedBurgIds?: Set<string>,
+  popByBurgId?: Map<string, PopulationBreakdown>
 ): { demesneLevies: number; demesneIncome: number; heldTotalPop: number; avgHeldDev: number } {
-  const isCommoner = [
-    'Yeoman Miller',
-    'Village Herbalist',
-    'Wandering Bard',
-    'Peasant Folk Hero',
-    'Village Bailiff',
-  ].includes(character.role);
+  const isCommoner = COMMONER_ROLES_SET.has(character.role);
 
   if (isCommoner) {
     return {
@@ -280,13 +415,19 @@ function computeDirectDemesneMilitary(
   let devSum = 0;
 
   for (const b of heldBurgs) {
-    const isOccupied = (world.holdings || []).some(
-      (h) =>
-        (h.id === `holding_${b.id}` || h.id === b.id) &&
-        h.occupiedByRealmId &&
-        h.occupiedByRealmId !== b.stateId
-    );
-    const popStats = computeBurgTerritoryPopulation(b, world);
+    const isOccupied = occupiedBurgIds
+      ? occupiedBurgIds.has(b.id)
+      : (world.holdings || []).some(
+          (h) =>
+            (h.id === `holding_${b.id}` || h.id === b.id) &&
+            h.occupiedByRealmId &&
+            h.occupiedByRealmId !== b.stateId
+        );
+    let popStats = popByBurgId?.get(b.id);
+    if (!popStats) {
+      popStats = computeBurgTerritoryPopulation(b, world);
+      if (popByBurgId) popByBurgId.set(b.id, popStats);
+    }
     heldTotalPop += isOccupied ? 0 : popStats.totalPop;
     const dev = b.developmentLevel || 30;
     devSum += dev;
@@ -329,6 +470,11 @@ export function calculateCharacterFeudalStanding(
   sharedIndex?: {
     burgsByOwner?: Map<string, Burg[]>;
     childrenByLiege?: Map<string, Character[]>;
+    occupiedBurgIds?: Set<string>;
+    popByBurgId?: Map<string, PopulationBreakdown>;
+    precomputedDemesneLimit?: number;
+    directByCharId?: Map<string, { demesneLevies: number; demesneIncome: number; heldTotalPop: number; avgHeldDev: number }>;
+    vassalContribCache?: Map<string, { totalVassalForce: number; domainPop: number; taxes: number }>;
   }
 ): FeudalStandingMetrics {
   let burgsByOwner = sharedIndex?.burgsByOwner;
@@ -353,25 +499,33 @@ export function calculateCharacterFeudalStanding(
     }
   }
 
+  const occupiedBurgIds = sharedIndex?.occupiedBurgIds || buildOccupiedBurgIds(world);
+  const popByBurgId = sharedIndex?.popByBurgId;
+
   const heldBurgs = burgsByOwner.get(character.id) || [];
-  const demesneLimit = calculateDemesneLimit(character);
+  const demesneLimit = sharedIndex?.precomputedDemesneLimit ?? calculateDemesneLimit(character);
   const excess = Math.max(0, heldBurgs.length - demesneLimit);
   const overextensionPenalty = Math.min(0.9, excess * 0.2);
 
-  const isCommoner = [
-    'Yeoman Miller',
-    'Village Herbalist',
-    'Wandering Bard',
-    'Peasant Folk Hero',
-    'Village Bailiff',
-  ].includes(character.role);
+  const isCommoner = COMMONER_ROLES_SET.has(character.role);
 
-  const { demesneLevies, demesneIncome, heldTotalPop, avgHeldDev } = computeDirectDemesneMilitary(
-    character,
-    world,
-    heldBurgs,
-    overextensionPenalty
-  );
+  const directByCharId = sharedIndex?.directByCharId;
+  const vassalContribCache = sharedIndex?.vassalContribCache;
+
+  const directKey = character.id;
+  let directMetrics = directByCharId?.get(directKey);
+  if (!directMetrics) {
+    directMetrics = computeDirectDemesneMilitary(
+      character,
+      world,
+      heldBurgs,
+      overextensionPenalty,
+      occupiedBurgIds,
+      popByBurgId
+    );
+    if (directByCharId) directByCharId.set(directKey, directMetrics);
+  }
+  const { demesneLevies, demesneIncome, heldTotalPop, avgHeldDev } = directMetrics;
 
   const computeVassalContribution = (
     vassal: Character,
@@ -381,10 +535,25 @@ export function calculateCharacterFeudalStanding(
     if (visited.has(vassal.id) || depth > 4) {
       return { totalVassalForce: 0, domainPop: 0, taxes: 0 };
     }
+    if (depth === 0 && vassalContribCache) {
+      const cached = vassalContribCache.get(vassal.id);
+      if (cached) return cached;
+    }
     visited.add(vassal.id);
 
     const vHeld = burgsByOwner.get(vassal.id) || [];
-    const vDirect = computeDirectDemesneMilitary(vassal, world, vHeld, Math.min(0.9, vassal.overextensionPenalty || 0));
+    let vDirect = directByCharId?.get(vassal.id);
+    if (!vDirect) {
+      vDirect = computeDirectDemesneMilitary(
+        vassal,
+        world,
+        vHeld,
+        Math.min(0.9, vassal.overextensionPenalty || 0),
+        occupiedBurgIds,
+        popByBurgId
+      );
+      if (directByCharId) directByCharId.set(vassal.id, vDirect);
+    }
 
     let subLevies = 0;
     let subPop = 0;
@@ -401,12 +570,16 @@ export function calculateCharacterFeudalStanding(
       ? Math.round(totalDomainPop * 0.0021 * (0.72 + vDirect.avgHeldDev / 145) * vMartial)
       : 0;
 
-    let vTaxes = vHeld.length > 0 ? vDirect.demesneIncome : 2.5;
-    return {
+    const vTaxes = vHeld.length > 0 ? vDirect.demesneIncome : 2.5;
+    const res = {
       totalVassalForce: vDirect.demesneLevies + subLevies + vMaA,
       domainPop: totalDomainPop,
       taxes: vTaxes,
     };
+    if (depth === 0 && vassalContribCache) {
+      vassalContribCache.set(vassal.id, res);
+    }
+    return res;
   };
 
   const directVassals = childrenByLiege.get(character.id) || [];
@@ -432,7 +605,7 @@ export function calculateCharacterFeudalStanding(
     vassalDomainPop += contrib.domainPop;
   }
 
-  // 3. Professional Men-at-Arms strictly derived from controlled + vassal population & development
+  // 3. Professional Men-at-Arms strictly derived from concave controlled + vassal population, development & rank ceiling
   const domainPop = heldTotalPop + vassalDomainPop * 0.32;
   const martialBonus = Math.max(-0.15, ((character.baseMartial || 10) - 10) * 0.03);
   const devMult = 0.72 + (avgHeldDev || 35) / 145;
@@ -441,12 +614,14 @@ export function calculateCharacterFeudalStanding(
   if (isCommoner) {
     menAtArms = character.role === 'Peasant Folk Hero' ? 45 : character.role === 'Village Bailiff' ? 25 : 0;
   } else if (domainPop > 0) {
-    const popBasedMaA = Math.round(domainPop * 0.0095 * devMult * (1 + martialBonus) * (1 - overextensionPenalty));
+    const concavePop = computeConcaveDomainPopulation(domainPop);
+    const popBasedMaA = Math.round(concavePop * 0.0085 * devMult * (1 + martialBonus) * (1 - overextensionPenalty));
     const rankFloor =
-      character.titleTier === 'King' || character.titleTier === 'Emperor' ? 450 :
-      character.titleTier === 'Duke' ? 200 :
-      character.titleTier === 'Count' ? 85 : 35;
-    menAtArms = Math.max(rankFloor, popBasedMaA);
+      character.titleTier === 'King' || character.titleTier === 'Emperor' ? 350 :
+      character.titleTier === 'Duke' ? 160 :
+      character.titleTier === 'Count' ? 75 : 30;
+    const rankMax = getMenAtArmsRankCeiling(character.titleTier);
+    menAtArms = Math.min(rankMax, Math.max(rankFloor, popBasedMaA));
   } else {
     // Unlanded courtier / champion / marshal personal retinue
     const isMil = character.role === 'Marshal' || character.role === 'Court Champion' || character.role === 'Captain of the Guard';
@@ -468,7 +643,10 @@ export function calculateCharacterFeudalStanding(
 
   const totalExpenses = Math.round((maaUpkeep + courtSplendorCost + estateMaintenance) * 10) / 10;
   const monthlyNetIncome = Math.round((totalRevenue - totalExpenses) * 10) / 10;
-  const totalLevies = demesneLevies + vassalLevies + menAtArms;
+  const pRank = getPrestigeRank(character.prestige);
+  const adjustedDemesneLevies = Math.max(0, Math.round(demesneLevies * pRank.levySizeMult));
+  const adjustedVassalLevies = Math.max(0, Math.round(vassalLevies * pRank.levySizeMult));
+  const totalLevies = adjustedDemesneLevies + adjustedVassalLevies + menAtArms;
 
   const rankBasePower =
     character.titleTier === 'King' || character.titleTier === 'Emperor' ? 2400 :
@@ -477,7 +655,7 @@ export function calculateCharacterFeudalStanding(
     character.titleTier === 'Baron' || character.titleTier === 'Mayor' ? 150 :
     isCommoner ? 20 : 60;
 
-  const prestigeBonus = Math.round((character.prestige || 100) * 0.20);
+  const prestigeBonus = Math.round((character.prestige || 100) * 0.22 + pRank.tierIndex * 45);
   const charMartialBonus = (character.baseMartial || 10) * 15;
   const feudalPowerScore = Math.max(
     10,
@@ -486,8 +664,8 @@ export function calculateCharacterFeudalStanding(
 
   return {
     demesneHoldingsCount: heldBurgs.length,
-    demesneLevies,
-    vassalLevies,
+    demesneLevies: adjustedDemesneLevies,
+    vassalLevies: adjustedVassalLevies,
     menAtArms,
     totalLevies,
     demesneIncome,
@@ -539,19 +717,35 @@ export function recalculateFeudalDemesne(world: WorldState): void {
     }
   }
 
-  const sharedIndex = { burgsByOwner, childrenByLiege };
+  const occupiedBurgIds = buildOccupiedBurgIds(world);
+  const popByBurgId = new Map<string, PopulationBreakdown>();
+  const directByCharId = new Map<string, { demesneLevies: number; demesneIncome: number; heldTotalPop: number; avgHeldDev: number }>();
+  const vassalContribCache = new Map<string, { totalVassalForce: number; domainPop: number; taxes: number }>();
+  const sharedIndex: {
+    burgsByOwner: Map<string, Burg[]>;
+    childrenByLiege: Map<string, Character[]>;
+    occupiedBurgIds: Set<string>;
+    popByBurgId: Map<string, PopulationBreakdown>;
+    precomputedDemesneLimit?: number;
+    directByCharId: Map<string, { demesneLevies: number; demesneIncome: number; heldTotalPop: number; avgHeldDev: number }>;
+    vassalContribCache: Map<string, { totalVassalForce: number; domainPop: number; taxes: number }>;
+  } = { burgsByOwner, childrenByLiege, occupiedBurgIds, popByBurgId, directByCharId, vassalContribCache };
 
+  const livingChars: Character[] = [];
   for (const char of world.characters) {
     if (char.isAlive === false) continue;
+    livingChars.push(char);
     const personallyHeldBurgs = burgsByOwner.get(char.id) || [];
     const personallyHeld = personallyHeldBurgs.map((b) => b.id);
     char.heldHoldingIds = personallyHeld;
     char.demesneLimit = calculateDemesneLimit(char);
-
     const excess = Math.max(0, personallyHeld.length - char.demesneLimit);
     // Hard clamp penalty at 90% to prevent negative taxes/levies
     char.overextensionPenalty = Math.min(0.90, excess * 0.20);
+  }
 
+  for (const char of livingChars) {
+    sharedIndex.precomputedDemesneLimit = char.demesneLimit;
     const metrics = calculateCharacterFeudalStanding(char, world, sharedIndex);
     if (char.menAtArms === undefined) {
       char.menAtArms = metrics.menAtArms;
@@ -566,9 +760,9 @@ export function recalculateFeudalDemesne(world: WorldState): void {
       char.titleTier === 'Count' ? 85 :
       char.titleTier === 'Mayor' ? 65 :
       char.titleTier === 'Baron' ? 40 :
-      ['Yeoman Miller', 'Village Herbalist', 'Wandering Bard', 'Peasant Folk Hero', 'Village Bailiff'].includes(char.role) ? 12 : 30;
+      COMMONER_ROLES_SET.has(char.role) ? 12 : 30;
 
-    const demesneGoldBonus = char.heldHoldingIds.length * 15;
+    const demesneGoldBonus = (char.heldHoldingIds?.length || 0) * 15;
     const stewBonus = (char.baseStewardship || 10) * 4;
     
     // BUG FIX: Only initialize the treasury if it doesn't exist. 
@@ -844,11 +1038,10 @@ export function upgradeSettlementBuilding(
 
   // Deduct cost from Crown Fisc or vassal privy purse
   if (useCrownFisc && realm) {
-    realm.treasury = Math.round((availGold - cost) * 10) / 10;
-    if (realm.budget?.lastReport) {
-      realm.budget.lastReport.buildingSubsidies =
-        Math.round(((realm.budget.lastReport.buildingSubsidies || 0) + cost) * 10) / 10;
-    }
+    const nextT = Math.round((availGold - cost) * 10) / 10;
+    const actualPaid = Math.round((availGold - nextT) * 10) / 10;
+    realm.treasury = nextT;
+    if (actualPaid > 0) recordRealmBudgetExtra(realm, world, 'buildingSubsidies', actualPaid);
   } else if (owner) {
     owner.treasury = Math.round((availGold - cost) * 10) / 10;
   }
@@ -909,37 +1102,31 @@ export function developFiefInfrastructure(
   }
 
   if (useCrownFisc && realm) {
-    realm.treasury = Math.round((availGold - cost) * 10) / 10;
-    if (realm.budget?.lastReport) {
-      realm.budget.lastReport.buildingSubsidies =
-        Math.round(((realm.budget.lastReport.buildingSubsidies || 0) + cost) * 10) / 10;
-    }
+    const nextT = Math.round((availGold - cost) * 10) / 10;
+    const actualPaid = Math.round((availGold - nextT) * 10) / 10;
+    realm.treasury = nextT;
+    if (actualPaid > 0) recordRealmBudgetExtra(realm, world, 'buildingSubsidies', actualPaid);
   } else if (owner) {
     owner.treasury = Math.round((availGold - cost) * 10) / 10;
   }
 
   const curDev = burg.developmentLevel || 30;
-  const newDev = Math.min(100, curDev + 4);
+  const profileBefore = computeSettlementEconomicProfile(burg);
+  const devGain = curDev >= profileBefore.devSoftCap ? 2 : 3.5;
+  const newDev = Math.min(100, Math.round((curDev + devGain) * 10) / 10);
   burg.developmentLevel = newDev;
   const pop = burg.population < 50 ? burg.population * 1000 : (burg.population || 2500);
   burg.population = Math.round(pop * 1.008);
   burg.carryingCapacity = (burg.carryingCapacity || Math.round(pop * 1.3)) + 800;
 
-  // Accurately calculate true arithmetic mean development across all burgs in county
-  const county = world.counties.find((c) => c.id === burg.countyId);
-  if (county) {
-    const countyBurgs = world.burgs.filter((b) => b.countyId === county.id);
-    if (countyBurgs.length > 0) {
-      const totalDev = countyBurgs.reduce((acc, b) => acc + (b.developmentLevel || 30), 0);
-      county.development = Math.round(totalDev / countyBurgs.length);
-    } else {
-      county.development = newDev;
-    }
+  if (burg.countyId) {
+    syncCountyDevelopmentFromBurgs(world, burg.countyId);
   }
+  burg.economicLedger = calculateBurgEconomicLedger(burg, world);
 
   return {
     success: true,
-    message: `CIVIC EXPANSION: Roads paved and irrigation dug in ${burg.name}! Development elevated to ${newDev} (+4).`,
+    message: `CIVIC EXPANSION: Roads paved and irrigation dug in ${burg.name}! Development elevated to ${newDev} (+${devGain}).`,
     cost,
     newDev,
   };
@@ -1075,11 +1262,10 @@ export function issueSettlementCharter(params: SettlementCharterParams): {
   }
 
   if (realm.treasury !== undefined) {
-    realm.treasury = Math.round((crownGold - charterCost) * 10) / 10;
-    if (realm.budget?.lastReport) {
-      realm.budget.lastReport.buildingSubsidies =
-        Math.round(((realm.budget.lastReport.buildingSubsidies || 0) + charterCost) * 10) / 10;
-    }
+    const nextT = Math.round((crownGold - charterCost) * 10) / 10;
+    const actualPaid = Math.round((crownGold - nextT) * 10) / 10;
+    realm.treasury = nextT;
+    if (actualPaid > 0) recordRealmBudgetExtra(realm, world, 'buildingSubsidies', actualPaid);
   } else {
     founder.treasury = Math.round(((founder.treasury || 0) - charterCost) * 10) / 10;
   }
@@ -1121,10 +1307,13 @@ export function issueSettlementCharter(params: SettlementCharterParams): {
       name,
       `charter_${realm.id}_${uniqueSuffix}`
     );
+    const realmFirstNames = (world.characters || [])
+      .filter((c) => c.realmId === realm.id)
+      .map((c) => c.name);
     const charterFirst = generateCultureAwareFirstName(
       realm.culture,
       'Male',
-      undefined,
+      realmFirstNames,
       `charter_${realm.id}_${charterHouse}_${uniqueSuffix}`
     );
 
@@ -1132,7 +1321,7 @@ export function issueSettlementCharter(params: SettlementCharterParams): {
       id: `char_${uniqueSuffix}`,
       name: `${charterFirst} of House ${charterHouse}`,
       houseName: charterHouse,
-      houseMotto: 'By Charter & Blade',
+      houseMotto: generateHouseMotto(realm.culture, `charter_${realm.id}_${charterHouse}_${uniqueSuffix}`),
       title:
         role === subStyle.role
           ? subStyle.title
@@ -1169,19 +1358,29 @@ export function issueSettlementCharter(params: SettlementCharterParams): {
       ambition: 'Expand the settlement into a thriving provincial trade center.',
       tragicFlaw: 'Overcautious patience',
       darkSecret:
-        Math.random() < 0.16
-          ? [
-              'Forged an ancient charter granting exemption from royal bridge tolls',
-              'Secretly financed rival smugglers along the estuary',
-              'Skimmed silver marks from the town masonry fund',
-            ][Math.floor(Math.random() * 3)]
+        worldRand(world, 'feudal_charter', burgId, 'secret_roll') < 0.18
+          ? generateOrganicCharacterSecret({
+              role: tier === 'Mayor' ? 'Lord Mayor' : 'Vassal Baron',
+              traits: ['Diligent', 'Patient', 'Just'],
+              realmName: realm.name,
+              burgName: name,
+              localGood: cell.isCoast ? 'salt' : cell.elevation > 0.6 ? 'iron' : 'grain',
+              prngNext: (() => {
+                let sIdx = 0;
+                return () => worldRand(world, 'feudal_charter', burgId, `sec:${sIdx++}`);
+              })(),
+            })
           : 'None',
       sacredOath: 'To safeguard the chartered realm',
       knownSecrets: [],
       hooksHeld: [],
       hooksOnMe: [],
       opinions: { [founder.id]: 65 },
-      coatOfArms: generateNobleArms(`house_${realm.id}_${charterHouse}_${uniqueSuffix}`, { isLanded: tier !== 'Mayor' }),
+      coatOfArms: generateUniqueHouseHeraldry(
+        `house_${realm.id}_${charterHouse}_${uniqueSuffix}`,
+        buildUsedHeraldrySet(world),
+        { isLanded: tier !== 'Mayor' }
+      ),
       isNobleHouse: true,
       hasPersonalBanner: tier !== 'Mayor',
       heldHoldingIds: [burgId],
@@ -1193,11 +1392,28 @@ export function issueSettlementCharter(params: SettlementCharterParams): {
     ownerId = newVassal.id;
   }
 
-  const exports = cell.isCoast ? ['Salt', 'Silk', 'Fish'] : cell.elevation > 0.6 ? ['Iron', 'Stone', 'Silver'] : ['Grain', 'Livestock', 'Wool'];
+  const exports = cell.isCoast ? ['Salt', 'Dried Fish', 'Timber'] : cell.elevation > 0.6 ? ['Iron', 'Stone', 'Silver'] : ['Grain', 'Livestock', 'Wool'];
   const imports = ['Salt', 'Iron', 'Wine', 'Timber'].filter((x) => !exports.includes(x)).slice(0, 3);
 
-// Standardized to full integer citizen counts
-  const initialPop = settlementType === 'Farming Village' ? 4800 : settlementType === 'Border Fortress' ? 3800 : 10500;
+  const habitability = computeBiomeClimateHabitability(cell, cellIndex);
+  const rawPop = settlementType === 'Farming Village' ? 4800 : settlementType === 'Border Fortress' ? 3800 : 10500;
+  const siteType: Burg['settlementSite'] = cell.isCoast ? 'Estuary Harbor' : cell.elevation > 0.6 ? 'Mountain Pass' : 'Fertile Basin';
+  const foundedMines = deriveGeographicMinesForBurg(
+    { id: burgId, name, type: settlementType, isCapital: false, exports, settlementSite: siteType },
+    cell,
+    (() => {
+      let mIdx = 0;
+      return () => worldRand(world, 'feudal_charter', burgId, `mine:${mIdx++}`);
+    })()
+  );
+  const mergedExports = Array.from(
+    new Set([...foundedMines.map((m) => m.commodity), ...exports])
+  ).slice(0, 4);
+  const mineSummaryInit = getBurgMiningSummary({ mines: foundedMines } as Burg);
+  const initialPop = Math.max(
+    900,
+    Math.round(rawPop * habitability.popMultiplier * mineSummaryInit.carryingCapMult)
+  );
   const initialGarrison = settlementType === 'Border Fortress' ? 750 : settlementType === 'Capital Citadel' ? 1000 : 350;
 
   const newBurg: Burg = {
@@ -1211,17 +1427,20 @@ export function issueSettlementCharter(params: SettlementCharterParams): {
     isCapital: false,
     type: settlementType,
     tier: settlementType === 'Farming Village' ? 'village' : settlementType === 'Border Fortress' ? 'citadel' : 'town',
-    tradeGood: exports[0] || 'Grain',
+    tradeGood: mergedExports[0] || 'Grain',
     culture: realm.culture,
     lore: `Chartered in Anno ${world.currentYear} by ${founder.name} to cultivate regional dominion.`,
-    settlementSite: cell.isCoast ? 'Estuary Harbor' : cell.elevation > 0.6 ? 'Mountain Pass' : 'Fertile Basin',
+    settlementSite: siteType,
     ownerId,
     rulerTitle: delegateToVassal && newVassal ? newVassal.title : founder.title,
     cellIndex,
     developmentLevel: 28,
     buildings: ['slot_keep_1', 'slot_walls_1'],
-    exports,
+    exports: mergedExports,
     imports,
+    mines: foundedMines.length > 0 ? foundedMines : undefined,
+    mineRoyaltyBonus: mineSummaryInit.monthlyTaxBonus,
+    mineDevBonusYr: mineSummaryInit.devGrowthBonusYr,
     importFulfillment: 85,
     garrisonCount: initialGarrison,
     garrisonMax: Math.round(initialGarrison * 1.35),
@@ -1261,7 +1480,7 @@ export function issueSettlementCharter(params: SettlementCharterParams): {
     primaryActorId: founder.id,
     secondaryActorId: delegateToVassal && newVassal ? newVassal.id : undefined,
   };
-  world.history.unshift(chronicle);
+  world.history.push(chronicle);
   world.burgRevision = (world.burgRevision || 0) + 1;
 
   recalculateFeudalDemesne(world);
@@ -1291,61 +1510,84 @@ export interface DevelopmentSlotState {
   iconName: string;
 }
 
-export function calculateBurgEconomicLedger(burg: Burg, world: WorldState): BurgEconomicLedger {
-  const dev = burg.developmentLevel || 15;
-  
-  // FIX: Normalize population so 20,000 becomes 20.0k
-  const popK = (burg.population || 2500) / 1000;
+export function calculateBurgEconomicLedger(
+  burg: Burg,
+  world: WorldState,
+  opts?: {
+    realm?: Realm;
+    isOccupied?: boolean;
+    econProfile?: ReturnType<typeof computeSettlementEconomicProfile>;
+  }
+): BurgEconomicLedger {
+  const profile = opts?.econProfile || computeSettlementEconomicProfile(burg);
+  const maint = profile.maintenance;
+  const dev = profile.developmentLevel;
 
-  const buildingsCount = burg.buildings?.length || 2;
+  // Normalize population so 20,000 becomes 20.0k
+  const popRaw = burg.population < 50 ? Math.round(burg.population * 1000) : (burg.population || 2500);
+  const popK = popRaw / 1000;
   const area = burg.areaKm2 || 120;
 
-  // Base tax: land revenue, poll taxes, agrarian yields
-  const landModifier = Math.min(2.5, Math.max(0.6, area / 150));
-  const baseTax = Math.round((popK * 2.2 + dev * 0.75 + buildingsCount * 1.8) * landModifier * 10) / 10;
+  const realm = opts?.realm ?? world.realms?.find((r) => r.id === burg.stateId);
+  const rel = ReligionEngine.getCompiledReligion(world, realm?.religionId || realm?.religion);
+  const cult = CultureEngine.getCompiledCulture(world, burg.cultureId || burg.culture || realm?.cultureId || realm?.culture);
+  const taxMult = (rel?.taxIncomeMult ?? 1.0) * (cult?.taxIncomeMult ?? 1.0);
+  const tradeMult = (rel?.tradeIncomeMult ?? 1.0) * (cult?.tradeIncomeMult ?? 1.0);
 
-  // Trade tolls: road/sea commerce, customs gates, harbor dues
+  // Base tax: land revenue, poll taxes, civic charters, bespoke slot tax yields & mineral royalties
+  const landModifier = Math.min(2.35, Math.max(0.65, area / 150));
+  const mineRoyalty = getBurgMiningSummary(burg).monthlyTaxBonus;
+  const coreTaxBase = (popK * 2.1 + dev * 0.72) * landModifier * profile.taxEfficiencyMult;
+  const bespokeTaxPart = maint.taxBonus * 0.95 * profile.devastationMult;
+  const baseTax = Math.round((coreTaxBase + bespokeTaxPart + mineRoyalty) * taxMult * 10) / 10;
+
+  // Trade tolls: road/sea commerce, bourses, harbors, customs houses & commercial development
   const connectivity = burg.tradeConnectivity || (burg.tier === 'port' || burg.type.includes('Port') ? 1.4 : 1.0);
   const routeCount = burg.connectedRouteCount || 1;
-  const tradeTolls = Math.round((routeCount * 4.2 + dev * 0.65) * connectivity * 10) / 10;
+  const tradeTolls =
+    Math.round((routeCount * 4.0 + dev * 0.62) * connectivity * profile.tradeVolumeMult * tradeMult * 10) / 10;
 
-  const isOccupied = (world.holdings || []).some(
-    (h) =>
-      (h.id === `holding_${burg.id}` || h.id === burg.id) &&
-      h.occupiedByRealmId &&
-      h.occupiedByRealmId !== burg.stateId
-  );
+  const isOccupied =
+    opts?.isOccupied !== undefined
+      ? opts.isOccupied
+      : (world.holdings || []).some(
+          (h) =>
+            (h.id === `holding_${burg.id}` || h.id === burg.id) &&
+            h.occupiedByRealmId &&
+            h.occupiedByRealmId !== burg.stateId
+        );
 
   // Total municipal gross revenue (occupied burgs lose 75% civic output & owe 0 tithe/levies to liege)
   const rawRevenue = Math.round((baseTax + tradeTolls) * 10) / 10;
   const totalRevenue = isOccupied ? Math.round(rawRevenue * 0.25 * 10) / 10 : rawRevenue;
 
-  // Feudal tithe owed to lord/liege (typically 24% to 30% depending on autonomy; 0 when occupied)
-  const titheRate = isOccupied ? 0 : 0.28;
+  // Feudal tithe owed to lord/liege (typically 24% to 28%; 0 when occupied)
+  const titheRate = isOccupied ? 0 : 0.27;
   const titheToLiege = Math.round(totalRevenue * titheRate * 10) / 10;
 
-  // Garrison & town watch upkeep (salaries, rations, gate armaments)
-  const garrisonCount = burg.garrisonCount || Math.round(burg.population || 2500) * 0.035;
-  const garrisonUpkeep = burg.garrisonUpkeepGold ?? (Math.round(garrisonCount * 0.005 * 10) / 10);
+  // Garrison & town watch upkeep (includes bespoke fortification/barracks garrison bonuses)
+  const baseGarrison = burg.garrisonCount || Math.round(popRaw * 0.035 + maint.garrisonBonus * 0.35);
+  const garrisonUpkeep = burg.garrisonUpkeepGold ?? (Math.round(baseGarrison * 0.005 * 10) / 10);
 
-  // Civic & infrastructure maintenance (walls, paving, docks dredging, granary roofs, aqueducts)
-  const civicMaintenance = Math.round((totalRevenue * 0.24 + buildingsCount * 1.2) * 10) / 10;
+  // Civic & infrastructure maintenance (real bespoke building upkeep + municipal works)
+  const civicMaintenance = Math.round((totalRevenue * 0.19 + maint.monthlyGoldUpkeep * 0.65) * 10) / 10;
 
-  // Municipal administrative overhead (bailiff court records, guild regulation, night watch, weighmasters)
-  const adminOverhead = Math.round((totalRevenue * 0.20 + (dev / 20) * 1.5) * 10) / 10;
+  // Municipal administrative overhead (bailiff courts, guilds, weighmasters, scaled by dev)
+  const adminOverhead = Math.round((totalRevenue * 0.18 + (dev / 20) * 1.4) * 10) / 10;
 
   // Total municipal expenses
   const totalExpenses = Math.round((titheToLiege + garrisonUpkeep + civicMaintenance + adminOverhead) * 10) / 10;
 
-  // Net monthly gold surplus remaining in municipal treasury (tight 4% to 8% margin, non-inflationary)
+  // Net monthly gold surplus remaining in municipal treasury
   const netMonthlyGold = Math.round((totalRevenue - totalExpenses) * 10) / 10;
 
   // Levy contribution to liege's banner (0 while enemy occupies holding)
-  const levyContribution = isOccupied ? 0 : Math.round((burg.levyPool || (burg.population || 2500) * 0.04));
+  const levyMult = cult?.levyRecoveryMult ?? 1.0;
+  const levyContribution = isOccupied ? 0 : Math.round((burg.levyPool || popRaw * 0.04) * levyMult);
 
   // Food surplus monthly (carrying capacity vs population)
-  const capacity = burg.carryingCapacity || Math.round((burg.population || 2500) * 1.35);
-  const foodSurplusMonthly = Math.round(((capacity - (burg.population || 2500)) / 1000) * 45);
+  const capacity = burg.carryingCapacity || Math.round(popRaw * 1.35);
+  const foodSurplusMonthly = Math.round(((capacity - popRaw) / 1000) * 45);
 
   return {
     baseTax,
@@ -1614,11 +1856,10 @@ export function upgradeBurgSlot(
     burg.treasury = nextBurgTreasury;
     if (bMarket) bMarket.treasury = nextBurgTreasury;
     if (fromCrown > 0) {
-      realm.treasury = Math.round((crownGold - fromCrown) * 10) / 10;
-      if (realm.budget?.lastReport) {
-        realm.budget.lastReport.buildingSubsidies =
-          Math.round(((realm.budget.lastReport.buildingSubsidies || 0) + fromCrown) * 10) / 10;
-      }
+      const nextT = Math.round((crownGold - fromCrown) * 10) / 10;
+      const actualPaid = Math.round((crownGold - nextT) * 10) / 10;
+      realm.treasury = nextT;
+      if (actualPaid > 0) recordRealmBudgetExtra(realm, world, 'buildingSubsidies', actualPaid);
     }
   } else {
     const payer = owner || world.characters.find((c) => c.id === realm?.rulerId && c.isAlive !== false);
@@ -1683,18 +1924,26 @@ export function upgradeBurgSlot(
   world.burgRevision = (world.burgRevision || 0) + 1;
   recalculateFeudalDemesne(world);
 
-  // Add chronicle
-  const event: HistoricalEvent = {
-    id: generateFeudalId('hist_upgrade'),
-    year: world.currentYear,
-    title: `Civic Expansion: ${targetSlot.name} in ${burg.name}`,
-    category: 'Coronation',
-    description: `The town council of ${burg.name} spent ${targetSlot.cost}g to expand ${targetSlot.name} to Tier ${newTier}, boosting municipal commerce and garrison defenses.`,
-    realmId: burg.stateId,
-    primaryActorId: burg.ownerId,
-    meta: { burgId: burg.id },
-  };
-  world.history.unshift(event);
+  // Add chronicle (scoped to player's selected realm & royal/selected house)
+  if (
+    shouldReportScopedEvent(world, {
+      realmId: burg.stateId,
+      primaryActorId: burg.ownerId,
+      allowNoActorIfSelectedRealm: true,
+    })
+  ) {
+    const event: HistoricalEvent = {
+      id: generateFeudalId('hist_upgrade'),
+      year: world.currentYear,
+      title: `Civic Expansion: ${targetSlot.name} in ${burg.name}`,
+      category: 'Diplomacy',
+      description: `The town council of ${burg.name} spent ${targetSlot.cost}g to expand ${targetSlot.name} to Tier ${newTier}, boosting municipal commerce and garrison defenses.`,
+      realmId: burg.stateId,
+      primaryActorId: burg.ownerId,
+      meta: { burgId: burg.id },
+    };
+    world.history.push(event);
+  }
 
   const refreshedSlots = getBurgDevelopmentSlots(burg, world);
   return {
@@ -1715,19 +1964,74 @@ export function reconcileFeudalHierarchy(world: WorldState): void {
     world.realms = (world.realms || []).filter(
       (r) => r.id === world.playerRealmId || activeBurgRealms.has(r.id) || activeCountyRealms.has(r.id)
     );
+    const survivingRealmIds = new Set((world.realms || []).map((r) => r.id));
+    for (const r of world.realms || []) {
+      if (r.suzerainRealmId) {
+        const suzerainInvalid =
+          r.suzerainRealmId === r.id ||
+          !survivingRealmIds.has(r.suzerainRealmId) ||
+          (!activeBurgRealms.has(r.suzerainRealmId) && !activeCountyRealms.has(r.suzerainRealmId));
+        if (suzerainInvalid) {
+          clearTributaryBondage(r);
+        }
+      }
+    }
   }
   const realms = world.realms || [];
+  const realmById = new Map<string, Realm>();
+  for (const r of realms) realmById.set(r.id, r);
   const counties = world.counties || [];
   const characters = world.characters || [];
   const burgs = world.burgs || [];
   const charById = new Map<string, Character>();
+  const parentsByChildId = new Map<string, Character[]>();
   const livingChars: Character[] = [];
+  const livingByRealm = new Map<string, Character[]>();
   for (const c of characters) {
     charById.set(c.id, c);
-    if (c.isAlive !== false) livingChars.push(c);
+    if (c.children && c.children.length > 0) {
+      for (const cid of c.children) {
+        let pArr = parentsByChildId.get(cid);
+        if (!pArr) {
+          pArr = [];
+          parentsByChildId.set(cid, pArr);
+        }
+        pArr.push(c);
+      }
+    }
+    if (c.isAlive !== false) {
+      livingChars.push(c);
+      if (c.realmId) {
+        let rArr = livingByRealm.get(c.realmId);
+        if (!rArr) { rArr = []; livingByRealm.set(c.realmId, rArr); }
+        rArr.push(c);
+      }
+    }
   }
-  const burgById = new Map<string, Burg>(burgs.map((b) => [b.id, b]));
+  const royalLookup: RoyalLineageLookup = { charById, realmById, parentsByChildId };
+  const burgById = new Map<string, Burg>();
+  const burgsByRealm = new Map<string, Burg[]>();
+  const burgsByOwner = new Map<string, Burg[]>();
+  for (const b of burgs) {
+    burgById.set(b.id, b);
+    if (b.stateId) {
+      let br = burgsByRealm.get(b.stateId);
+      if (!br) { br = []; burgsByRealm.set(b.stateId, br); }
+      br.push(b);
+    }
+    if (b.ownerId) {
+      let bo = burgsByOwner.get(b.ownerId);
+      if (!bo) { bo = []; burgsByOwner.set(b.ownerId, bo); }
+      bo.push(b);
+    }
+  }
+  const holdingByKey = new Map<string, NonNullable<WorldState['holdings']>[number]>();
+  for (const h of world.holdings || []) {
+    holdingByKey.set(h.id, h);
+  }
   const countiesByRealm = new Map<string, County[]>();
+  const countiesByRuler = new Map<string, County[]>();
+  const nonDuchyCapBurgIds = new Set<string>();
   for (const c of counties) {
     let arr = countiesByRealm.get(c.realmId);
     if (!arr) {
@@ -1735,6 +2039,14 @@ export function reconcileFeudalHierarchy(world: WorldState): void {
       countiesByRealm.set(c.realmId, arr);
     }
     arr.push(c);
+    if (c.rulerId) {
+      let rc = countiesByRuler.get(c.rulerId);
+      if (!rc) { rc = []; countiesByRuler.set(c.rulerId, rc); }
+      rc.push(c);
+    }
+    if (c.capitalBurgId && c.tier !== 'Duchy') {
+      nonDuchyCapBurgIds.add(c.capitalBurgId);
+    }
   }
 
   for (const realm of realms) {
@@ -1742,9 +2054,24 @@ export function reconcileFeudalHierarchy(world: WorldState): void {
     const monarch = rawMonarch && rawMonarch.isAlive !== false ? rawMonarch : undefined;
     const sovRank = getRealmSovereignRank(realm, monarch?.gender);
     const realmCleanName = stripRealmPrefix(realm.name);
+    const realmBurgs = burgsByRealm.get(realm.id) || [];
     if (monarch) {
       monarch.titleTier = sovRank.titleTier;
       monarch.role = 'Monarch';
+      const monarchHasBurg = realmBurgs.some((b) => b.ownerId === monarch.id);
+      if (!monarchHasBurg && realmBurgs.length > 0) {
+        const capSeat =
+          (realm.capitalBurgId ? burgById.get(realm.capitalBurgId) : undefined) ||
+          realmBurgs.slice().sort((a, b) => (b.population || 0) - (a.population || 0))[0];
+        if (capSeat) {
+          capSeat.isCapital = true;
+          realm.capitalBurgId = capSeat.id;
+          capSeat.ownerId = monarch.id;
+          capSeat.rulerTitle = monarch.title;
+          const hMatch = holdingByKey.get(capSeat.id) || holdingByKey.get(`holding_${capSeat.id}`);
+          if (hMatch) hMatch.ownerId = monarch.id;
+        }
+      }
     }
 
     const rCounties = countiesByRealm.get(realm.id) || [];
@@ -1770,7 +2097,7 @@ export function reconcileFeudalHierarchy(world: WorldState): void {
           ct.tier = 'County';
           ct.duchyId = undefined;
           ct.duchyName = undefined;
-          const capBurg = burgs.find((b) => b.id === ct.capitalBurgId);
+          const capBurg = ct.capitalBurgId ? burgById.get(ct.capitalBurgId) : undefined;
           const baseName = capBurg?.name || ct.name.replace(/^(Grand Duchy of|Royal Duchy of|Duchy of)\s*/i, '').trim();
           const fiefStyle = getSubordinateVassalStyle(realm, sovRank.titleTier, 'male', baseName, 'county_fief');
           ct.name = fiefStyle.fiefName;
@@ -1778,6 +2105,7 @@ export function reconcileFeudalHierarchy(world: WorldState): void {
       }
     }
 
+    const realmChars = livingByRealm.get(realm.id) || [];
     const duchies = sovRank.isRoyalOrHigher
       ? rCounties.filter((c) => c.tier === 'Duchy' || c.name.includes('Duchy'))
       : [];
@@ -1785,7 +2113,7 @@ export function reconcileFeudalHierarchy(world: WorldState): void {
       duchy.tier = 'Duchy';
       duchy.duchyId = duchy.duchyId || `duchy_${duchy.id}`;
       duchy.duchyName = duchy.duchyName || duchy.name;
-      const capBurg = burgs.find((b) => b.id === duchy.capitalBurgId);
+      const capBurg = duchy.capitalBurgId ? burgById.get(duchy.capitalBurgId) : undefined;
       const seatName = capBurg?.name || duchy.name.replace(/^(Grand Duchy of|Royal Duchy of|Duchy of)\s*/i, '');
       const isCrownDuchy = Boolean(
         duchy.duchyId?.endsWith('_crown') ||
@@ -1811,9 +2139,8 @@ export function reconcileFeudalHierarchy(world: WorldState): void {
       const rawDuke = duchy.rulerId ? charById.get(duchy.rulerId) : undefined;
       let duke = rawDuke && rawDuke.isAlive !== false ? rawDuke : undefined;
       if (!duke || duke.id === realm.rulerId) {
-        const promoCandidate = livingChars.find(
+        const promoCandidate = realmChars.find(
           (c) =>
-            c.realmId === realm.id &&
             c.id !== realm.rulerId &&
             (c.countyId === duchy.id || c.role === 'Vassal Count') &&
             !duchies.some((other) => other.id !== duchy.id && other.rulerId === c.id)
@@ -1926,7 +2253,6 @@ export function reconcileFeudalHierarchy(world: WorldState): void {
 
     // Strict Realm-Wide Ceiling (3-pass transitive enforcement): No heir, vassal, or courtier may equal or outrank the sovereign or their direct liege
     const sovRankNum = getTitleTierRank(sovRank.titleTier);
-    const realmChars = characters.filter((c) => c.isAlive !== false && c.realmId === realm.id);
     const realmCharById = new Map(realmChars.map((c) => [c.id, c]));
     for (let pass = 0; pass < 3; pass++) {
       let changed = false;
@@ -1947,18 +2273,16 @@ export function reconcileFeudalHierarchy(world: WorldState): void {
         if (getTitleTierRank(ch.titleTier) >= effectiveCeilingRank) {
           changed = true;
           if (isHeir) {
-            const heirCounty = counties.find((ct) => ct.rulerId === ch.id && ct.capitalBurgId !== realm.capitalBurgId);
-            const heirBurg = heirCounty ? burgs.find((b) => b.id === heirCounty.capitalBurgId) : undefined;
+            const heirCounty = (countiesByRuler.get(ch.id) || []).find((ct) => ct.capitalBurgId !== realm.capitalBurgId);
+            const heirBurg = heirCounty?.capitalBurgId ? burgById.get(heirCounty.capitalBurgId) : undefined;
             const heirStyle = getHeirStyleForRealm(realm, sovRank.titleTier, ch.gender || 'male', heirBurg?.name);
             ch.titleTier = heirStyle.titleTier;
             ch.title = heirStyle.title;
             if (heirBurg) heirBurg.rulerTitle = heirStyle.title;
           } else {
-            const heldBurg = burgs.find((b) => b.ownerId === ch.id);
+            const heldBurg = burgsByOwner.get(ch.id)?.[0];
             if (heldBurg) {
-              const isCountySeat = counties.some(
-                (ct) => ct.capitalBurgId === heldBurg.id && ct.tier !== 'Duchy'
-              );
+              const isCountySeat = nonDuchyCapBurgIds.has(heldBurg.id);
               const kind = isCountySeat
                 ? 'county_fief'
                 : heldBurg.type.includes('Port')
@@ -2010,9 +2334,44 @@ export function reconcileFeudalHierarchy(world: WorldState): void {
       if (!changed) break;
     }
 
-    // Normalize underage non-heir children to 'Child', and strip Prince/Princess titles in non-royal realms
+    // Ensure all immediate royal family children (monarch's children and monarch's siblings' children)
+    // hold Prince/Princess titles at any age; normalize non-royal underage children to 'Child'.
     for (const ch of realmChars) {
       if (ch.id === realm.rulerId) continue;
+      const isImmRoyalChild = isImmediateRoyalFamilyChild(ch, world, realm, royalLookup);
+      const isRoyalSib = Boolean(monarch && isRoyalSiblingOfMonarch(ch, monarch, world, royalLookup));
+
+      if (sovRank.isRoyalOrHigher && (isImmRoyalChild || isRoyalSib) && ch.role !== 'Disinherited Bastard') {
+        const isSovHeir = Boolean(monarch?.heirId === ch.id || ch.role === 'Crown Heir');
+        const isFem = ch.gender === 'female';
+        if (isSovHeir) {
+          ch.role = 'Crown Heir';
+          if (!ch.title || !/\bCrown Prince(?:ss)?\b/i.test(ch.title)) {
+            const heirCounty = (countiesByRuler.get(ch.id) || []).find((ct) => ct.capitalBurgId !== realm.capitalBurgId);
+            const heirBurg = heirCounty?.capitalBurgId ? burgById.get(heirCounty.capitalBurgId) : undefined;
+            const heirStyle = getHeirStyleForRealm(realm, sovRank.titleTier, ch.gender || 'male', heirBurg?.name);
+            ch.title = heirStyle.title;
+            if (heirBurg) heirBurg.rulerTitle = heirStyle.title;
+          }
+        } else if (
+          ch.role === 'Child' ||
+          ch.role === 'Noble Scion' ||
+          ch.role === 'Cadet Prince' ||
+          ch.role === 'Cadet Princess' ||
+          ch.role === 'Court Noble'
+        ) {
+          ch.role = isFem ? 'Cadet Princess' : 'Cadet Prince';
+          ch.title = isFem ? `Princess of ${realmCleanName}` : `Prince of ${realmCleanName}`;
+        } else if (
+          (ch.role === 'Vassal Duke' || ch.role === 'Vassal Count' || ch.role === 'Vassal Baron') &&
+          ch.title &&
+          !/\b(?:Prince|Princess)\b/i.test(ch.title)
+        ) {
+          ch.title = `${isFem ? 'Princess' : 'Prince'} & ${ch.title}`;
+        }
+        continue;
+      }
+
       if (
         (ch.role === 'Cadet Prince' || ch.role === 'Cadet Princess' || ch.role === 'Noble Scion') &&
         ch.age < 16
@@ -2025,8 +2384,26 @@ export function reconcileFeudalHierarchy(world: WorldState): void {
           const safeChildHouse = sanitizeHouseName(ch.houseName);
           ch.title = safeChildHouse ? `Child of House ${safeChildHouse}` : `Ward of ${realmCleanName}`;
         }
+      } else if (ch.age >= 16) {
+        if (ch.role === 'Child') {
+          ch.role = ch.houseName ? 'Noble Scion' : 'Court Noble';
+        }
+        if (typeof ch.title === 'string' && ch.title.length > 0) {
+          const trimmedTitle = ch.title.trim();
+          if (/^Bastard Child of House\s+/i.test(trimmedTitle)) {
+            ch.title = trimmedTitle.replace(/^Bastard Child of House\s+/i, 'Natural Scion of House ');
+          } else if (/^Child of House\s+/i.test(trimmedTitle)) {
+            ch.title = trimmedTitle.replace(/^Child of House\s+/i, 'Scion of House ');
+          } else if (/^Youth of\s+/i.test(trimmedTitle)) {
+            ch.title = trimmedTitle.replace(/^Youth of\s+/i, 'Courtier of ');
+          } else if (/^Child$/i.test(trimmedTitle)) {
+            ch.title = ch.houseName ? `Scion of House ${ch.houseName}` : `Courtier of ${realmCleanName}`;
+          } else if (/^Child\s+/i.test(trimmedTitle)) {
+            ch.title = trimmedTitle.replace(/^Child\s+/i, '');
+          }
+        }
       }
-      if (!isCharacterRoyalLineage(ch, world)) {
+      if (!isCharacterRoyalLineage(ch, world, royalLookup)) {
         const isSovHeir = Boolean(monarch?.heirId === ch.id || ch.role === 'Crown Heir' || ch.role === 'Heir');
         if (ch.role === 'Royal Uncle') {
           ch.role = 'Court Noble';
@@ -2041,13 +2418,13 @@ export function reconcileFeudalHierarchy(world: WorldState): void {
           !/prince-bishop|prince-abbess|principality/i.test(ch.title)
         ) {
           if (isSovHeir) {
-            const heirCounty = counties.find((ct) => ct.rulerId === ch.id && ct.capitalBurgId !== realm.capitalBurgId);
-            const heirBurg = heirCounty ? burgs.find((b) => b.id === heirCounty.capitalBurgId) : undefined;
+            const heirCounty = (countiesByRuler.get(ch.id) || []).find((ct) => ct.capitalBurgId !== realm.capitalBurgId);
+            const heirBurg = heirCounty?.capitalBurgId ? burgById.get(heirCounty.capitalBurgId) : undefined;
             const heirStyle = getHeirStyleForRealm(realm, sovRank.titleTier, ch.gender || 'male', heirBurg?.name);
             ch.title = heirStyle.title;
             if (heirBurg) heirBurg.rulerTitle = heirStyle.title;
           } else {
-            ch.title = sanitizeNonRoyalTitle(ch.title, ch.gender);
+            ch.title = sanitizeNonRoyalTitle(ch.title, ch.gender, ch.age);
           }
         }
       }
@@ -2087,18 +2464,26 @@ export function reconcileFeudalHierarchy(world: WorldState): void {
       if (transferable) {
         transferable.duchyId = duchy.duchyId;
         transferable.duchyName = duchy.duchyName || duchy.name;
-        const subRuler = characters.find((c) => c.id === transferable.rulerId && c.isAlive !== false);
-        if (subRuler && duchy.rulerId && subRuler.id !== duchy.rulerId) {
+        const subRuler = transferable.rulerId ? charById.get(transferable.rulerId) : undefined;
+        if (subRuler && subRuler.isAlive !== false && duchy.rulerId && subRuler.id !== duchy.rulerId) {
           subRuler.liegeId = duchy.rulerId;
         }
       }
     }
   }
 
+  const subVassalsByLiege = new Map<string, string[]>();
+  for (const sub of livingChars) {
+    if (!sub.liegeId || sub.liegeId === sub.id) continue;
+    let list = subVassalsByLiege.get(sub.liegeId);
+    if (!list) {
+      list = [];
+      subVassalsByLiege.set(sub.liegeId, list);
+    }
+    list.push(sub.id);
+  }
   for (const ch of characters) {
-    ch.vassalIds = characters
-      .filter((sub) => sub.isAlive !== false && sub.liegeId === ch.id && sub.id !== ch.id)
-      .map((sub) => sub.id);
+    ch.vassalIds = subVassalsByLiege.get(ch.id) || [];
   }
   syncWorldBanners(world);
 }
@@ -2180,10 +2565,14 @@ export function autoEnfeoffExcessHoldings(owner: Character, world: WorldState): 
       grantee.isNobleHouse = enfeoffStyle.isNobleHouse;
       grantee.hasPersonalBanner = enfeoffStyle.titleTier === 'Baron';
       if (enfeoffStyle.isNobleHouse && !grantee.coatOfArms?.config) {
-        grantee.coatOfArms = generateNobleArms(`house_${grantee.realmId}_${grantee.houseName}_${grantee.id}`, {
-          gender: grantee.gender,
-          isLanded: true,
-        });
+        grantee.coatOfArms = generateUniqueHouseHeraldry(
+          `house_${grantee.realmId}_${grantee.houseName}_${grantee.id}`,
+          buildUsedHeraldrySet(world),
+          {
+            gender: grantee.gender,
+            isLanded: true,
+          }
+        );
       }
     } else {
       ensureDynastyOnTitleGrant(grantee, targetBurg, world);
@@ -2255,7 +2644,7 @@ function bookPacificationExpenseOnRealm(
       }
       realm.budget.financialJournal = realm.budget.financialJournal || [];
       realm.budget.financialJournal.push({
-        id: `je-pacify-${realm.id}-${w.currentYear}-${w.month || 1}-${Math.floor(Math.random() * 10000)}`,
+        id: nextDeterministicId(w, `je-pacify-${realm.id}`),
         year: w.currentYear || 1042,
         month: w.month || 1,
         statementScope: 'Operating',
@@ -2265,8 +2654,13 @@ function bookPacificationExpenseOnRealm(
         memo,
         counterparty,
       });
-      if (realm.budget.financialJournal.length > 140) {
-        realm.budget.financialJournal = realm.budget.financialJournal.slice(-140);
+      if (realm.budget.financialJournal.length > 220) {
+        const oldestKeptMonth = realm.budget.financialJournal[realm.budget.financialJournal.length - 180]?.month;
+        if (oldestKeptMonth !== undefined) {
+          realm.budget.financialJournal = realm.budget.financialJournal.filter((je) => je.month > oldestKeptMonth);
+        } else {
+          realm.budget.financialJournal = realm.budget.financialJournal.slice(-180);
+        }
       }
     }
     return paid;
@@ -2277,10 +2671,79 @@ function bookPacificationExpenseOnRealm(
   return paidPersonal;
 }
 
+export interface CapitalTransferCheck {
+  isCapital: boolean;
+  allowed: boolean;
+  reason?: string;
+}
+
+/**
+ * Evaluates whether a sovereign capital (or a contested county containing one)
+ * may be transferred to a foreign victor at peace. By design this is VERY RARE:
+ * capitals are never transferred simply because they sit inside a contested county.
+ * Transfer is allowed only on total capitulation (no outer settlements remain),
+ * or on an overwhelming claim-war with <=1 outer settlement left, >=95 warscore,
+ * active occupation of the capital, and a direct dynastic claim.
+ */
+export function evaluateCapitalTransferEligibility(
+  capitalBurg: Burg | undefined,
+  loserRealm: Realm | undefined,
+  victorRealmId: string | undefined,
+  victor: Character | undefined,
+  w: WorldState,
+  warScore?: number,
+  holdingOccupiedByVictor?: boolean,
+  holdingId?: string
+): CapitalTransferCheck {
+  if (!capitalBurg || !loserRealm || !victorRealmId || loserRealm.id === victorRealmId) {
+    return { isCapital: false, allowed: true };
+  }
+  const isCap = Boolean(
+    capitalBurg.isCapital ||
+      capitalBurg.type === 'Capital Citadel' ||
+      loserRealm.capitalBurgId === capitalBurg.id
+  );
+  if (!isCap) return { isCapital: false, allowed: true };
+
+  const otherBurgs = (w.burgs || []).filter(
+    (b) => b.stateId === loserRealm.id && b.id !== capitalBurg.id
+  );
+  const absScore = Math.abs(Math.round(warScore ?? 0));
+  const hasDirectClaim = Boolean(
+    victor?.claims?.some(
+      (cl) =>
+        !cl.revokedByDecree &&
+        (cl.holdingId === capitalBurg.id ||
+          cl.holdingId === `holding_${capitalBurg.id}` ||
+          (holdingId && cl.holdingId === holdingId))
+    )
+  );
+  const hObj = (w.holdings || []).find(
+    (h) => h.id === capitalBurg.id || h.id === `holding_${capitalBurg.id}` || (holdingId && h.id === holdingId)
+  );
+  const isOccupied = Boolean(holdingOccupiedByVictor ?? (hObj?.occupiedByRealmId === victorRealmId));
+
+  // Total annexation: capital is the realm's sole remaining settlement, occupied at decisive score
+  if (otherBurgs.length === 0 && isOccupied && absScore >= 90) {
+    return { isCapital: true, allowed: true };
+  }
+  // Extremely rare: <=1 outer settlement left, direct dynastic claim, capital occupied, >=95 warscore
+  if (otherBurgs.length <= 1 && hasDirectClaim && isOccupied && absScore >= 95) {
+    return { isCapital: true, allowed: true };
+  }
+
+  return {
+    isCapital: true,
+    allowed: false,
+    reason: `Sovereign capital ${capitalBurg.name} is shielded from routine war cession (${otherBurgs.length} outer settlements remain, score ${absScore}).`,
+  };
+}
+
 export function transferCountySovereignty(
   countyId: string,
   newOwner: Character,
-  w: WorldState
+  w: WorldState,
+  opts?: { allowCapitalTransfer?: boolean }
 ): void {
   const county = w.counties?.find((c) => c.id === countyId);
   if (!county || !newOwner) return;
@@ -2288,6 +2751,21 @@ export function transferCountySovereignty(
   const curYear = w.currentYear || 1042;
   const oldRealmId = county.realmId;
   const newRealmId = newOwner.realmId;
+
+  // Hard safeguard: never annex a foreign realm's sovereign capital merely because it sits in a contested county
+  if (newRealmId && oldRealmId !== newRealmId && !opts?.allowCapitalTransfer) {
+    const oldRealmGuard = w.realms?.find((r) => r.id === oldRealmId);
+    const hasProtectedCap = (w.burgs || []).some(
+      (b) =>
+        b.countyId === county.id &&
+        b.stateId === oldRealmId &&
+        (b.isCapital || b.type === 'Capital Citadel' || oldRealmGuard?.capitalBurgId === b.id)
+    );
+    if (hasProtectedCap) {
+      return;
+    }
+  }
+
   county.rulerId = newOwner.id;
 
   if (newRealmId && oldRealmId !== newRealmId) {
@@ -2365,8 +2843,8 @@ export function transferCountySovereignty(
         );
 
         if (!w.history) w.history = [];
-        w.history.unshift({
-          id: `hist_reconq_${county.id}_${curYear}_${w.history.length}`,
+        w.history.push({
+          id: makeUniqueId(`hist_reconq_${county.id}_${curYear}`),
           year: curYear,
           title: `Pacification Strain: ${county.name}`,
           category: 'War & Conquest',
@@ -2480,15 +2958,45 @@ export function transferCountySovereignty(
 export function transferHoldingSovereignty(
   holdingId: string,
   newOwner: Character,
-  w: WorldState
+  w: WorldState,
+  opts?: { allowCapitalTransfer?: boolean }
 ): void {
   const holding = w.holdings?.find((h) => h.id === holdingId);
   const matchingBurg = w.burgs?.find(
     (b) => b.id === holdingId || `holding_${b.id}` === holdingId || holdingId.endsWith(b.id)
   );
+  const oldRealm = matchingBurg ? w.realms?.find((r) => r.id === matchingBurg.stateId) : undefined;
+  const isForeignCapitalBurg = Boolean(
+    matchingBurg &&
+      oldRealm &&
+      newOwner.realmId &&
+      oldRealm.id !== newOwner.realmId &&
+      (matchingBurg.isCapital ||
+        matchingBurg.type === 'Capital Citadel' ||
+        oldRealm.capitalBurgId === matchingBurg.id)
+  );
+  if (isForeignCapitalBurg && !opts?.allowCapitalTransfer) {
+    // Refuse silent transfer of a sovereign capital burg
+    return;
+  }
+
   const targetCountyId = matchingBurg?.countyId || holding?.provinceId;
   if (targetCountyId && w.counties?.some((c) => c.id === targetCountyId)) {
-    transferCountySovereignty(targetCountyId, newOwner, w);
+    const countyHasProtectedCapital = Boolean(
+      !opts?.allowCapitalTransfer &&
+        oldRealm &&
+        newOwner.realmId &&
+        oldRealm.id !== newOwner.realmId &&
+        (w.burgs || []).some(
+          (b) =>
+            b.countyId === targetCountyId &&
+            b.stateId === oldRealm.id &&
+            (b.isCapital || b.type === 'Capital Citadel' || oldRealm.capitalBurgId === b.id)
+        )
+    );
+    if (!countyHasProtectedCapital) {
+      transferCountySovereignty(targetCountyId, newOwner, w, opts);
+    }
   }
   const curYear = w.currentYear || 1042;
   if (holding) {
@@ -2497,6 +3005,19 @@ export function transferHoldingSovereignty(
     holding.pacifiedUntilYear = holding.pacifiedUntilYear ?? curYear + 10;
   }
   if (matchingBurg) {
+    const newRealm = newOwner.realmId ? w.realms?.find((r) => r.id === newOwner.realmId) : undefined;
+    if (
+      oldRealm &&
+      newRealm &&
+      oldRealm.id !== newRealm.id &&
+      matchingBurg.cultureId &&
+      newRealm.cultureId &&
+      matchingBurg.cultureId !== newRealm.cultureId
+    ) {
+      matchingBurg.culturalGrievanceUnrest = Math.min(40, (matchingBurg.culturalGrievanceUnrest || 0) + 18);
+      matchingBurg.unrest = Math.min(100, (matchingBurg.unrest || 0) + 12);
+      matchingBurg.assimilationProgress = 0;
+    }
     matchingBurg.ownerId = newOwner.id;
     matchingBurg.rulerTitle = newOwner.title;
     if (newOwner.realmId) matchingBurg.stateId = newOwner.realmId;
@@ -2524,4 +3045,379 @@ export function setRealmTruce(
     rb.truceUntilYearByRealm = rb.truceUntilYearByRealm || {};
     rb.truceUntilYearByRealm[realmAId] = Math.max(rb.truceUntilYearByRealm[realmAId] || 0, untilYear);
   }
+}
+
+export function isRealmKingdomOrHigher(realm: Realm | undefined, w: WorldState): boolean {
+  if (!realm) return false;
+  const sovereign = realm.rulerId ? w.characters?.find((c) => c.id === realm.rulerId && c.isAlive !== false) : undefined;
+  if (getRealmSovereignRank(realm, sovereign?.gender).isRoyalOrHigher) return true;
+  const countyCount = (w.counties || []).filter((c) => c.realmId === realm.id).length;
+  const burgCount = (w.burgs || []).filter((b) => b.stateId === realm.id).length;
+  return countyCount >= 4 || burgCount >= 5;
+}
+
+export function isEligibleMinorRealmForSubjugation(
+  victorRealmId: string | undefined,
+  loserRealmId: string | undefined,
+  w: WorldState
+): { eligible: boolean; victorCountyCount: number; loserCountyCount: number; loserBurgCount: number } {
+  if (!victorRealmId || !loserRealmId || victorRealmId === loserRealmId) {
+    return { eligible: false, victorCountyCount: 0, loserCountyCount: 0, loserBurgCount: 0 };
+  }
+  const victorRealm = w.realms?.find((r) => r.id === victorRealmId);
+  const loserRealm = w.realms?.find((r) => r.id === loserRealmId);
+  if (!victorRealm || !loserRealm) {
+    return { eligible: false, victorCountyCount: 0, loserCountyCount: 0, loserBurgCount: 0 };
+  }
+  const victorCountyCount = (w.counties || []).filter((c) => c.realmId === victorRealmId).length;
+  const loserCountyCount = (w.counties || []).filter((c) => c.realmId === loserRealmId).length;
+  const loserBurgCount = (w.burgs || []).filter((b) => b.stateId === loserRealmId).length;
+  const hasMinorFootprint =
+    (loserCountyCount >= 1 && loserCountyCount <= 3) ||
+    (loserCountyCount === 0 && loserBurgCount >= 1 && loserBurgCount <= 4);
+  const eligible =
+    hasMinorFootprint &&
+    loserBurgCount >= 1 &&
+    isRealmKingdomOrHigher(victorRealm, w) &&
+    victorCountyCount > loserCountyCount;
+  return { eligible, victorCountyCount, loserCountyCount, loserBurgCount };
+}
+
+export function subjugateDefeatedRealm(
+  victorRealmId: string,
+  loserRealmId: string,
+  w: WorldState,
+  opts?: { logHistory?: boolean; allowPlayerDeletion?: boolean }
+): { success: boolean; summary: string; vassalTitle?: string; transferredCounties: number; transferredBurgs: number } {
+  if (!victorRealmId || !loserRealmId || victorRealmId === loserRealmId) {
+    return { success: false, summary: 'Invalid realms for feudal subjugation.', transferredCounties: 0, transferredBurgs: 0 };
+  }
+  if (loserRealmId === w.playerRealmId && !opts?.allowPlayerDeletion) {
+    return { success: false, summary: 'Player realm cannot be dissolved automatically.', transferredCounties: 0, transferredBurgs: 0 };
+  }
+  const victorRealm = w.realms?.find((r) => r.id === victorRealmId);
+  const loserRealm = w.realms?.find((r) => r.id === loserRealmId);
+  if (!victorRealm || !loserRealm) {
+    return { success: false, summary: 'Belligerent realm record missing.', transferredCounties: 0, transferredBurgs: 0 };
+  }
+  const victor = w.characters?.find((c) => c.id === victorRealm.rulerId && c.isAlive !== false);
+  const loser = w.characters?.find((c) => c.id === loserRealm.rulerId && c.isAlive !== false);
+  if (!victor) {
+    return { success: false, summary: 'Victorious sovereign unavailable.', transferredCounties: 0, transferredBurgs: 0 };
+  }
+
+  const loserCounties = (w.counties || []).filter((c) => c.realmId === loserRealmId);
+  const loserBurgs = (w.burgs || []).filter((b) => b.stateId === loserRealmId);
+  const seatBurg =
+    loserBurgs.find((b) => b.id === loserRealm.capitalBurgId) ||
+    (loser ? loserBurgs.find((b) => b.ownerId === loser.id) : undefined) ||
+    loserBurgs[0];
+  const seatName = seatBurg?.name || stripRealmPrefix(loserRealm.name) || loser?.houseName || 'the Marches';
+  const victorTier: TitleTier =
+    victor.titleTier || getRealmSovereignRank(victorRealm, victor.gender).titleTier;
+  const preferredSubTier: TitleTier = loserCounties.length >= 2 ? 'Duke' : 'Count';
+  const vassalTier = getLowerTitleTier(victorTier, preferredSubTier);
+
+  let vassalTitle = `Lord of ${seatName}`;
+  if (loser) {
+    loser.liegeId = victor.id;
+    loser.realmId = victorRealmId;
+    loser.loyalty = Math.max(32, Math.min(62, loser.loyalty ?? 45));
+    if (vassalTier === 'Duke') {
+      loser.role = 'Vassal Duke';
+      loser.titleTier = 'Duke';
+      loser.title = loser.gender === 'female' ? `Duchess of ${seatName}` : `Duke of ${seatName}`;
+    } else {
+      const subStyle = getSubordinateVassalStyle(
+        victorRealm,
+        victorTier,
+        loser.gender || 'male',
+        seatName,
+        'county_fief'
+      );
+      loser.role = subStyle.role;
+      loser.titleTier = subStyle.titleTier;
+      loser.title = subStyle.title;
+    }
+    vassalTitle = loser.title || vassalTitle;
+    if (seatBurg) {
+      seatBurg.ownerId = loser.id;
+      seatBurg.rulerTitle = loser.title;
+    }
+  }
+
+  for (const ch of w.characters || []) {
+    if (ch.id === loser?.id || ch.realmId !== loserRealmId) continue;
+    ch.realmId = victorRealmId;
+    if (!ch.liegeId || ch.liegeId === victor.id) {
+      ch.liegeId = loser?.id || victor.id;
+    }
+  }
+
+  let transferredCounties = 0;
+  for (const ct of loserCounties) {
+    ct.realmId = victorRealmId;
+    if (!victorRealm.countyIds) victorRealm.countyIds = [];
+    if (!victorRealm.countyIds.includes(ct.id)) victorRealm.countyIds.push(ct.id);
+    if (loser) ct.rulerId = ct.rulerId || loser.id;
+    ct.lastConqueredYear = w.currentYear || 1042;
+    ct.pacifiedUntilYear = (w.currentYear || 1042) + 8;
+    transferredCounties++;
+  }
+  for (const prov of w.provinces || []) {
+    if (prov.realmId === loserRealmId) prov.realmId = victorRealmId;
+  }
+  for (const cell of w.cells || []) {
+    if (cell.realmId === loserRealmId) cell.realmId = victorRealmId;
+  }
+
+  let transferredBurgs = 0;
+  for (const bg of loserBurgs) {
+    bg.stateId = victorRealmId;
+    bg.isCapital = false;
+    if (bg.type === 'Capital Citadel') bg.type = 'Border Fortress';
+    bg.unrest = Math.min(100, Math.round((bg.unrest || 10) + 14));
+    transferredBurgs++;
+  }
+
+  // Clear or re-home any realm references pointing at the dissolved minor realm
+  for (const other of w.realms || []) {
+    if (other.id === loserRealmId) continue;
+    if (other.suzerainRealmId === loserRealmId) {
+      other.suzerainRealmId = victorRealmId;
+    }
+    if (other.alliedRealmIds) other.alliedRealmIds = other.alliedRealmIds.filter((id) => id !== loserRealmId);
+    if (other.enemyRealmIds) other.enemyRealmIds = other.enemyRealmIds.filter((id) => id !== loserRealmId);
+    if (other.embargoedRealmIds) other.embargoedRealmIds = other.embargoedRealmIds.filter((id) => id !== loserRealmId);
+  }
+  if (w.realms) {
+    w.realms = w.realms.filter((r) => r.id !== loserRealmId);
+  }
+
+  w.territoryRevision = (w.territoryRevision || 0) + 1;
+  w.burgRevision = (w.burgRevision || 0) + 1;
+  syncWorldBanners(w);
+
+  const summary = `${loserRealm.name} swore fealty to ${victorRealm.name} as a vassal fief (${vassalTitle}), uniting ${transferredCounties || 1} ${transferredCounties === 1 ? 'county' : 'counties'} beneath ${victor.name}'s crown.`;
+  if (opts?.logHistory) {
+    if (!w.history) w.history = [];
+    w.history.push({
+      id: generateFeudalId('hist_subjugation'),
+      year: w.currentYear || 1042,
+      title: `Feudal Subjugation of ${loserRealm.name}`,
+      category: 'War & Conquest',
+      description: summary,
+      primaryActorId: victor.id,
+      secondaryActorId: loser?.id,
+      realmId: victorRealmId,
+    });
+  }
+  return { success: true, summary, vassalTitle, transferredCounties, transferredBurgs };
+}
+
+export function clearTributaryBondage(realm: Realm): void {
+  realm.suzerainRealmId = undefined;
+  realm.tributaryUntilYear = undefined;
+  realm.tributaryRatePct = undefined;
+  realm.tributeStartedYear = undefined;
+  realm.tributaryBondageScore = undefined;
+  realm.tributaryWarScoreAtSubjugation = undefined;
+  realm.tributaryTyrannyPressure = undefined;
+}
+
+export function computeInitialTributaryBondage(
+  warScore: number,
+  suzerainTyranny: number,
+  ratePct: number
+): { bondageScore: number; anchoredWarScore: number; tyrannyPressure: number } {
+  const anchoredWarScore = Math.max(15, Math.min(100, Math.round(Math.abs(warScore))));
+  const clampedTyranny = Math.max(0, Math.min(100, suzerainTyranny));
+  const rateStrain = Math.max(0, (ratePct - 0.18) * 65);
+  // Crushing war score binds a state deeply; severe suzerain tyranny breeds immediate instability rather than compliance.
+  const bondageScore = Math.max(
+    22,
+    Math.min(
+      95,
+      Math.round(28 + anchoredWarScore * 0.62 - Math.max(0, clampedTyranny - 30) * 0.28 - rateStrain * 0.2)
+    )
+  );
+  const tyrannyPressure = Math.max(
+    0,
+    Math.min(100, Math.round(clampedTyranny * 0.45 + rateStrain * 0.5))
+  );
+  return { bondageScore, anchoredWarScore, tyrannyPressure };
+}
+
+export function establishTributaryTreaty(
+  suzerainRealmId: string,
+  tributaryRealmId: string,
+  years: number,
+  ratePct: number,
+  w: WorldState,
+  opts?: { logHistory?: boolean; warScore?: number }
+): { success: boolean; summary: string } {
+  if (!suzerainRealmId || !tributaryRealmId || suzerainRealmId === tributaryRealmId) {
+    return { success: false, summary: 'Invalid realms for tributary treaty.' };
+  }
+  const suzerain = w.realms?.find((r) => r.id === suzerainRealmId);
+  const tributary = w.realms?.find((r) => r.id === tributaryRealmId);
+  if (!suzerain || !tributary) {
+    return { success: false, summary: 'Tributary or suzerain realm missing.' };
+  }
+  const curYear = w.currentYear || 1042;
+  const clampedRate = Math.max(0.10, Math.min(0.35, ratePct));
+  const effectiveWarScore = opts?.warScore !== undefined
+    ? Math.max(15, Math.min(100, Math.abs(opts.warScore)))
+    : Math.max(25, Math.min(100, years * 6));
+  const { bondageScore, anchoredWarScore, tyrannyPressure } = computeInitialTributaryBondage(
+    effectiveWarScore,
+    suzerain.tyranny || 0,
+    clampedRate
+  );
+
+  tributary.suzerainRealmId = suzerainRealmId;
+  tributary.tributeStartedYear = curYear;
+  // No hardcoded expiry year — bondage lasts until war score leverage erodes or tyranny sparks defiance.
+  tributary.tributaryUntilYear = undefined;
+  tributary.tributaryRatePct = clampedRate;
+  tributary.tributaryBondageScore = bondageScore;
+  tributary.tributaryWarScoreAtSubjugation = anchoredWarScore;
+  tributary.tributaryTyrannyPressure = tyrannyPressure;
+
+  // Clear active hostilities/embargoes and lock a proportional post-war recovery truce (decoupled from bondage length)
+  suzerain.enemyRealmIds = (suzerain.enemyRealmIds || []).filter((id) => id !== tributaryRealmId);
+  tributary.enemyRealmIds = (tributary.enemyRealmIds || []).filter((id) => id !== suzerainRealmId);
+  suzerain.embargoedRealmIds = (suzerain.embargoedRealmIds || []).filter((id) => id !== tributaryRealmId);
+  tributary.embargoedRealmIds = (tributary.embargoedRealmIds || []).filter((id) => id !== suzerainRealmId);
+  const truceRecoveryYears = Math.max(3, Math.min(8, Math.round(anchoredWarScore / 15)));
+  setRealmTruce(suzerainRealmId, tributaryRealmId, truceRecoveryYears, w);
+
+  suzerain.diplomaticRelations = suzerain.diplomaticRelations || {};
+  tributary.diplomaticRelations = tributary.diplomaticRelations || {};
+  suzerain.diplomaticRelations[tributaryRealmId] = Math.max(-15, suzerain.diplomaticRelations[tributaryRealmId] ?? -15);
+  tributary.diplomaticRelations[suzerainRealmId] = Math.max(-25, tributary.diplomaticRelations[suzerainRealmId] ?? -25);
+
+  const pctLabel = Math.round(clampedRate * 100);
+  const summary = `${tributary.name} bound itself as a Tributary State of ${suzerain.name} (War Score ${anchoredWarScore}, Bondage Grip ${bondageScore}/100), remitting ${pctLabel}% of monthly Crown revenues until suzerain leverage erodes or tyranny breaks the compact.`;
+  if (opts?.logHistory) {
+    if (!w.history) w.history = [];
+    w.history.push({
+      id: generateFeudalId('hist_tributary'),
+      year: curYear,
+      title: `Tributary Accord: ${tributary.name} & ${suzerain.name}`,
+      category: 'Diplomacy',
+      description: summary,
+      primaryActorId: suzerain.rulerId,
+      secondaryActorId: tributary.rulerId,
+      realmId: suzerainRealmId,
+    });
+  }
+  return { success: true, summary };
+}
+
+export function decideAutomaticSubjugationOrTributary(
+  victorRealmId: string | undefined,
+  loserRealmId: string | undefined,
+  war: { casusBelli?: string } | undefined,
+  w: WorldState
+): 'vassalize' | 'tributary' | 'none' {
+  const elig = isEligibleMinorRealmForSubjugation(victorRealmId, loserRealmId, w);
+  if (!elig.eligible || !victorRealmId || !loserRealmId) return 'none';
+
+  const victorRealm = w.realms?.find((r) => r.id === victorRealmId);
+  const loserRealm = w.realms?.find((r) => r.id === loserRealmId);
+  if (!victorRealm || !loserRealm) return 'none';
+  if (loserRealmId === w.playerRealmId) return 'tributary';
+
+  const victorMonarch = victorRealm.rulerId ? w.characters?.find((c) => c.id === victorRealm.rulerId && c.isAlive !== false) : undefined;
+  const cbText = String(war?.casusBelli || '');
+  const sameReligion = Boolean(victorRealm.religion && loserRealm.religion && victorRealm.religion === loserRealm.religion);
+  const sameCulture = Boolean(victorRealm.culture && loserRealm.culture && victorRealm.culture === loserRealm.culture);
+  const highOverextension = (victorRealm.overextensionScore || 0) >= 42;
+  const isAlreadyTributary = loserRealm.suzerainRealmId === victorRealmId;
+
+  if (/Subjugation/i.test(cbText)) {
+    return 'vassalize';
+  }
+  if (/Border Raid/i.test(cbText)) {
+    return 'tributary';
+  }
+  if (isAlreadyTributary) {
+    return 'vassalize';
+  }
+  if (highOverextension || (!sameReligion && !sameCulture)) {
+    return 'tributary';
+  }
+  if (
+    elig.loserCountyCount <= 2 &&
+    (sameCulture || sameReligion) &&
+    (victorMonarch?.aiArchetype === 'Warmonger Vanguard' ||
+      victorMonarch?.aiArchetype === 'Gluttonous Usurper' ||
+      victorMonarch?.aiArchetype === 'Hedonistic Tyrant' ||
+      elig.victorCountyCount >= Math.max(5, elig.loserCountyCount * 2))
+  ) {
+    return 'vassalize';
+  }
+  return 'tributary';
+}
+
+export function snapshotBurgStateOwnership(w: WorldState): Map<string, { stateId: string; wasCapital: boolean }> {
+  const snap = new Map<string, { stateId: string; wasCapital: boolean }>();
+  for (const b of w.burgs || []) {
+    snap.set(b.id, { stateId: b.stateId, wasCapital: Boolean(b.isCapital) });
+  }
+  return snap;
+}
+
+export function collectTransferredBurgs(
+  w: WorldState,
+  prevSnap: Map<string, { stateId: string; wasCapital: boolean }>,
+  targetRealmId?: string,
+  fallbackHoldingIds?: Iterable<string>
+): Array<{ id: string; name: string; wasCapital: boolean; population: number }> {
+  const found = new Map<string, { id: string; name: string; wasCapital: boolean; population: number }>();
+  for (const b of w.burgs || []) {
+    const prev = prevSnap.get(b.id);
+    if (!prev) continue;
+    if (prev.stateId !== b.stateId && (!targetRealmId || b.stateId === targetRealmId)) {
+      found.set(b.id, {
+        id: b.id,
+        name: b.name,
+        wasCapital: prev.wasCapital || b.type === 'Capital Citadel',
+        population: b.population || 0,
+      });
+    }
+  }
+  if (fallbackHoldingIds) {
+    for (const hid of fallbackHoldingIds) {
+      const b = (w.burgs || []).find((bg) => bg.id === hid || `holding_${bg.id}` === hid || hid.endsWith(bg.id));
+      if (b && !found.has(b.id)) {
+        const prev = prevSnap.get(b.id);
+        found.set(b.id, {
+          id: b.id,
+          name: b.name,
+          wasCapital: Boolean(prev?.wasCapital || b.isCapital || b.type === 'Capital Citadel'),
+          population: b.population || 0,
+        });
+      }
+    }
+  }
+  return Array.from(found.values()).sort(
+    (a, b) => Number(b.wasCapital) - Number(a.wasCapital) || b.population - a.population || a.name.localeCompare(b.name)
+  );
+}
+
+export function formatTransferredSettlementsSummary(
+  burgs: Array<{ id: string; name: string; wasCapital: boolean; population: number }>,
+  verb = 'ceded'
+): string {
+  if (burgs.length === 0) return '';
+  if (burgs.length === 1) return `${burgs[0].name} ${verb}`;
+  if (burgs.length <= 4) {
+    const names = burgs.map((b) => b.name);
+    return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]} ${verb}`;
+  }
+  const lead = burgs[0].name;
+  const rest = burgs.slice(1).map((b) => b.name);
+  return `${lead} + ${rest.length} surrounding burgs (${rest.join(', ')}) ${verb}`;
 }

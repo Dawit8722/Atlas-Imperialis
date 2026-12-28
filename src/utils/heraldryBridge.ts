@@ -1,15 +1,20 @@
 import {
   BaseShape,
+  CHARGE_META,
   CadetBranchOptions,
   ChargeId,
   HeraldicFill,
+  HeraldicRankTier,
   HeraldryConfig,
   HeraldryOptions,
   HeraldryResult,
+  RenderAchievementOptions,
   TinctureName,
   createCadetBranch,
   generateHeraldry,
+  getChargeMeta,
   impaleArms,
+  renderAchievementSvg,
   renderHeraldry,
   toDataUrl,
 } from '../engine/heraldry';
@@ -75,7 +80,7 @@ export function cloneHeraldryConfig(cfg: HeraldryConfig): HeraldryConfig {
     field: { ...cfg.field },
     ordinary: { ...cfg.ordinary },
     charge: cfg.charge ? { ...cfg.charge } : null,
-    cadency: cfg.cadency.map((m) => ({ ...m })),
+    cadency: cfg.cadency.length > 0 ? cfg.cadency.map((m) => ({ ...m })) : [],
     lineage: { ...cfg.lineage },
     marshalling: cfg.marshalling
       ? {
@@ -105,7 +110,9 @@ export function configToCoatOfArmsData(res: HeraldryResult): CoatOfArmsData {
       : config.ordinary?.tincture && FILL_COLORS[config.ordinary.tincture]
         ? FILL_COLORS[config.ordinary.tincture].bg
         : primaryPalette.fg;
-  const symbol = config.charge ? CHARGE_GLYPH[config.charge.type] || '🛡️' : '🛡️';
+  const symbol = config.charge
+    ? (CHARGE_GLYPH as Record<string, string | undefined>)[config.charge.type] || '🛡️'
+    : '🛡️';
   return {
     symbol,
     bg: primaryPalette.bg,
@@ -115,13 +122,18 @@ export function configToCoatOfArmsData(res: HeraldryResult): CoatOfArmsData {
   };
 }
 
-export function generateRealmHeraldry(seed: string, shape?: BaseShape): CoatOfArmsData {
+export function generateRealmHeraldry(
+  seed: string,
+  shape?: BaseShape,
+  skipSvg = false
+): CoatOfArmsData {
   const chosenShape = shape ?? pickDeterministicShape(seed, SOVEREIGN_SHAPES);
   const res = generateHeraldry(seed, {
     shape: chosenShape,
     allowFurs: false,
     allowComplexFields: false,
     simple: true,
+    skipSvg,
   });
   return configToCoatOfArmsData(res);
 }
@@ -165,9 +177,176 @@ export function getCoatOfArmsSignature(coa?: CoatOfArmsData): string {
   ].join('|');
 }
 
+interface HeraldrySimilarityTracker {
+  primaryCounts: Map<string, number>;
+  paletteCounts: Map<string, number>;
+  structureCounts: Map<string, number>;
+  chargeCounts: Map<string, number>;
+  sovereignChargeCounts: Map<string, number>;
+  sovereignCategoryCounts: Map<string, number>;
+  chargePrimaryCounts: Map<string, number>;
+  chargeTinctureCounts: Map<string, number>;
+  ordinaryComboCounts: Map<string, number>;
+}
+
+const similarityTrackerBySet = new WeakMap<Set<string>, HeraldrySimilarityTracker>();
+
+function getOrCreateTracker(usedSignatures: Set<string>): HeraldrySimilarityTracker {
+  let tracker = similarityTrackerBySet.get(usedSignatures);
+  if (!tracker) {
+    tracker = {
+      primaryCounts: new Map(),
+      paletteCounts: new Map(),
+      structureCounts: new Map(),
+      chargeCounts: new Map(),
+      sovereignChargeCounts: new Map(),
+      sovereignCategoryCounts: new Map(),
+      chargePrimaryCounts: new Map(),
+      chargeTinctureCounts: new Map(),
+      ordinaryComboCounts: new Map(),
+    };
+    similarityTrackerBySet.set(usedSignatures, tracker);
+  }
+  return tracker;
+}
+
+function bumpMap(map: Map<string, number>, key: string): void {
+  if (!key) return;
+  map.set(key, (map.get(key) || 0) + 1);
+}
+
+function getPaletteKey(cfg: HeraldryConfig): string {
+  const accent =
+    cfg.field.secondary ||
+    cfg.ordinary?.tincture ||
+    cfg.charge?.tincture ||
+    '';
+  return `${cfg.field.primary}|${accent}`;
+}
+
+function recordArmsSimilarity(
+  tracker: HeraldrySimilarityTracker,
+  coa: CoatOfArmsData | undefined,
+  isSovereign = false
+): void {
+  const cfg = coa?.config;
+  if (!cfg) return;
+  const primary = cfg.field.primary;
+  const division = cfg.field.division;
+  const ordType = cfg.ordinary?.type || 'none';
+  const ordTinc = cfg.ordinary?.tincture || '';
+  const chType = cfg.charge?.type || 'none';
+  const chTinc = cfg.charge?.tincture || (cfg.charge?.counterchanged ? 'counterchanged' : '');
+
+  bumpMap(tracker.primaryCounts, primary);
+  bumpMap(tracker.paletteCounts, getPaletteKey(cfg));
+  bumpMap(tracker.structureCounts, `${division}|${ordType}`);
+  bumpMap(tracker.chargeCounts, chType);
+  if (ordType !== 'none') {
+    bumpMap(tracker.ordinaryComboCounts, `${ordType}|${ordTinc}`);
+  }
+  if (cfg.charge) {
+    bumpMap(tracker.chargePrimaryCounts, `${chType}|${primary}`);
+    bumpMap(tracker.chargeTinctureCounts, `${chType}|${chTinc}`);
+    if (isSovereign) {
+      bumpMap(tracker.sovereignChargeCounts, chType);
+      const cat = getChargeMeta(cfg.charge.type)?.category;
+      if (cat) bumpMap(tracker.sovereignCategoryCounts, cat);
+    }
+  } else if (isSovereign) {
+    bumpMap(tracker.sovereignChargeCounts, 'none');
+  }
+}
+
+function scoreArmsSimilarity(
+  tracker: HeraldrySimilarityTracker,
+  coa: CoatOfArmsData,
+  isSovereign = false
+): number {
+  const cfg = coa.config;
+  if (!cfg) return 0;
+  let penalty = 0;
+
+  const primary = cfg.field.primary;
+  const division = cfg.field.division;
+  const ordType = cfg.ordinary?.type || 'none';
+  const ordTinc = cfg.ordinary?.tincture || '';
+  const chType = cfg.charge?.type || 'none';
+  const chTinc = cfg.charge?.tincture || (cfg.charge?.counterchanged ? 'counterchanged' : '');
+
+  penalty += (tracker.primaryCounts.get(primary) || 0) * 4;
+  penalty += (tracker.paletteCounts.get(getPaletteKey(cfg)) || 0) * 15;
+
+  const structCount = tracker.structureCounts.get(`${division}|${ordType}`) || 0;
+  penalty += structCount * (division === 'plain' && ordType === 'none' ? 8 : 14);
+
+  if (ordType !== 'none') {
+    penalty += (tracker.ordinaryComboCounts.get(`${ordType}|${ordTinc}`) || 0) * 20;
+  }
+
+  if (cfg.charge) {
+    penalty += (tracker.chargePrimaryCounts.get(`${chType}|${primary}`) || 0) * 52;
+    penalty += (tracker.chargeTinctureCounts.get(`${chType}|${chTinc}`) || 0) * 34;
+    penalty += (tracker.chargeCounts.get(chType) || 0) * 22;
+    if (isSovereign) {
+      penalty += (tracker.sovereignChargeCounts.get(chType) || 0) * 56;
+      const cat = getChargeMeta(cfg.charge.type)?.category;
+      if (cat) {
+        penalty += (tracker.sovereignCategoryCounts.get(cat) || 0) * 14;
+      }
+    }
+  } else {
+    penalty += (tracker.chargeCounts.get('none') || 0) * 18;
+    if (isSovereign) {
+      penalty += (tracker.sovereignChargeCounts.get('none') || 0) * 36;
+    }
+  }
+
+  return penalty;
+}
+
+/**
+ * Collects all active Coat of Arms signatures across a WorldState and primes the visual
+ * similarity tracker so newly minted realms, houses, and baronies diverge from existing banners.
+ */
+export function buildUsedHeraldrySet(world?: Partial<WorldState> | null): Set<string> {
+  const usedSignatures = new Set<string>();
+  if (!world) return usedSignatures;
+  const tracker = getOrCreateTracker(usedSignatures);
+
+  const register = (coa: CoatOfArmsData | undefined, isSovereign = false) => {
+    if (!coa) return;
+    const sig = getCoatOfArmsSignature(coa);
+    if (!sig || usedSignatures.has(sig)) return;
+    usedSignatures.add(sig);
+    recordArmsSimilarity(tracker, coa, isSovereign);
+  };
+
+  for (const r of world.realms || []) {
+    register(r.heraldry, true);
+    register(r.coatOfArms, true);
+  }
+  for (const ch of world.characters || []) {
+    register(ch.coatOfArms, ch.role === 'Monarch');
+  }
+  if (world.cadetHouses) {
+    for (const cadet of Object.values(world.cadetHouses)) {
+      register(cadet?.coatOfArms, false);
+    }
+  }
+  for (const co of world.counties || []) {
+    register(co.coatOfArms, false);
+  }
+  for (const b of world.burgs || []) {
+    register(b.coatOfArms, false);
+  }
+  return usedSignatures;
+}
+
 /**
  * Generates a deterministic Coat of Arms guaranteed not to collide with any signature
- * already in `usedSignatures`. Registers the chosen signature in `usedSignatures`.
+ * already in `usedSignatures`, while strongly minimizing repeated charges, tincture
+ * palettes, and ordinary combinations across houses and sovereign realms.
  */
 export function generateUniqueHouseHeraldry(
   baseSeed: string,
@@ -179,25 +358,48 @@ export function generateUniqueHouseHeraldry(
     shape?: BaseShape;
   } = {}
 ): CoatOfArmsData {
+  const tracker = getOrCreateTracker(usedSignatures);
+  let bestCandidate: CoatOfArmsData | null = null;
+  let bestSig = '';
+  let bestPenalty = Infinity;
+
   for (let attempt = 0; attempt < 64; attempt++) {
     const saltedSeed = attempt === 0 ? baseSeed : `${baseSeed}_hvar_${attempt * 37 + 13}`;
     const candidate = options.isSovereign
-      ? generateRealmHeraldry(saltedSeed, options.shape)
+      ? generateRealmHeraldry(saltedSeed, options.shape, true)
       : generateNobleArms(saltedSeed, {
           gender: options.gender,
           isLanded: options.isLanded ?? true,
           shape: options.shape,
+          skipSvg: true,
         });
     const sig = getCoatOfArmsSignature(candidate);
     if (!usedSignatures.has(sig)) {
-      usedSignatures.add(sig);
-      return candidate;
+      const penalty = scoreArmsSimilarity(tracker, candidate, Boolean(options.isSovereign));
+      if (penalty < bestPenalty) {
+        bestPenalty = penalty;
+        bestCandidate = candidate;
+        bestSig = sig;
+      }
+      if (penalty === 0) break;
     }
   }
+
+  if (bestCandidate) {
+    usedSignatures.add(bestSig);
+    recordArmsSimilarity(tracker, bestCandidate, Boolean(options.isSovereign));
+    return bestCandidate;
+  }
+
   const fallback = options.isSovereign
-    ? generateRealmHeraldry(`${baseSeed}_fallback_${usedSignatures.size}`)
-    : generateNobleArms(`${baseSeed}_fallback_${usedSignatures.size}`, { isLanded: true });
+    ? generateRealmHeraldry(`${baseSeed}_fallback_${usedSignatures.size}`, options.shape, true)
+    : generateNobleArms(`${baseSeed}_fallback_${usedSignatures.size}`, {
+        isLanded: true,
+        shape: options.shape,
+        skipSvg: true,
+      });
   usedSignatures.add(getCoatOfArmsSignature(fallback));
+  recordArmsSimilarity(tracker, fallback, Boolean(options.isSovereign));
   return fallback;
 }
 
@@ -265,6 +467,11 @@ export function promoteHeirArmsToHead(
 const SVG_CACHE = new Map<string, HeraldryResult>();
 const MAX_SVG_CACHE = 400;
 
+export function clearHeraldryCaches(): void {
+  SVG_CACHE.clear();
+  CANVAS_IMG_CACHE.clear();
+}
+
 export function resolveHeraldryResult(
   coatOfArms: CoatOfArmsData | undefined,
   fallbackSeed: string,
@@ -291,6 +498,71 @@ export function resolveHeraldryResult(
   if (cached) return cached;
 
   const result = renderHeraldry(cfg, { width, height, sheen, outline });
+  if (SVG_CACHE.size >= MAX_SVG_CACHE) {
+    const firstKey = SVG_CACHE.keys().next().value;
+    if (firstKey !== undefined) SVG_CACHE.delete(firstKey);
+  }
+  SVG_CACHE.set(key, result);
+  return result;
+}
+
+export function mapTitleTierToRankTier(tier?: TitleTier): HeraldicRankTier {
+  switch (tier) {
+    case 'Emperor':
+      return 'emperor';
+    case 'King':
+      return 'king';
+    case 'Duke':
+      return 'duke';
+    case 'Count':
+      return 'count';
+    case 'Baron':
+      return 'baron';
+    case 'Mayor':
+      return 'mayor';
+    default:
+      return 'commoner';
+  }
+}
+
+export function resolveAchievementResult(
+  coatOfArms: CoatOfArmsData | undefined,
+  fallbackSeed: string,
+  options: RenderAchievementOptions & { shape?: BaseShape } = {}
+): HeraldryResult {
+  const width = options.width ?? 280;
+  const height = options.height ?? 300;
+  const rankTier = options.rankTier ?? 'king';
+  const motto = options.motto ?? '';
+  const showSupporters = options.showSupporters ?? true;
+  const sheen = options.sheen ?? true;
+  const outline = options.outline ?? true;
+
+  let cfg: HeraldryConfig;
+  if (coatOfArms?.config) {
+    cfg = options.shape && coatOfArms.config.shape !== options.shape
+      ? { ...coatOfArms.config, shape: options.shape }
+      : coatOfArms.config;
+  } else {
+    cfg = generateHeraldry(fallbackSeed, {
+      shape: options.shape ?? pickDeterministicShape(fallbackSeed, NOBLE_SHAPES),
+    }).config;
+  }
+
+  const key = `ach|${JSON.stringify(cfg)}|${rankTier}|${motto}|${showSupporters ? 1 : 0}|${width}x${height}`;
+  const cached = SVG_CACHE.get(key);
+  if (cached) return cached;
+
+  const result = renderAchievementSvg(cfg, {
+    ...options,
+    width,
+    height,
+    rankTier,
+    motto,
+    showSupporters,
+    sheen,
+    outline,
+  });
   if (SVG_CACHE.size >= MAX_SVG_CACHE) {
     const firstKey = SVG_CACHE.keys().next().value;
     if (firstKey !== undefined) SVG_CACHE.delete(firstKey);
@@ -385,7 +657,7 @@ export function getCachedHeraldryCanvasImage(
 
   const res = renderHeraldry(
     { ...cfg, shape: 'heater' },
-    { width: 64, height: 76, sheen: true, outline: false }
+    { width: 160, height: 192, sheen: true, outline: false }
   );
   const img = new Image();
   const entry: CachedCanvasHeraldry = { img, loaded: false };
@@ -474,6 +746,14 @@ export function resolveTitleTier(char?: Partial<Character> | null): TitleTier {
     case 'Steward':
     case 'Spymaster':
     case 'Court Chaplain':
+    case 'Grand Admiral':
+    case 'Master of the Mint':
+    case 'High Archivist':
+    case 'Lord Constable':
+    case 'Caravan Warden':
+    case 'Grand Inquisitor':
+    case 'High Almoner':
+    case 'Keeper of Rites':
     case 'Court Champion':
     case 'High Inquisitor':
     case 'Exiled Claimant':
@@ -537,6 +817,15 @@ export function isNobleOrigin(char?: Partial<Character> | null): boolean {
   return true;
 }
 
+const STRICT_ROYAL_ROLES = new Set<CourtRole>([
+  'Monarch',
+  'Crown Heir',
+  'Cadet Prince',
+  'Cadet Princess',
+  'Royal Uncle',
+  'Dowager Regent',
+]);
+
 export function isRoyalHouseMember(
   char: Partial<Character>,
   realm?: Realm,
@@ -546,20 +835,125 @@ export function isRoyalHouseMember(
   const effectiveMonarch = monarch;
   if (effectiveMonarch && char.id === effectiveMonarch.id) return true;
   const royalHouse = effectiveMonarch?.houseName;
-  if (royalHouse && char.houseName === royalHouse) {
-    return true;
+  if (royalHouse) {
+    if (char.houseName) {
+      return char.houseName === royalHouse;
+    }
+    return Boolean(char.role && STRICT_ROYAL_ROLES.has(char.role));
   }
-  if (char.role && ROYAL_FAMILY_ROLES.has(char.role)) {
+  if (char.role && STRICT_ROYAL_ROLES.has(char.role)) {
     return true;
   }
   void realm;
   return false;
 }
 
-export function canFoundCadetBranch(char?: Partial<Character> | null): boolean {
+export const BARON_OR_HIGHER_TIERS: ReadonlySet<string> = new Set([
+  'Baron',
+  'Count',
+  'Duke',
+  'King',
+  'Emperor',
+]);
+
+const POWERBASE_TIER_SCORE: Record<string, number> = {
+  Emperor: 100,
+  King: 82,
+  Duke: 60,
+  Count: 42,
+  Baron: 26,
+  Mayor: 18,
+  Bishop: 20,
+  Commoner: 8,
+};
+
+export function hasBaronOrHigherTitle(char?: Partial<Character> | null): boolean {
+  if (!char) return false;
+  return BARON_OR_HIGHER_TIERS.has(String(char.titleTier || ''));
+}
+
+/**
+ * Computes an individual's standalone feudal powerbase & influence score
+ * (independent of spouse) for marriage type and cadet-branch parity checks.
+ */
+export function getCharacterIndividualPowerbase(
+  char?: Partial<Character> | null,
+  world?: { holdings?: Array<{ ownerId?: string }>; burgs?: Array<{ ownerId?: string }>; realms?: Array<{ rulerId?: string }> } | null
+): number {
+  if (!char) return 0;
+  let score = POWERBASE_TIER_SCORE[String(char.titleTier || '')] ?? 10;
+  if (char.role === 'Monarch') score = Math.max(score, 85);
+  else if (char.role === 'Crown Heir' || char.role === 'Heir') score += 12;
+  else if (['Chancellor', 'Marshal', 'Steward', 'Spymaster', 'Court Chaplain', 'Grand Admiral', 'Master of the Mint', 'High Archivist', 'Lord Constable', 'Caravan Warden'].includes(String(char.role || ''))) {
+    score += 10;
+  }
+
+  const heldCount =
+    world && char.id
+      ? (world.holdings || []).filter((h) => h.ownerId === char.id).length
+      : (char.heldHoldingIds || []).length;
+  const burgCount =
+    world && char.id
+      ? (world.burgs || []).filter((b) => b.ownerId === char.id).length
+      : 0;
+  score += Math.min(42, heldCount * 14);
+  score += Math.min(36, burgCount * 12);
+  score += Math.min(40, Math.max(0, (char.prestige || 0) / 25));
+  score += Math.min(24, Math.max(0, (char.treasury || 0) / 60));
+  score += Math.min(24, Math.max(0, (char.menAtArms || 0) / 45));
+  if (world && char.id && (world.realms || []).some((r) => r.rulerId === char.id)) {
+    score += 18;
+  }
+  return Math.round(score * 10) / 10;
+}
+
+/**
+ * Returns true when husband and wife hold comparable individual powerbases & influence.
+ * When unbalanced, marriages follow traditional matrilineal / patrilineal inheritance instead.
+ */
+export function haveSimilarPowerbaseAndInfluence(
+  charA?: Partial<Character> | null,
+  charB?: Partial<Character> | null,
+  world?: { holdings?: Array<{ ownerId?: string }>; burgs?: Array<{ ownerId?: string }>; realms?: Array<{ rulerId?: string }> } | null
+): boolean {
+  if (!charA || !charB) return false;
+  const pA = getCharacterIndividualPowerbase(charA, world);
+  const pB = getCharacterIndividualPowerbase(charB, world);
+  const maxP = Math.max(pA, pB);
+  const minP = Math.min(pA, pB);
+  if (minP < 24 || maxP <= 0) return false;
+  const ratio = minP / maxP;
+  const gap = maxP - minP;
+  return ratio >= 0.72 && gap <= Math.max(18, maxP * 0.28);
+}
+
+/**
+ * Canonical cadet branch eligibility:
+ * 1) Character must be alive, non-Monarch, and hold the title of Baron or higher.
+ * 2) When world context is provided, the couple (husband & wife) must hold similar
+ *    individual powerbases and influence; otherwise inheritance stays matrilineal/patrilineal.
+ */
+export function canFoundCadetBranch(
+  char?: Partial<Character> | null,
+  world?: { characters?: Character[]; holdings?: Array<{ ownerId?: string }>; burgs?: Array<{ ownerId?: string }>; realms?: Array<{ rulerId?: string }> } | null,
+  spouseOverride?: Partial<Character> | null
+): boolean {
   if (!char || char.isAlive === false) return false;
   if (char.role === 'Monarch') return false;
-  return isNobleOrigin(char) || Boolean(char.hasPersonalBanner);
+  if (!hasBaronOrHigherTitle(char)) return false;
+
+  if (world || spouseOverride) {
+    const spouse =
+      spouseOverride ??
+      (char.spouseId
+        ? (world?.characters || []).find((c) => c.id === char.spouseId && c.isAlive !== false)
+        : undefined);
+    if (!spouse || spouse.isAlive === false) return false;
+    if (char.gender && spouse.gender && char.gender === spouse.gender) return false;
+    if (!haveSimilarPowerbaseAndInfluence(char, spouse, world)) return false;
+  }
+
+  return true;
 }
 
 export type HeraldStatusMode =
@@ -660,14 +1054,37 @@ export function renderUnheraldedSealSvg(width = 200, height = 240): string {
  * 4. Lower-rank nobles use their House's heraldry; commoners hold none unless bestowed.
  * 5. Duchy & County flags strictly match the ruling Duke's or Count's banner.
  */
+function assignArmsIfChanged(
+  target: { coatOfArms?: CoatOfArmsData },
+  source: CoatOfArmsData | undefined
+): void {
+  if (!source) {
+    if (target.coatOfArms !== undefined) target.coatOfArms = undefined;
+    return;
+  }
+  if (
+    target.coatOfArms?.config &&
+    source.config &&
+    getCoatOfArmsSignature(target.coatOfArms) === getCoatOfArmsSignature(source) &&
+    target.coatOfArms.config.shape === source.config.shape
+  ) {
+    return;
+  }
+  target.coatOfArms = cloneCoatOfArmsData(source);
+}
+
 export function syncWorldBanners(world: WorldState): void {
   const realms = world.realms || [];
   const characters = world.characters || [];
   const counties = world.counties || [];
 
-  const realmMap = new Map<string, Realm>(realms.map((r) => [r.id, r]));
+  const realmMap = new Map<string, Realm>();
+  for (let i = 0; i < realms.length; i++) realmMap.set(realms[i].id, realms[i]);
+  const charById = new Map<string, Character>();
+  for (let i = 0; i < characters.length; i++) charById.set(characters[i].id, characters[i]);
   const monarchByRealm = new Map<string, Character>();
   const houseHeadArms = new Map<string, CoatOfArmsData>();
+  const houseHeadRank = new Map<string, number>();
 
   const tierRank = (c: Character): number => {
     const t = resolveTitleTier(c);
@@ -680,11 +1097,15 @@ export function syncWorldBanners(world: WorldState): void {
     return 0;
   };
 
+  let usedSigs: Set<string> | null = null;
+  const getUsedSigs = (): Set<string> => {
+    if (!usedSigs) usedSigs = buildUsedHeraldrySet(world);
+    return usedSigs;
+  };
+
   // 1. Sync Sovereigns & Kingdom Flags (simple Royal House banner)
   for (const realm of realms) {
-    const monarch =
-      characters.find((c) => c.id === realm.rulerId && c.isAlive !== false) ||
-      characters.find((c) => c.id === realm.rulerId);
+    const monarch = realm.rulerId ? charById.get(realm.rulerId) : undefined;
 
     if (monarch) {
       monarchByRealm.set(realm.id, monarch);
@@ -692,54 +1113,71 @@ export function syncWorldBanners(world: WorldState): void {
       monarch.hasPersonalBanner = true;
 
       if (realm.customHeraldry && realm.heraldry?.config) {
-        realm.coatOfArms = cloneCoatOfArmsData(realm.heraldry);
+        assignArmsIfChanged(realm, realm.heraldry);
         if (!monarch.customHeraldry) {
-          monarch.coatOfArms = cloneCoatOfArmsData(realm.heraldry);
+          assignArmsIfChanged(monarch, realm.heraldry);
         }
       } else {
         if (!monarch.coatOfArms?.config) {
           monarch.coatOfArms = realm.heraldry?.config
             ? cloneCoatOfArmsData(realm.heraldry)
-            : generateRealmHeraldry(`${realm.id}_House_${monarch.houseName || realm.name}`);
+            : generateUniqueHouseHeraldry(`${realm.id}_House_${monarch.houseName || realm.name}`, getUsedSigs(), {
+                isSovereign: true,
+              });
         }
-        realm.heraldry = cloneCoatOfArmsData(monarch.coatOfArms);
-        realm.coatOfArms = cloneCoatOfArmsData(monarch.coatOfArms);
+        if (monarch.coatOfArms) {
+          if (
+            !realm.heraldry?.config ||
+            getCoatOfArmsSignature(realm.heraldry) !== getCoatOfArmsSignature(monarch.coatOfArms)
+          ) {
+            realm.heraldry = cloneCoatOfArmsData(monarch.coatOfArms);
+          }
+          assignArmsIfChanged(realm, monarch.coatOfArms);
+        }
       }
       if (monarch.houseName) {
-        houseHeadArms.set(
-          `${realm.id}::${monarch.houseName}`,
-          cloneCoatOfArmsData(monarch.coatOfArms || realm.heraldry)
-        );
+        const hk = `${realm.id}::${monarch.houseName}`;
+        const hArms = monarch.coatOfArms || realm.heraldry;
+        if (hArms) {
+          houseHeadArms.set(hk, hArms);
+          houseHeadRank.set(hk, 7);
+        }
       }
     } else if (realm.heraldry?.config) {
-      realm.coatOfArms = cloneCoatOfArmsData(realm.heraldry);
+      assignArmsIfChanged(realm, realm.heraldry);
     }
   }
 
-  // 2. Register canonical house arms from highest-ranking living nobles / cadet houses
+  // 2. Register canonical house arms from highest-ranking nobles / cadet houses in O(N)
   if (world.cadetHouses) {
     for (const [hName, cadet] of Object.entries(world.cadetHouses)) {
       if (cadet.coatOfArms?.config) {
-        const founder = characters.find((c) => c.id === cadet.founderId);
+        const founder = cadet.founderId ? charById.get(cadet.founderId) : undefined;
         const rId = founder?.realmId;
         if (rId) {
-          houseHeadArms.set(`${rId}::${hName}`, cloneCoatOfArmsData(cadet.coatOfArms));
+          const hk = `${rId}::${hName}`;
+          houseHeadArms.set(hk, cadet.coatOfArms);
+          houseHeadRank.set(hk, 7);
         }
       }
     }
   }
 
-  const sortedChars = characters.slice().sort((a, b) => tierRank(b) - tierRank(a));
-  for (const ch of sortedChars) {
-    if (!ch.houseName || !isNobleOrigin(ch)) continue;
+  for (let i = 0; i < characters.length; i++) {
+    const ch = characters[i];
+    if (!ch.houseName || !ch.coatOfArms?.config || !isNobleOrigin(ch)) continue;
     const key = `${ch.realmId}::${ch.houseName}`;
-    if (!houseHeadArms.has(key) && ch.coatOfArms?.config) {
-      houseHeadArms.set(key, cloneCoatOfArmsData(ch.coatOfArms));
+    const r = tierRank(ch);
+    const prevR = houseHeadRank.get(key) ?? -1;
+    if (r > prevR) {
+      houseHeadRank.set(key, r);
+      houseHeadArms.set(key, ch.coatOfArms);
     }
   }
 
   // 3. Apply Rank, Royal Family, Cadet, and Commoner Rules to all characters
-  for (const ch of characters) {
+  for (let i = 0; i < characters.length; i++) {
+    const ch = characters[i];
     const realm = realmMap.get(ch.realmId);
     const monarch = monarchByRealm.get(ch.realmId);
     const tier = resolveTitleTier(ch);
@@ -747,8 +1185,6 @@ export function syncWorldBanners(world: WorldState): void {
 
     const nobleOrigin = isNobleOrigin(ch);
     ch.isNobleHouse = nobleOrigin;
-
-    const royal = isRoyalHouseMember(ch, realm, monarch);
 
     if (monarch && ch.id === monarch.id) {
       ch.hasPersonalBanner = true;
@@ -779,14 +1215,19 @@ export function syncWorldBanners(world: WorldState): void {
         ch.coatOfArms =
           nobleOrigin && baseArms
             ? differenceCadetHouseArms(baseArms, key, `${ch.houseName}_${ch.id}`)
-            : generateNobleArms(`bestowed_${ch.id}_${ch.name}`, { gender: ch.gender, isLanded: true, allowFurs: false });
+            : generateUniqueHouseHeraldry(`bestowed_${ch.id}_${ch.name}`, getUsedSigs(), {
+                gender: ch.gender,
+                isLanded: true,
+              });
       }
       continue;
     }
 
+    const royal = isRoyalHouseMember(ch, realm, monarch);
+
     // Royal Family (who did NOT form a cadet branch) always use the Royal House's banner
     if (royal && monarch?.coatOfArms?.config) {
-      ch.coatOfArms = cloneCoatOfArmsData(monarch.coatOfArms);
+      assignArmsIfChanged(ch, monarch.coatOfArms);
       ch.hasPersonalBanner = false;
       continue;
     }
@@ -797,16 +1238,15 @@ export function syncWorldBanners(world: WorldState): void {
       ch.hasPersonalBanner = true;
       if (!ch.coatOfArms?.config) {
         const key = `${ch.realmId}::${ch.houseName}`;
-        if (!houseHeadArms.has(key)) {
-          houseHeadArms.set(
-            key,
-            generateNobleArms(`house_${ch.realmId}_${ch.houseName}`, {
-              gender: ch.gender,
-              isLanded: true,
-            })
-          );
+        let arms = houseHeadArms.get(key);
+        if (!arms) {
+          arms = generateUniqueHouseHeraldry(`house_${ch.realmId}_${ch.houseName}`, getUsedSigs(), {
+            gender: ch.gender,
+            isLanded: true,
+          });
+          houseHeadArms.set(key, arms);
         }
-        ch.coatOfArms = cloneCoatOfArmsData(houseHeadArms.get(key)!);
+        assignArmsIfChanged(ch, arms);
       }
       continue;
     }
@@ -815,38 +1255,36 @@ export function syncWorldBanners(world: WorldState): void {
     if (nobleOrigin) {
       // Noble house lower rank without cadet branch -> uses their house's heraldry
       const key = `${ch.realmId}::${ch.houseName}`;
-      if (!houseHeadArms.has(key)) {
-        houseHeadArms.set(
-          key,
-          generateNobleArms(`house_${ch.realmId}_${ch.houseName}`, {
-            gender: ch.gender,
-            isLanded: false,
-          })
-        );
+      let arms = houseHeadArms.get(key);
+      if (!arms) {
+        arms = generateUniqueHouseHeraldry(`house_${ch.realmId}_${ch.houseName}`, getUsedSigs(), {
+          gender: ch.gender,
+          isLanded: false,
+        });
+        houseHeadArms.set(key, arms);
       }
-      ch.coatOfArms = cloneCoatOfArmsData(houseHeadArms.get(key)!);
+      assignArmsIfChanged(ch, arms);
       ch.hasPersonalBanner = false;
     } else {
       // Non-noble commoner without bestowed banner -> NO herald
-      ch.coatOfArms = undefined;
+      if (ch.coatOfArms !== undefined) ch.coatOfArms = undefined;
       ch.hasPersonalBanner = false;
     }
   }
 
   // 4. Duchy & County flags strictly use the ruling Duke's or Count's banner unless customized
-  for (const county of counties) {
+  for (let i = 0; i < counties.length; i++) {
+    const county = counties[i];
     if (county.customHeraldry && county.coatOfArms?.config) {
       continue;
     }
-    const countyRuler =
-      characters.find((c) => c.id === county.rulerId && c.isAlive !== false) ||
-      characters.find((c) => c.id === county.rulerId);
+    const countyRuler = county.rulerId ? charById.get(county.rulerId) : undefined;
     const realm = realmMap.get(county.realmId);
     const bannerSource = countyRuler?.coatOfArms?.config
       ? countyRuler.coatOfArms
       : realm?.heraldry?.config
       ? realm.heraldry
       : undefined;
-    county.coatOfArms = bannerSource ? cloneCoatOfArmsData(bannerSource) : undefined;
+    assignArmsIfChanged(county, bannerSource);
   }
 }

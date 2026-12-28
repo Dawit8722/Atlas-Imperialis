@@ -368,7 +368,31 @@ export const V17GrandStrategyPanels: React.FC<V17PanelsProps> = ({
     const selectedHolding =
       claimableHoldings.find((h) => h.id === targetHoldingId) || claimableHoldings[0];
     const selectedIsDeJure = selectedHolding ? isHoldingDeJure(selectedHolding) : false;
-    const fabricationCost = selectedIsDeJure ? 200 : 300;
+    const selectedBurg = selectedHolding
+      ? (world.burgs || []).find(
+          (b) => b.id === selectedHolding.id || `holding_${b.id}` === selectedHolding.id
+        )
+      : undefined;
+    const selectedOwnerRealm = selectedBurg?.stateId
+      ? (world.realms || []).find((r) => r.id === selectedBurg.stateId)
+      : undefined;
+    const selectedIsForeignCapital = Boolean(
+      selectedBurg &&
+        selectedBurg.stateId !== activeChar.realmId &&
+        (selectedBurg.isCapital ||
+          selectedBurg.type === 'Capital Citadel' ||
+          selectedOwnerRealm?.capitalBurgId === selectedBurg.id)
+    );
+    const selectedOwnerOtherBurgs = selectedBurg?.stateId
+      ? (world.burgs || []).filter((b) => b.stateId === selectedBurg.stateId && b.id !== selectedBurg.id).length
+      : 0;
+    const fabricationCost = selectedIsForeignCapital
+      ? selectedOwnerOtherBurgs >= 1
+        ? 850
+        : 650
+      : selectedIsDeJure
+      ? 200
+      : 300;
 
     const handleDeclareWar = (claim: Claim) => {
       const updated = cloneWorldState(world);
@@ -396,8 +420,16 @@ export const V17GrandStrategyPanels: React.FC<V17PanelsProps> = ({
             ? `DE JURE CLAIM: Charter asserted over ${holding.name}!`
             : `FABRICATED: Claim on ${holding.name} manufactured!`
         );
+      } else if (selectedIsForeignCapital && selectedOwnerOtherBurgs >= 2) {
+        emitNotify(
+          `BLOCKED: Cannot claim a foreign capital while ${selectedOwnerOtherBurgs} outer settlements remain unconquered.`
+        );
+      } else if (selectedIsForeignCapital && (actor.prestige || 0) < 450) {
+        emitNotify(
+          `FAILED: Claiming a foreign capital requires at least 450 Prestige and ${fabricationCost}g.`
+        );
       } else {
-        emitNotify(`FAILED: Insufficient gold treasury (requires ${fabricationCost}g).`);
+        emitNotify(`FAILED: Insufficient gold treasury (requires ${fabricationCost}g) or holding on cooldown.`);
       }
     };
 
@@ -526,7 +558,7 @@ export const V17GrandStrategyPanels: React.FC<V17PanelsProps> = ({
       const firstHolding = updated.holdings?.find((h) => h.ownerId === activeChar.id) || updated.holdings?.[0];
       if (!actor || !firstHolding) return;
 
-      const house = DynasticFeudEngine.createCadetBranch(actor, firstHolding, updated);
+      const house = DynasticFeudEngine.createCadetBranch(actor, firstHolding, updated, undefined, 'Royal Charter & Seat Grant');
       if (!house) {
         emitNotify('Only noble-house members or bannered nobles (non-monarch) may form a cadet branch.');
         return;
@@ -588,11 +620,25 @@ export const V17GrandStrategyPanels: React.FC<V17PanelsProps> = ({
                       <div className="min-w-0">
                         <div className="text-xs font-semibold text-stone-100 flex items-center gap-1.5">
                           <Crown className="w-3 h-3 text-amber-400 shrink-0" />
-                          <span className="truncate">{formatHouseDisplayName(house.name, true)}</span>
+                          <button
+                            type="button"
+                            onClick={() => onOpenHouse?.(house.name)}
+                            className="truncate hover:text-amber-300 underline decoration-amber-500/30 cursor-pointer"
+                          >
+                            {formatHouseDisplayName(house.name, true)}
+                          </button>
                         </div>
                         <div className="text-[11px] text-stone-400 truncate">
-                          Parent: {house.parentDynasty} · Founder: {founder?.name || 'Ancient Prince'}
+                          From House {house.parentDynasty}
+                          {house.connectedHouse ? ` & ${house.connectedHouse}` : ''} · {house.formationCause || 'Cadet Enfeoffment'}
+                          {house.foundedYear ? ` (${house.foundedYear} AC)` : ''} · Founder: {house.founderName || founder?.name || 'Noble Scion'}
+                          {house.seatName ? ` · Seat: ${house.seatName}` : ''}
                         </div>
+                        {house.formationSummary && (
+                          <div className="text-[10px] text-stone-300/85 line-clamp-2 mt-0.5">
+                            {house.formationSummary}
+                          </div>
+                        )}
                         {(house.coatOfArms?.blazon || founder?.coatOfArms?.blazon) && (
                           <div className="text-[10px] text-stone-500 italic truncate">
                             {house.coatOfArms?.blazon || founder?.coatOfArms?.blazon}
@@ -842,8 +888,10 @@ export const V17GrandStrategyPanels: React.FC<V17PanelsProps> = ({
         <CouncilConsensusPanel
           world={world}
           proposerId={activeChar.id}
+          realmId={activeChar.realmId}
           onUpdateWorld={onUpdateWorld}
           onNotify={onNotify}
+          onSelectCharacter={onSelectCharacter}
         />
 
         {/* Dynastic Marriage & Inter-State Inheritance Laws */}
@@ -990,13 +1038,48 @@ export const V17GrandStrategyPanels: React.FC<V17PanelsProps> = ({
                 onChange={(e) => setAccusedCrime(e.target.value as CrimeType)}
                 className="w-full p-1.5 bg-stone-950 border border-stone-800 rounded-lg text-xs text-stone-200"
               >
-                <option value="Treason">High Treason (Execution)</option>
-                <option value="Murder">Murder / Poisoning (Execution)</option>
-                <option value="Adultery">Adultery (Monastery)</option>
-                <option value="Embezzlement">Embezzlement (Fine)</option>
-                <option value="Heresy">Heresy (Monastery / Fire)</option>
-                <option value="Plot Against Liege">Plot Against Liege (Revocation)</option>
-                <option value="Refuse Levy">Refuse Levy (Revocation)</option>
+                <optgroup label="Sovereign & Political">
+                  <option value="Treason">High Treason (Execution)</option>
+                  <option value="Plot Against Liege">Plot Against Liege (Revocation)</option>
+                  <option value="Lèse-Majesté">Lèse-Majesté & Royal Defamation</option>
+                  <option value="Foreign Pension">Accepting Foreign Crown Pensions</option>
+                  <option value="Succession Fraud">Forging Succession Charters</option>
+                  <option value="Illegal Fortification">Unlicensed Castle Fortification</option>
+                  <option value="Private Warfare">Private Warfare (Breach of Peace)</option>
+                  <option value="Heir Abduction">Abduction of a Noble Heir</option>
+                  <option value="Seditious Libel">Seditious Libel & Pamphleteering</option>
+                </optgroup>
+                <optgroup label="Martial & Chivalric">
+                  <option value="Refuse Levy">Refuse Feudal Levy (Revocation)</option>
+                  <option value="Banner Desertion">Abandoning the Royal Standard</option>
+                  <option value="Ransom Betrayal">Breach of Knightly Ransom Parole</option>
+                  <option value="Plundering Allies">Sacking Friendly or Truce Lands</option>
+                  <option value="Unlawful Dueling">Illegal Trial by Steel / Duel</option>
+                  <option value="Border Raiding">Unauthorized Border Reiving</option>
+                </optgroup>
+                <optgroup label="Fiscal, Civic & Sacred">
+                  <option value="Embezzlement">Embezzlement (Fine)</option>
+                  <option value="Tax Evasion">Tax Evasion & Concealing Harvest</option>
+                  <option value="Bribery">Bribery & Judicial Corruption</option>
+                  <option value="Perjury">Perjury Before the Bench</option>
+                  <option value="Unlawful Enclosure">Unlawful Commons Enclosure</option>
+                  <option value="Usury Predation">Illegal Usury & Debt Bondage</option>
+                  <option value="Smuggling">Smuggling & Contraband</option>
+                  <option value="False Weights">Rigged Market Weights</option>
+                  <option value="Harbor Wrecking">False Beacon Wrecking</option>
+                  <option value="Simony">Simony & Selling Sacred Offices</option>
+                  <option value="Relic Forgery">Forging Relics & Indulgences</option>
+                  <option value="Heresy">Heresy (Monastery / Fire)</option>
+                  <option value="Witchcraft">Witchcraft & Dark Arts</option>
+                </optgroup>
+                <optgroup label="Personal & Violent">
+                  <option value="Murder">Murder / Bloodshed (Execution)</option>
+                  <option value="Poisoning">Poisoning (Execution)</option>
+                  <option value="Kingsblood">Kinslaying (Execution)</option>
+                  <option value="Arson">Arson & Sabotage</option>
+                  <option value="Poaching">Royal Forest Poaching</option>
+                  <option value="Adultery">Adultery / Vow Breach (Monastery)</option>
+                </optgroup>
               </select>
             </div>
           </div>

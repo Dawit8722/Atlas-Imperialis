@@ -61,6 +61,7 @@ import {
   Trash2,
   Dices,
 } from 'lucide-react';
+import { getBurgMiningSummary } from '../engine/miningEngine';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   CHARACTER_TRAITS,
@@ -173,8 +174,12 @@ import { CourtRole, ActiveWar } from '../types/world';
 import {
   SIX_ATTRIBUTES_GUIDE,
   COUNCIL_OFFICE_DEFS,
+  ALL_COUNCIL_OFFICES,
   CouncilOffice,
   evaluateCouncillorEffectiveness,
+  getCouncilTaskLabel,
+  getRealmCouncilConfiguration,
+  isCouncilOffice,
   assignFosterage,
   assignApprenticeship,
 } from '../engine/childhoodAndCouncilEngine';
@@ -201,11 +206,14 @@ import {
 } from '../engine/houseEngine';
 import { formatHouseDisplayName, sanitizeHouseName } from '../engine/namingEngine';
 import {
+  computeAnnualPrestigeDelta,
   computeCharacterInfluence,
   getArchetypeBehavioralProfile,
   getPrestigeRank,
   getStatusTraitMechanics,
 } from '../engine/characterStandingEngine';
+import { TECH_BY_ID } from '../engine/techEngine';
+import { MASTERY_BY_ID } from '../engine/lifestyleEngine';
 
 export type AdaptivePanelMode = 'character' | 'realm' | 'burg' | 'county' | 'war';
 
@@ -231,6 +239,7 @@ export interface AdaptivePanelProps {
   onSelectionFocusChange?: (focus: SelectionFocus) => void;
   onOpenHeraldryStudio?: (target: { kind: 'realm' | 'county' | 'burg' | 'character' | 'house'; id: string; label: string; initialCoatOfArms?: CoatOfArmsData }) => void;
   onOpenReligionBuilder?: (religionKey?: string) => void;
+  onAssumeLeadership?: (realm: Realm) => void;
 }
 
 // ==========================================
@@ -415,6 +424,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
   onSelectionFocusChange,
   onOpenHeraldryStudio,
   onOpenReligionBuilder,
+  onAssumeLeadership,
 }) => {
   // Mode selection state
   const [panelMode, setPanelMode] = useState<AdaptivePanelMode>(() => {
@@ -499,7 +509,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
   const [selectedCrime, setSelectedCrime] = useState<string>(SENTENCING_CRIMES[0]);
   const [selectedEvidence, setSelectedEvidence] = useState<EvidenceStrength>('Circumstantial');
   const [selectedOrdeal, setSelectedOrdeal] = useState<'none' | 'combat' | 'ordeal'>('none');
-  const [councilAssignRole, setCouncilAssignRole] = useState<'Chancellor' | 'Marshal' | 'Steward' | 'Spymaster' | 'Court Chaplain'>('Marshal');
+  const [councilAssignRole, setCouncilAssignRole] = useState<CouncilOffice>('Marshal');
   const [isDilemmaModalOpen, setIsDilemmaModalOpen] = useState(false);
   const [isCharterModalOpen, setIsCharterModalOpen] = useState(false);
   const [charterCellIndex, setCharterCellIndex] = useState<number | null>(null);
@@ -659,10 +669,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
   );
 
   const councilMembers = useMemo(
-    () =>
-      realmChars.filter((c) =>
-        ['Chancellor', 'Marshal', 'Steward', 'Spymaster', 'Court Chaplain'].includes(c.role)
-      ),
+    () => realmChars.filter((c) => isCouncilOffice(c.role)),
     [realmChars]
   );
 
@@ -1600,6 +1607,22 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
               <span>Noble</span>
             </button>
           </div>
+
+          {!isBuilderMode && realm && onAssumeLeadership && world.playerRealmId !== realm.id && (
+            <div className="mt-2.5 pt-2.5 border-t border-white/[0.06] flex items-center justify-between gap-2">
+              <span className="text-[11px] text-stone-400 truncate">
+                {world.playerRealmId ? `Foreign realm · ${realm.name}` : `Observing ${realm.name}`}
+              </span>
+              <button
+                type="button"
+                onClick={() => onAssumeLeadership(realm)}
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-500 text-stone-950 text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+              >
+                <Crown className="w-3 h-3 shrink-0" />
+                <span>Assume Leadership</span>
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Inline Entity Editor Drawer (Builder Mode Only) */}
@@ -2056,7 +2079,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                     />
                   </div>
                   <div>
-                    <label className="block text-[10px] text-stone-400 mb-1">Gender</label>
+                    <label className="block text-[10px] text-stone-400 mb-1">Sex</label>
                     <select
                       value={draftChar.gender}
                       onChange={(e) => setDraftChar((d) => ({ ...d, gender: e.target.value as 'male' | 'female' }))}
@@ -2093,7 +2116,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                       onChange={(e) => setDraftChar((d) => ({ ...d, role: e.target.value as CourtRole }))}
                       className="w-full px-1.5 py-1.5 rounded bg-stone-950 border border-stone-700 text-stone-100 text-xs"
                     >
-                      {['Monarch', 'Vassal Duke', 'Vassal Count', 'Vassal Baron', 'Lord Mayor', 'Chancellor', 'Marshal', 'Steward', 'Spymaster', 'Court Chaplain', 'Heir', 'Vassal Heir', 'Child', 'Court Noble'].map((r) => (
+                      {['Monarch', 'Vassal Duke', 'Vassal Count', 'Vassal Baron', 'Lord Mayor', ...ALL_COUNCIL_OFFICES, 'Heir', 'Vassal Heir', 'Child', 'Court Noble'].map((r) => (
                         <option key={r} value={r}>{r}</option>
                       ))}
                     </select>
@@ -2428,9 +2451,19 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                           <Crown className="w-5 h-5" />
                         </span>
                         <div className="min-w-0 flex-1">
-                          <div className="font-semibold text-stone-100 text-sm truncate">{ruler.name}</div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSelectCharacter(ruler);
+                              handleSwitchTab('character');
+                            }}
+                            className="font-semibold text-stone-100 hover:text-amber-300 hover:underline text-sm truncate block text-left cursor-pointer"
+                            title={`Inspect ${ruler.name}'s character profile`}
+                          >
+                            {ruler.name}
+                          </button>
                           <div className="text-[11px] text-stone-400 flex items-center gap-1.5 flex-wrap">
-                            <span className="tabular-nums">Age {ruler.age} ·</span>
+                            <span className="tabular-nums">{ruler.gender === 'female' ? 'Female' : 'Male'} · Age {ruler.age} ·</span>
                             {sanitizeHouseName(ruler.houseName) && ruler.isNobleHouse !== false ? (
                               <button
                                 type="button"
@@ -2805,110 +2838,180 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                     </div>
                   </div>
 
-                  {/* High Privy Council Seats — Defined Offices, Attribute Effectiveness & Active Tasks */}
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] uppercase font-semibold tracking-wider text-amber-400/90">
-                        Royal Council (5 Defined Offices)
-                      </span>
-                      <span className="text-[10px] font-mono text-stone-400">
-                        Scaled by 6 Attributes
-                      </span>
-                    </div>
-                    <div className="divide-y divide-white/[0.07] border border-white/[0.08] rounded-lg bg-stone-900/45">
-                      {(['Chancellor', 'Marshal', 'Steward', 'Spymaster', 'Court Chaplain'] as CouncilOffice[]).map((office) => {
-                        const def = COUNCIL_OFFICE_DEFS[office];
-                        const seat = councilMembers.find((c) => c.role === office);
-                        const eff = evaluateCouncillorEffectiveness(seat, office);
-                        const currentTaskId = realm.councilTasks?.[office] || def.defaultTask;
-                        const currentTask = def.tasks.find((t) => t.id === currentTaskId) || def.tasks[0];
+                  {/* High Privy Council Seats — Culture- & Religion-Adapted Offices, Effectiveness & Active Tasks */}
+                  {(() => {
+                    const councilCfg = getRealmCouncilConfiguration(realm, world);
+                    const recentDispatches = (realm.councilLog || []).slice(-5).reverse();
+                    return (
+                      <div className="space-y-2.5">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <span className="text-[11px] uppercase font-semibold tracking-wider text-amber-400/90">
+                            {councilCfg.traditionLabel} ({councilCfg.seats.length} Seats)
+                          </span>
+                          <span className="text-[10px] font-mono text-stone-400 truncate">
+                            {councilCfg.cultureLabel} · {councilCfg.religionLabel}
+                          </span>
+                        </div>
+                        <div className="divide-y divide-white/[0.07] border border-white/[0.08] rounded-lg bg-stone-900/45">
+                          {councilCfg.seats.map((seatCfg) => {
+                            const office = seatCfg.office;
+                            const def = seatCfg.def;
+                            const seat = councilMembers.find((c) => c.role === office);
+                            const eff = evaluateCouncillorEffectiveness(seat, office);
+                            const currentTaskId = realm.councilTasks?.[office] || def.defaultTask;
+                            const currentTask = def.tasks.find((t) => t.id === currentTaskId) || def.tasks[0];
 
-                        return (
-                          <div
-                            key={office}
-                            className="p-3 space-y-2"
-                          >
-                            <div className="flex items-center justify-between gap-2">
+                            return (
                               <div
-                                onClick={() => {
-                                  if (seat) {
-                                    onSelectCharacter(seat);
-                                    handleSwitchTab('character');
-                                  }
-                                }}
-                                className={`flex items-center gap-2 min-w-0 ${seat ? 'cursor-pointer hover:opacity-90' : ''}`}
+                                key={office}
+                                className="p-3 space-y-2"
                               >
-                                <span className="font-mono text-[10px] text-amber-300 font-semibold shrink-0">
-                                  {office}
-                                </span>
-                                <div className="min-w-0">
-                                  <div className="font-medium text-stone-100 text-xs truncate">
-                                    {seat ? seat.name : 'Office Vacant'}
-                                  </div>
-                                  {seat && (
-                                    <div className="text-[10px] text-stone-400 font-mono tabular-nums">
-                                      DIP {seat.baseDiplomacy} · MAR {seat.baseMartial} · STE {seat.baseStewardship} · INT {seat.baseIntrigue} · LRN {seat.baseLearning} · PRW {seat.baseProwess}
+                                <div className="flex items-start justify-between gap-2">
+                                  <div
+                                    onClick={() => {
+                                      if (seat) {
+                                        onSelectCharacter(seat);
+                                        handleSwitchTab('character');
+                                      }
+                                    }}
+                                    className={`min-w-0 space-y-0.5 ${seat ? 'cursor-pointer hover:opacity-90' : ''}`}
+                                  >
+                                    <div className="flex items-baseline flex-wrap gap-x-1.5">
+                                      <span className="font-mono text-[10px] text-amber-300 font-semibold">
+                                        {seatCfg.localizedTitle}
+                                      </span>
+                                      {seatCfg.category !== 'core' && (
+                                        <span className="text-[10px] text-stone-400">
+                                          · {seatCfg.category === 'cultural' ? 'Cultural Seat' : 'Religious Seat'}
+                                        </span>
+                                      )}
                                     </div>
-                                  )}
+                                    <div className="font-medium text-stone-100 text-xs truncate">
+                                      {seat ? seat.name : 'Office Vacant'}
+                                    </div>
+                                    {seat ? (
+                                      <div className="text-[10px] text-stone-400 font-mono tabular-nums">
+                                        DIP {seat.baseDiplomacy} · MAR {seat.baseMartial} · STE {seat.baseStewardship} · INT {seat.baseIntrigue} · LRN {seat.baseLearning} · PRW {seat.baseProwess}
+                                      </div>
+                                    ) : (
+                                      seatCfg.unlockReason && (
+                                        <div className="text-[10px] text-stone-500">
+                                          {seatCfg.unlockReason}
+                                        </div>
+                                      )
+                                    )}
+                                  </div>
+                                  <div className="text-right shrink-0 font-mono tabular-nums">
+                                    <div
+                                      className={`text-[11px] font-semibold ${
+                                        eff.tier === 'Masterful'
+                                          ? 'text-emerald-400'
+                                          : eff.tier === 'Competent'
+                                          ? 'text-amber-300'
+                                          : eff.tier === 'Vacant'
+                                          ? 'text-rose-400'
+                                          : 'text-stone-300'
+                                      }`}
+                                    >
+                                      {eff.tier} ({eff.primaryLabel} {eff.score})
+                                    </div>
+                                    {seat && (
+                                      <div className="text-[10px] text-stone-400">+{eff.bonusPct}% yield</div>
+                                    )}
+                                  </div>
                                 </div>
-                              </div>
-                              <div className="text-right shrink-0 font-mono tabular-nums">
-                                <div
-                                  className={`text-[11px] font-semibold ${
-                                    eff.tier === 'Masterful'
-                                      ? 'text-emerald-400'
-                                      : eff.tier === 'Competent'
-                                      ? 'text-amber-300'
-                                      : eff.tier === 'Vacant'
-                                      ? 'text-rose-400'
-                                      : 'text-stone-300'
-                                  }`}
-                                >
-                                  {eff.tier} ({eff.primaryLabel} {eff.score})
-                                </div>
+
                                 {seat && (
-                                  <div className="text-[10px] text-stone-400">+{eff.bonusPct}% yield</div>
+                                  <div className="space-y-1 pt-1 border-t border-white/[0.06]">
+                                    <div className="flex items-center gap-2">
+                                      <span className="text-[10px] uppercase font-semibold text-stone-400 shrink-0">Mandate:</span>
+                                      <select
+                                        value={currentTaskId}
+                                        onChange={(e) => {
+                                          const updated = cloneWorldState(world);
+                                          const targetRealm = updated.realms.find((r) => r.id === realm.id);
+                                          if (targetRealm) {
+                                            if (!targetRealm.councilTasks) targetRealm.councilTasks = {};
+                                            targetRealm.councilTasks[office] = e.target.value;
+                                          }
+                                          onUpdateWorld(updated);
+                                          const chosen = def.tasks.find((t) => t.id === e.target.value);
+                                          setNotificationMsg(`${seatCfg.localizedTitle} ${seat.name} assigned to: ${chosen?.label || e.target.value}.`);
+                                          setTimeout(() => setNotificationMsg(null), 3000);
+                                        }}
+                                        className="flex-1 px-2 py-1 rounded bg-stone-950 border border-white/[0.08] text-[11px] text-stone-100"
+                                      >
+                                        {def.tasks.map((t) => (
+                                          <option key={t.id} value={t.id}>
+                                            {t.label}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </div>
+                                    <div className="text-[11px] text-stone-400 leading-snug">
+                                      {currentTask.shortDesc}
+                                    </div>
+                                  </div>
                                 )}
                               </div>
-                            </div>
+                            );
+                          })}
+                        </div>
 
-                            {seat && (
-                              <div className="space-y-1 pt-1 border-t border-white/[0.06]">
-                                <div className="flex items-center gap-2">
-                                  <span className="text-[10px] uppercase font-semibold text-stone-400 shrink-0">Task:</span>
-                                  <select
-                                    value={currentTaskId}
-                                    onChange={(e) => {
-                                      const updated = cloneWorldState(world);
-                                      const targetRealm = updated.realms.find((r) => r.id === realm.id);
-                                      if (targetRealm) {
-                                        if (!targetRealm.councilTasks) targetRealm.councilTasks = {};
-                                        targetRealm.councilTasks[office] = e.target.value;
-                                      }
-                                      onUpdateWorld(updated);
-                                      const chosen = def.tasks.find((t) => t.id === e.target.value);
-                                      setNotificationMsg(`${office} ${seat.name} assigned to: ${chosen?.label || e.target.value}.`);
-                                      setTimeout(() => setNotificationMsg(null), 3000);
-                                    }}
-                                    className="flex-1 px-2 py-1 rounded bg-stone-950 border border-white/[0.08] text-[11px] text-stone-100"
-                                  >
-                                    {def.tasks.map((t) => (
-                                      <option key={t.id} value={t.id}>
-                                        {t.label}
-                                      </option>
-                                    ))}
-                                  </select>
-                                </div>
-                                <div className="text-[11px] text-stone-400 leading-snug">
-                                  {currentTask.shortDesc}
-                                </div>
-                              </div>
-                            )}
+                        {recentDispatches.length > 0 && (
+                          <div className="space-y-1.5 pt-1">
+                            <div className="flex items-center justify-between">
+                              <span className="text-[10px] uppercase font-semibold tracking-wider text-stone-400">
+                                Recent Council Dispatches
+                              </span>
+                              <span className="text-[10px] font-mono tabular-nums text-stone-500">
+                                Live Impact
+                              </span>
+                            </div>
+                            <div className="divide-y divide-white/[0.06] border border-white/[0.07] rounded-lg bg-stone-950/45">
+                              {recentDispatches.map((entry, idx) => {
+                                const dispatchCouncilor =
+                                  (entry.councillorId ? charById.get(entry.councillorId) : undefined) ||
+                                  world.characters.find(
+                                    (c) =>
+                                      c.realmId === realm.id &&
+                                      c.name.toLowerCase() === entry.councillorName.toLowerCase()
+                                  );
+                                return (
+                                  <div key={`${entry.year}_${entry.office}_${idx}`} className="px-2.5 py-2 space-y-0.5">
+                                    <div className="flex items-baseline justify-between gap-2 text-[10px] font-mono tabular-nums">
+                                      {dispatchCouncilor ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            onSelectCharacter(dispatchCouncilor);
+                                            handleSwitchTab('character');
+                                          }}
+                                          className="text-amber-300/90 hover:text-amber-200 hover:underline font-semibold truncate text-left cursor-pointer"
+                                        >
+                                          {entry.localizedTitle} {entry.councillorName}
+                                        </button>
+                                      ) : (
+                                        <span className="text-amber-300/90 font-semibold truncate">
+                                          {entry.localizedTitle} {entry.councillorName}
+                                        </span>
+                                      )}
+                                      <span className="text-stone-500 shrink-0">
+                                        Yr {entry.year} · {entry.taskLabel}
+                                      </span>
+                                    </div>
+                                    <div className="text-[11px] text-stone-300 leading-snug">
+                                      {entry.summary}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
                           </div>
-                        );
-                      })}
-                    </div>
-                  </div>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {/* Interactive Royal Council / AI Envoy Q&A */}
                   <RoyalCouncilAdvisor world={world} realm={realm} />
@@ -4139,20 +4242,37 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                                 </div>
                               </div>
 
-                              <div className="text-[10px] text-stone-300">{b.tacticalSummary}</div>
+                              <div className="text-[10px] text-stone-300 leading-relaxed">
+                                {b.turningPoint || b.tacticalSummary}
+                              </div>
 
                               {b.roundReport && (
-                                <div className="p-2 rounded bg-stone-950/70 border border-white/5 space-y-1 text-[10px]">
+                                <div className="p-2 rounded bg-stone-950/70 border border-white/5 space-y-1.5 text-[10px]">
                                   <div className="flex items-center justify-between text-amber-300 font-mono tabular-nums">
                                     <span>{b.roundReport.shockRollSummary}</span>
                                     <span>Cap {b.roundReport.environment.frontageCap.toLocaleString()}</span>
                                   </div>
-                                  <div className="text-stone-400 font-mono text-[9px] tabular-nums">
-                                    {b.roundReport.skirmishPhaseSummary} · {b.roundReport.environment.windLabel}
-                                  </div>
-                                  {b.roundReport.pursuitPhaseSummary && (
-                                    <div className="text-stone-400 text-[9px]">
-                                      {b.roundReport.pursuitPhaseSummary}
+                                  {b.roundReport.phase1Narrative && (
+                                    <div className="text-stone-300 text-[9px] leading-relaxed">
+                                      <span className="text-stone-400 font-semibold">Skirmish: </span>
+                                      {b.roundReport.phase1Narrative}
+                                    </div>
+                                  )}
+                                  {b.roundReport.phase2Narrative && (
+                                    <div className="text-stone-200 text-[9px] leading-relaxed">
+                                      <span className="text-amber-300/90 font-semibold">Clash: </span>
+                                      {b.roundReport.phase2Narrative}
+                                    </div>
+                                  )}
+                                  {(b.roundReport.phase3Narrative || b.roundReport.pursuitPhaseSummary) && (
+                                    <div className="text-stone-400 text-[9px] leading-relaxed">
+                                      <span className="text-stone-300 font-semibold">Pursuit: </span>
+                                      {b.roundReport.phase3Narrative || b.roundReport.pursuitPhaseSummary}
+                                    </div>
+                                  )}
+                                  {b.roundReport.heroicDeeds && b.roundReport.heroicDeeds.length > 0 && (
+                                    <div className="text-emerald-300 text-[9px]">
+                                      Deeds: {b.roundReport.heroicDeeds.join(' · ')}
                                     </div>
                                   )}
                                   {b.roundReport.retreatHazards.length > 0 && (
@@ -4160,6 +4280,12 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                                       Hazards: {b.roundReport.retreatHazards.join(' · ')}
                                     </div>
                                   )}
+                                </div>
+                              )}
+
+                              {!b.roundReport && b.tacticalNarrative && (
+                                <div className="p-2 rounded bg-stone-950/70 border border-white/5 text-[9px] text-stone-300 leading-relaxed whitespace-pre-line">
+                                  {b.tacticalNarrative}
                                 </div>
                               )}
 
@@ -4371,14 +4497,32 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                                     }`}
                                   >
                                     <div className="flex items-center justify-between gap-2">
-                                      <span className="text-xs font-semibold text-amber-100">
-                                        {doc.glyph} {doc.label}
-                                      </span>
-                                      <span className="text-[9px] font-mono text-stone-400 tabular-nums">
+                                      <div className="flex items-center gap-1.5 min-w-0">
+                                        <span className="text-xs font-semibold text-amber-100 truncate">
+                                          {doc.glyph} {doc.label}
+                                        </span>
+                                        <span
+                                          className={`text-[8px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded border shrink-0 ${
+                                            doc.posture === 'offensive'
+                                              ? 'bg-rose-950/60 text-rose-300 border-rose-500/40'
+                                              : doc.posture === 'defensive'
+                                              ? 'bg-sky-950/60 text-sky-300 border-sky-500/40'
+                                              : 'bg-stone-800/80 text-stone-300 border-white/15'
+                                          }`}
+                                        >
+                                          {doc.posture}
+                                        </span>
+                                      </div>
+                                      <span className="text-[9px] font-mono text-stone-400 tabular-nums shrink-0">
                                         {doc.prerequisiteLabel} · {isSelected ? 'ACTIVE' : 'Select'}
                                       </span>
                                     </div>
                                     <p className="text-[10px] text-stone-300 leading-relaxed">{doc.shortDesc}</p>
+                                    {doc.tacticalExecutionProse && (
+                                      <p className="text-[9px] text-amber-200/75 italic leading-relaxed">
+                                        {doc.tacticalExecutionProse}
+                                      </p>
+                                    )}
                                     <div className="flex flex-wrap gap-x-3 gap-y-1 text-[9px] font-mono tabular-nums pt-0.5">
                                       <span className="text-amber-300">
                                         Skirmish {doc.skirmishDiceMod >= 0 ? `+${doc.skirmishDiceMod}` : doc.skirmishDiceMod} · Shock {doc.shockDiceMod >= 0 ? `+${doc.shockDiceMod}` : doc.shockDiceMod} · Pursuit {doc.pursuitDiceMod >= 0 ? `+${doc.pursuitDiceMod}` : doc.pursuitDiceMod}
@@ -5003,6 +5147,16 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                                           {army.lastBattleReport.defenderTactic || 'Standard Line'} ·{' '}
                                           {army.lastBattleReport.roundReport?.shockRollSummary || army.lastBattleReport.tacticalSummary}
                                         </div>
+                                        {(army.lastBattleReport.turningPoint || army.lastBattleReport.roundReport?.turningPointSummary) && (
+                                          <div className="text-[9px] text-amber-200/90 leading-relaxed">
+                                            {army.lastBattleReport.turningPoint || army.lastBattleReport.roundReport?.turningPointSummary}
+                                          </div>
+                                        )}
+                                        {army.lastBattleReport.roundReport?.phase2Narrative && (
+                                          <div className="text-[9px] text-stone-300 leading-relaxed">
+                                            {army.lastBattleReport.roundReport.phase2Narrative}
+                                          </div>
+                                        )}
                                         {army.lastBattleReport.retreatHazardNotes && army.lastBattleReport.retreatHazardNotes.length > 0 && (
                                           <div className="text-[9px] text-rose-300">
                                             {army.lastBattleReport.retreatHazardNotes.join(' · ')}
@@ -5627,28 +5781,68 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                     <div className="space-y-2">
                       {(economy?.bankInstitutions || []).map((bank) => {
                         const activeLoan = bank.activeLoans.find((l) => l.borrowerId === activeChar?.id);
+                        const isFrozen = Boolean(bank.creditFreezeUntilYear && bank.creditFreezeUntilYear >= (world.currentYear || 1042));
+                        const isHostile = Boolean(realm && bank.hostileRealmIds?.includes(realm.id));
+                        const liqPct = bank.liquidityRatio !== undefined ? Math.round(bank.liquidityRatio * 100) : null;
+                        const specLabel =
+                          bank.specialty === 'military_order'
+                            ? 'Sacred Order'
+                            : bank.specialty === 'mining_consortium'
+                            ? 'Mining Consortium'
+                            : bank.specialty === 'maritime_exchange'
+                            ? 'Maritime Exchange'
+                            : bank.specialty === 'merchant_bourse'
+                            ? 'Merchant Bourse'
+                            : bank.specialty === 'lombard_broker'
+                            ? 'Lombard Broker'
+                            : bank.specialty === 'regional_clearinghouse'
+                            ? 'Regional House'
+                            : bank.isMilitaryOrder
+                            ? 'Sacred Order'
+                            : 'Banking House';
+                        const hqName = world.burgs?.find((b) => b.id === bank.headquartersBurgId)?.name;
+                        const syndicateCount = bank.syndicateShares?.length || 0;
+                        const canBorrow = bank.isSolvent && bank.treasury >= 250 && !isFrozen && !isHostile;
+
                         return (
                           <div
                             key={bank.id}
                             className={`p-3 rounded-xl border space-y-2 ${
                               activeLoan?.isDefaulted
                                 ? 'bg-red-950/40 border-red-600/50'
+                                : isHostile || isFrozen
+                                ? 'bg-stone-950/70 border-amber-900/40'
                                 : 'bg-stone-900/60 border-white/5'
                             }`}
                           >
-                            <div className="flex justify-between items-start">
-                              <div>
-                                <div className="font-semibold text-xs text-amber-100">{bank.name}</div>
+                            <div className="flex justify-between items-start gap-2">
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-semibold text-xs text-amber-100">{bank.name}</span>
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-600/30 text-[9px] font-mono text-amber-300">
+                                    {specLabel}
+                                  </span>
+                                  {isFrozen && (
+                                    <span className="px-1.5 py-0.5 rounded bg-rose-950/70 border border-rose-600/40 text-[9px] font-mono text-rose-300">
+                                      Frozen
+                                    </span>
+                                  )}
+                                  {isHostile && (
+                                    <span className="px-1.5 py-0.5 rounded bg-red-950/70 border border-red-600/40 text-[9px] font-mono text-red-300">
+                                      Sanctioned
+                                    </span>
+                                  )}
+                                </div>
                                 <div className="text-[10px] text-amber-400/90 font-mono mt-0.5">
-                                  {bank.patricianName} · {bank.houseName}
+                                  {bank.patricianName} · {bank.houseName}{hqName ? ` · HQ ${hqName}` : ''}{syndicateCount > 0 ? ` · ${syndicateCount} Syndicates` : ''}
                                 </div>
                               </div>
-                              <div className="text-right">
+                              <div className="text-right shrink-0">
                                 <span className="text-[10px] font-mono text-emerald-400 block">
                                   Vault: {bank.treasury.toLocaleString()}g
                                 </span>
                                 <span className="text-[9px] font-mono text-stone-400">
-                                  {Math.round(bank.baseInterestRate * 100)}% Annual Rate
+                                  {Math.round(bank.baseInterestRate * 100)}% APR{liqPct !== null ? ` · ${liqPct}% Liq` : ''}
                                 </span>
                               </div>
                             </div>
@@ -5673,11 +5867,19 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                             ) : (
                               <button
                                 onClick={() => handleTakeLoan(bank.id, 250)}
-                                disabled={!bank.isSolvent || bank.treasury < 250}
+                                disabled={!canBorrow}
                                 className="w-full py-1.5 rounded-lg bg-stone-800 hover:bg-stone-700 disabled:opacity-50 text-amber-300 border border-amber-600/30 text-[11px] font-medium transition-colors cursor-pointer flex items-center justify-center gap-1.5"
                               >
                                 <Coins className="w-3.5 h-3.5 text-amber-400" />
-                                <span>{bank.isSolvent && bank.treasury >= 250 ? 'Float Sovereign Bond (+250g Loan)' : 'Bank Vault Exhausted'}</span>
+                                <span>
+                                  {isHostile
+                                    ? 'Credit Refused (Sanctioned Realm)'
+                                    : isFrozen
+                                    ? `Credit Frozen Until ${bank.creditFreezeUntilYear} AC`
+                                    : bank.isSolvent && bank.treasury >= 250
+                                    ? 'Float Sovereign Bond (+250g Loan)'
+                                    : 'Bank Vault Exhausted'}
+                                </span>
                               </button>
                             )}
                           </div>
@@ -5821,42 +6023,143 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                           <span className="text-[11px] text-stone-400">Crown Bench Review</span>
                         </div>
                         <div className="divide-y divide-white/[0.07]">
-                          {pendingRealmAppeals.slice(0, 6).map((rec) => (
-                            <div key={rec.id} className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-3">
-                              <div className="min-w-0">
-                                <div className="text-xs font-semibold text-stone-100 truncate">
-                                  {rec.subjectName} · {rec.sentence}
+                          {pendingRealmAppeals.slice(0, 6).map((rec) => {
+                            const accusedChar = charById.get(rec.subjectId);
+                            const judgeChar = rec.judgeId ? charById.get(rec.judgeId) : undefined;
+                            return (
+                              <div key={rec.id} className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-3">
+                                <div className="min-w-0">
+                                  <div className="text-xs font-semibold text-stone-100 truncate">
+                                    {accusedChar ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          onSelectCharacter(accusedChar);
+                                          handleSwitchTab('character');
+                                        }}
+                                        className="text-amber-200 hover:text-amber-100 hover:underline cursor-pointer"
+                                      >
+                                        {rec.subjectName}
+                                      </button>
+                                    ) : (
+                                      <span>{rec.subjectName}</span>
+                                    )}{' '}
+                                    · {rec.sentence}
+                                  </div>
+                                  <div className="text-[11px] text-stone-400 tabular-nums">
+                                    Year {rec.year} · {rec.courtType || rec.judgeTier} (
+                                    {judgeChar ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          onSelectCharacter(judgeChar);
+                                          handleSwitchTab('character');
+                                        }}
+                                        className="text-stone-300 hover:text-amber-200 hover:underline cursor-pointer"
+                                      >
+                                        {rec.judgeName}
+                                      </button>
+                                    ) : (
+                                      rec.judgeName
+                                    )}
+                                    ) · {rec.crime}
+                                  </div>
                                 </div>
-                                <div className="text-[11px] text-stone-400 tabular-nums">
-                                  Year {rec.year} · {rec.courtType || rec.judgeTier} ({rec.judgeName}) · {rec.crime}
-                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const updated = cloneWorldState(world);
+                                    const res = appealSentenceToKing(rec.id, updated);
+                                    onUpdateWorld(updated);
+                                    setNotificationMsg(res.summary);
+                                    setTimeout(() => setNotificationMsg(null), 5000);
+                                  }}
+                                  className="px-2.5 py-1 rounded bg-sky-700 hover:bg-sky-600 text-white text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                                >
+                                  Hear Appeal
+                                </button>
                               </div>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const updated = cloneWorldState(world);
-                                  const res = appealSentenceToKing(rec.id, updated);
-                                  onUpdateWorld(updated);
-                                  setNotificationMsg(res.summary);
-                                  setTimeout(() => setNotificationMsg(null), 5000);
-                                }}
-                                className="px-2.5 py-1 rounded bg-sky-700 hover:bg-sky-600 text-white text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer"
-                              >
-                                Hear Appeal
-                              </button>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       </div>
                     )}
 
+                    {/* Royal Censorship & Press Edicts */}
+                    <div className="p-3.5 rounded-lg bg-stone-900/50 border border-white/[0.08] space-y-2">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <span className="text-[11px] uppercase font-semibold tracking-wider text-amber-400/90 flex items-center gap-1.5">
+                            <BookOpen className="w-3.5 h-3.5" />
+                            <span>Royal Censorship &amp; Broadsheet Edicts</span>
+                          </span>
+                          <p className="text-[11px] text-stone-400 mt-0.5 leading-snug">
+                            Curbs Moveable-Type printing heresy and slows foreign diffusion, at the cost of urban burgher unrest and court scholar loyalty.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={world.appMode !== 'builder' && Boolean(world.playerRealmId) && realm.id !== world.playerRealmId}
+                          onClick={() => {
+                            const updated = cloneWorldState(world);
+                            const r = updated.realms.find((x) => x.id === realm.id);
+                            if (!r) return;
+                            const prevLaws = r.realmLaws ?? {
+                              succession: 'Primogeniture' as const,
+                              gender: 'Agnatic-Cognatic' as const,
+                              authority: 'Limited' as const,
+                              justice: 'Traditional' as const,
+                            };
+                            const nextVal = !Boolean(prevLaws.censorship);
+                            r.realmLaws = { ...prevLaws, censorship: nextVal };
+                            if (!updated.playerRealmId || updated.playerRealmId === r.id) {
+                              const baseLaws = updated.realmLaws ?? {
+                                succession: 'Primogeniture' as const,
+                                gender: 'Agnatic-Cognatic' as const,
+                                authority: 'Limited' as const,
+                                justice: 'Traditional' as const,
+                              };
+                              updated.realmLaws = { ...baseLaws, censorship: nextVal };
+                            }
+                            onUpdateWorld(updated);
+                            setNotificationMsg(
+                              nextVal
+                                ? `Enacted Royal Censorship in ${r.name}: printing presses placed under Crown seal.`
+                                : `Lifted Royal Censorship in ${r.name}: broadsheets & scholars circulate freely.`
+                            );
+                            setTimeout(() => setNotificationMsg(null), 4500);
+                          }}
+                          className={`px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 border cursor-pointer ${
+                            realm.realmLaws?.censorship
+                              ? 'bg-rose-950/70 border-rose-600/60 text-rose-200 hover:bg-rose-900/70'
+                              : 'bg-stone-800 border-stone-700 text-stone-200 hover:bg-stone-700'
+                          }`}
+                        >
+                          {realm.realmLaws?.censorship ? 'Censorship Active' : 'Free Presses'}
+                        </button>
+                      </div>
+                    </div>
+
                     <CouncilConsensusPanel
                       world={world}
                       proposerId={ruler?.id || activeChar?.id}
+                      realmId={realm.id}
                       onUpdateWorld={onUpdateWorld}
                       onNotify={(msg) => {
                         setNotificationMsg(msg);
                         setTimeout(() => setNotificationMsg(null), 4500);
+                      }}
+                      onSelectCharacter={(c) => {
+                        onSelectCharacter(c);
+                        handleSwitchTab('character');
+                      }}
+                      onSelectRealm={(r) => {
+                        onSelectRealm(r);
+                        handleSwitchTab('realm');
+                      }}
+                      onSelectCounty={(co) => {
+                        onSelectCounty(co);
+                        handleSwitchTab('county');
                       }}
                     />
 
@@ -6006,6 +6309,102 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                 onUpdateWorld={onUpdateWorld}
                 onOpenCityMap={() => setIsCityMapOpen(true)}
               />
+
+              {/* Guild Technologies, Guild Secrets & Innovation Progress */}
+              {(() => {
+                const adoptedIds = burg.adoptedTechIds || [];
+                const activeProjects = Object.values(burg.innovationProgress || {}).sort(
+                  (a, b) => b.progress - a.progress
+                );
+                const firstMovers = world.techState?.firstMoverByTech || {};
+                const monarchMasteries = ruler?.lifestyleState?.masteries || ruler?.lifestylePerks || [];
+                return (
+                  <div className="p-3.5 rounded-xl bg-stone-900/70 border border-white/10 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] uppercase font-bold tracking-wider text-sky-400 flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-sky-400" />
+                        <span>Guild Technologies &amp; Innovation</span>
+                      </span>
+                      <span className="font-mono text-[11px] text-stone-400 tabular-nums">
+                        {adoptedIds.length} Adopted · {activeProjects.length} Active
+                      </span>
+                    </div>
+
+                    {adoptedIds.length > 0 ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                        {adoptedIds.map((tid) => {
+                          const def = TECH_BY_ID[tid];
+                          if (!def) return null;
+                          const fm = firstMovers[tid];
+                          const isSecretHolder =
+                            Boolean(fm && fm.realmId === burg.stateId && fm.monopolyUntilYear > world.currentYear);
+                          return (
+                            <div
+                              key={tid}
+                              className="p-2 rounded-md bg-emerald-950/25 border border-emerald-800/40 space-y-0.5"
+                            >
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className="text-xs font-semibold text-emerald-200 truncate">
+                                  {def.name}
+                                </span>
+                                {isSecretHolder && (
+                                  <span className="text-[10px] font-mono text-amber-300 shrink-0">
+                                    Guild Secret
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-stone-400 leading-snug">
+                                {def.summary}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="text-xs text-stone-400">
+                        No specialized guild technologies adopted yet; workshops rely on customary craft.
+                      </p>
+                    )}
+
+                    {activeProjects.length > 0 && (
+                      <div className="pt-2 border-t border-white/[0.07] space-y-2">
+                        <div className="text-[10px] uppercase tracking-wider text-stone-400">
+                          Active Guild Research &amp; Diffusion
+                        </div>
+                        {activeProjects.map((proj) => {
+                          const def = TECH_BY_ID[proj.techId];
+                          if (!def) return null;
+                          const pct = Math.min(100, Math.max(1, Math.round(proj.progress)));
+                          return (
+                            <div key={proj.techId} className="space-y-1">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="text-stone-200 font-medium">{def.name}</span>
+                                <span className="font-mono text-sky-300 tabular-nums">{pct}%</span>
+                              </div>
+                              <div className="w-full h-1.5 bg-stone-950 rounded-sm overflow-hidden border border-white/[0.06]">
+                                <div
+                                  className="h-full bg-sky-500 transition-all"
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {monarchMasteries.length > 0 && (
+                      <div className="pt-2 border-t border-white/[0.07] text-[11px] text-stone-400">
+                        <span className="text-amber-300/90 font-medium">Crown Patronage:</span>{' '}
+                        {monarchMasteries
+                          .slice(0, 3)
+                          .map((mid) => MASTERY_BY_ID[mid]?.name || mid)
+                          .join(', ')}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Defined Municipal Area & Parish Territory Card */}
               {panelMode === 'burg' && (
@@ -6604,6 +7003,52 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                         {burgTradeLedger.growthDescription}
                       </p>
                     </div>
+
+                    {burg && (burg.mines || []).length > 0 && (() => {
+                      const mines = burg.mines || [];
+                      const summary = getBurgMiningSummary(burg);
+                      return (
+                        <div className="pt-2.5 border-t border-white/[0.06] space-y-1.5">
+                          <div className="flex items-center justify-between text-[10px] font-mono tabular-nums">
+                            <span className="uppercase font-bold tracking-wider text-amber-400/90">
+                              Mines &amp; Mineral Concessions ({mines.length})
+                            </span>
+                            <span className="text-emerald-300">
+                              +{summary.monthlyTaxBonus.toFixed(1)}g/mo · +{summary.devGrowthBonusYr.toFixed(1)} dev/yr
+                            </span>
+                          </div>
+                          <div className="divide-y divide-white/[0.06] border border-white/[0.07] rounded-md bg-black/35">
+                            {mines.map((mine) => (
+                              <div
+                                key={mine.id}
+                                className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px] tabular-nums"
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-medium text-stone-200 truncate">
+                                    {COMMODITY_ICONS[mine.commodity] || '⛏️'} {mine.name}
+                                  </div>
+                                  <div className="text-[10px] text-stone-400 truncate">
+                                    {mine.commodity}{mine.extractionMethod ? ` · ${mine.extractionMethod}` : ''} · {mine.grade} · {mine.minersCount} Miners
+                                    {mine.exhausted ? ' · Exhausted' : ''}
+                                  </div>
+                                  {(mine.byproductCommodity || mine.specialtyTrait) && (
+                                    <div className="text-[9.5px] text-amber-300/85 truncate">
+                                      {mine.byproductCommodity ? `Byproduct: +${(mine.byproductOutput || 0).toFixed(1)} ${mine.byproductCommodity}/mo` : ''}
+                                      {mine.byproductCommodity && mine.specialtyTrait ? ' · ' : ''}
+                                      {mine.specialtyTrait || ''}
+                                    </div>
+                                  )}
+                                </div>
+                                <div className="text-right shrink-0 font-mono text-[10px] text-amber-300">
+                                  <div>{mine.exhausted ? '0%' : `${Math.round(mine.reservesRemaining)}%`} Ore</div>
+                                  <div className="text-stone-400">{mine.monthlyOutput.toFixed(1)} u/mo</div>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
               )}
@@ -7154,19 +7599,23 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                 {/* 4. Prestige */}
                 {(() => {
                   const pRank = getPrestigeRank(activeChar.prestige);
+                  const annP = computeAnnualPrestigeDelta(activeChar, world);
+                  const deltaLabel = `${annP.netDelta >= 0 ? '+' : ''}${annP.netDelta}/yr`;
                   return (
                     <div
                       className="p-2.5 flex flex-col items-center justify-center text-center cursor-help"
-                      title={pRank.summary}
+                      title={`${pRank.rank}: ${pRank.summary} (${deltaLabel})`}
                     >
                       <span className="text-[10px] text-sky-300 font-semibold flex items-center gap-1 font-sans">
                         <Award className="w-3 h-3 text-sky-300" />
                         <span>Prestige</span>
                       </span>
-                      <span className="text-sm font-bold text-sky-100 mt-0.5">
+                      <span className="text-sm font-bold text-sky-100 mt-0.5 font-mono tabular-nums">
                         {Math.round(activeChar.prestige ?? 0)}
                       </span>
-                      <span className="text-[10px] text-sky-300/85 font-sans">{pRank.rank}</span>
+                      <span className={`text-[10px] font-sans font-medium ${pRank.tierAccentClass}`}>
+                        {pRank.rank}
+                      </span>
                     </div>
                   );
                 })()}
@@ -7196,14 +7645,20 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                 </div>
               </div>
 
-              {/* Personal Influence, Court Status & Behavioral Archetype Breakdown */}
+              {/* Personal Influence, Prestige Standing & Court Status Breakdown */}
               {(() => {
                 const inf = computeCharacterInfluence(activeChar, world);
+                const pRank = getPrestigeRank(activeChar.prestige);
+                const annP = computeAnnualPrestigeDelta(activeChar, world);
                 const stMech = getStatusTraitMechanics(activeChar.statusTrait);
                 const arch = getArchetypeBehavioralProfile(activeChar.aiArchetype);
                 const factorTip = inf.factors
                   .map((f) => `${f.label}: ${f.value >= 0 ? '+' : ''}${f.value}`)
                   .join(' · ');
+                const prestigeTip = annP.factors
+                  .map((f) => `${f.label}: ${f.value >= 0 ? '+' : ''}${f.value}/yr`)
+                  .join(' · ');
+                const fmtSigned = (n: number, suffix = '') => `${n >= 0 ? '+' : ''}${n}${suffix}`;
                 return (
                   <div className="grid grid-cols-1 sm:grid-cols-2 divide-y sm:divide-y-0 sm:divide-x divide-white/[0.07] border border-white/[0.08] rounded-lg bg-stone-900/45 text-[11px]">
                     <div className="p-2.5 space-y-1 cursor-help" title={factorTip}>
@@ -7244,6 +7699,47 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                           {arch.archetype}: {arch.mechanicsSummary}
                         </div>
                       )}
+                    </div>
+                    <div
+                      className="sm:col-span-2 p-2.5 space-y-1.5 border-t border-white/[0.07] bg-stone-950/35 cursor-help"
+                      title={prestigeTip || pRank.summary}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] uppercase tracking-wider font-semibold text-sky-300/90">
+                            Prestige Standing
+                          </span>
+                          <span className={`px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/[0.08] font-mono text-[10px] font-semibold ${pRank.tierAccentClass}`}>
+                            {pRank.rank}
+                          </span>
+                        </div>
+                        <span className="font-mono tabular-nums text-[10px] text-stone-300">
+                          {Math.round(activeChar.prestige ?? 0)}
+                          {pRank.nextThreshold !== null ? ` / ${pRank.nextThreshold}` : ' (Peak Renown)'} ·{' '}
+                          <span className={annP.netDelta >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
+                            {fmtSigned(annP.netDelta, '/yr')}
+                          </span>
+                        </span>
+                      </div>
+                      <div className="h-1 w-full rounded bg-stone-800 overflow-hidden">
+                        <div
+                          className="h-full bg-sky-400/80 transition-all"
+                          style={{ width: `${pRank.progressToNextPct}%` }}
+                        />
+                      </div>
+                      <div className="flex flex-wrap gap-x-2.5 gap-y-1 font-mono tabular-nums text-[10px] text-stone-300">
+                        <span>Levies {fmtSigned(pRank.levySizeBonusPct, '%')}</span>
+                        <span>Morale {fmtSigned(pRank.levyMoraleBonusPct, '%')}</span>
+                        <span>Loyalty {fmtSigned(pRank.vassalLoyaltyBonus)}</span>
+                        <span>Diplomacy {fmtSigned(pRank.diplomaticBonus)}</span>
+                        <span>Prowess {fmtSigned(pRank.knightProwessBonus)}</span>
+                        {pRank.councilWeightBonus !== 0 && (
+                          <span>Council {fmtSigned(pRank.councilWeightBonus, ' Vote')}</span>
+                        )}
+                        {pRank.mercenaryDiscountPct > 0 && (
+                          <span>Mercs -{pRank.mercenaryDiscountPct}%</span>
+                        )}
+                      </div>
                     </div>
                   </div>
                 );
@@ -7391,6 +7887,220 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                         )}
                       </div>
                     )}
+                  </div>
+                );
+              })()}
+
+              {/* Governance, Council Seat & Parliamentary Participation */}
+              {(() => {
+                const charRealm =
+                  world.realms.find((r) => r.id === activeChar.realmId) ||
+                  liege ||
+                  (ruler?.realmId ? world.realms.find((r) => r.id === ruler.realmId) : undefined);
+                const councilSeat = isCouncilOffice(activeChar.role) && charRealm
+                  ? getRealmCouncilConfiguration(charRealm, world).seats.find((s) => s.office === activeChar.role)
+                  : undefined;
+                const activeMandate =
+                  councilSeat && charRealm
+                    ? getCouncilTaskLabel(councilSeat.office, charRealm.councilTasks?.[councilSeat.office] || councilSeat.def.defaultTask)
+                    : undefined;
+                const wards = world.characters.filter((w) => w.isAlive !== false && w.regentId === activeChar.id);
+                const ownRegent = activeChar.regentId ? charById.get(activeChar.regentId) : undefined;
+                const scholarRecord = (world.courtScholars || []).find((s) => s.characterId === activeChar.id);
+                const ledOrJoinedFactions = (world.factions || []).filter(
+                  (f) => f.leaderId === activeChar.id || (f.members || []).includes(activeChar.id)
+                );
+                const pendingVotes = (world.pendingBills || [])
+                  .map((b) => ({
+                    bill: b,
+                    vote: b.votes.find((v) => v.voterId === activeChar.id),
+                    isProposer: b.proposerId === activeChar.id,
+                  }))
+                  .filter((x) => x.vote || x.isProposer);
+                const openAppeals = (world.judicialSentences || []).filter(
+                  (s) => s.subjectId === activeChar.id && s.status === 'Pending Appeal'
+                );
+                const realmAuthority = charRealm?.realmLaws?.authority || world.realmLaws?.authority || 'Limited';
+                const realmSuccession = charRealm?.realmLaws?.succession || charRealm?.successionLaw || world.realmLaws?.succession || 'Primogeniture';
+
+                const goToRealmGov = (sub: 'governance' | 'laws' | 'vassals') => {
+                  if (charRealm) onSelectRealm?.(charRealm);
+                  setRealmSubtab(sub);
+                  handleSwitchTab('realm');
+                };
+
+                return (
+                  <div className="p-3.5 rounded-xl bg-stone-900/60 border border-white/[0.08] space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] uppercase font-bold tracking-wider text-amber-400/90 flex items-center gap-1.5">
+                        <Landmark className="w-3.5 h-3.5 text-amber-400" />
+                        <span>Governance &amp; Council Office</span>
+                      </span>
+                      {charRealm && (
+                        <button
+                          type="button"
+                          onClick={() => goToRealmGov('governance')}
+                          className="text-[10px] font-medium text-amber-300 hover:text-amber-200 hover:underline cursor-pointer"
+                        >
+                          Open {charRealm.name} Council →
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5 text-[11px]">
+                      {councilSeat && charRealm ? (
+                        <div className="p-2 rounded-lg bg-stone-950/60 border border-amber-500/30 flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-semibold text-amber-200 truncate">
+                              {councilSeat.localizedTitle} of {charRealm.name}
+                            </div>
+                            {activeMandate && (
+                              <div className="text-[10px] text-stone-400 truncate">Mandate: {activeMandate}</div>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => goToRealmGov('governance')}
+                            className="px-2 py-1 rounded bg-stone-800 hover:bg-stone-700 text-amber-200 text-[10px] font-medium shrink-0 cursor-pointer"
+                          >
+                            Council Desk
+                          </button>
+                        </div>
+                      ) : charRealm ? (
+                        <div className="text-[11px] text-stone-400 flex items-center justify-between gap-2">
+                          <span className="truncate">
+                            Subject of{' '}
+                            <button
+                              type="button"
+                              onClick={() => goToRealmGov('governance')}
+                              className="text-amber-200 hover:underline font-medium cursor-pointer"
+                            >
+                              {charRealm.name}
+                            </button>{' '}
+                            ({realmSuccession} · {realmAuthority})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => goToRealmGov('laws')}
+                            className="text-[10px] text-sky-300 hover:text-sky-200 hover:underline shrink-0 cursor-pointer"
+                          >
+                            Crown Laws
+                          </button>
+                        </div>
+                      ) : null}
+
+                      {ownRegent && (
+                        <div className="flex items-center justify-between text-[11px] text-amber-200 bg-amber-950/35 border border-amber-600/30 rounded-md px-2 py-1">
+                          <span>Governed under Regent</span>
+                          <button
+                            type="button"
+                            onClick={() => onSelectCharacter(ownRegent)}
+                            className="font-semibold text-amber-300 hover:underline cursor-pointer"
+                          >
+                            {ownRegent.name} →
+                          </button>
+                        </div>
+                      )}
+
+                      {wards.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-stone-300">
+                          <span className="text-amber-300 font-semibold">Regent for:</span>
+                          {wards.map((ward) => (
+                            <button
+                              key={ward.id}
+                              type="button"
+                              onClick={() => onSelectCharacter(ward)}
+                              className="px-2 py-0.5 rounded bg-stone-950 border border-amber-600/40 text-amber-200 hover:underline cursor-pointer"
+                            >
+                              {ward.name}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {scholarRecord && (
+                        <div className="text-[10px] text-sky-200 bg-sky-950/30 border border-sky-700/30 rounded-md px-2 py-1 flex items-center justify-between">
+                          <span>Court Scholar ({scholarRecord.discipline}) · {scholarRecord.annualStipend.toFixed(0)}g/yr</span>
+                          {charRealm && (
+                            <button
+                              type="button"
+                              onClick={() => goToRealmGov('governance')}
+                              className="text-sky-300 hover:underline cursor-pointer"
+                            >
+                              Patron Court
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {ledOrJoinedFactions.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                          {ledOrJoinedFactions.map((fac) => (
+                            <button
+                              key={fac.id}
+                              type="button"
+                              onClick={() => goToRealmGov('vassals')}
+                              className="px-2 py-0.5 rounded bg-rose-950/45 hover:bg-rose-900/60 border border-rose-700/40 text-[10px] text-rose-200 cursor-pointer"
+                              title="Inspect Factions & Vassals"
+                            >
+                              {fac.leaderId === activeChar.id ? 'Leads' : 'Member'}: {fac.name} ({fac.members.length}{' '}
+                              {fac.members.length === 1 ? 'member' : 'members'}
+                              {fac.ultimatumIssued ? ' · Ultimatum' : ''})
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {pendingVotes.length > 0 && (
+                        <div className="space-y-1 pt-1 border-t border-white/[0.06]">
+                          <div className="flex items-center justify-between text-[10px] uppercase font-semibold text-stone-400">
+                            <span>Council Docket Votes ({pendingVotes.length})</span>
+                            <button
+                              type="button"
+                              onClick={() => goToRealmGov('laws')}
+                              className="text-sky-300 hover:text-sky-200 hover:underline normal-case font-medium cursor-pointer"
+                            >
+                              Inspect Bills →
+                            </button>
+                          </div>
+                          {pendingVotes.slice(0, 3).map(({ bill, vote, isProposer }) => (
+                            <button
+                              key={bill.id}
+                              type="button"
+                              onClick={() => goToRealmGov('laws')}
+                              className="w-full text-left px-2 py-1 rounded bg-stone-950/55 hover:bg-stone-800/70 border border-white/[0.06] flex items-center justify-between gap-2 text-[10px] cursor-pointer"
+                            >
+                              <span className="truncate text-stone-200">
+                                {isProposer ? 'Sponsor: ' : ''}
+                                {bill.title}
+                              </span>
+                              <span
+                                className={`font-mono shrink-0 ${
+                                  vote?.vote === 'Aye'
+                                    ? 'text-emerald-300'
+                                    : vote?.vote === 'Nay'
+                                    ? 'text-rose-300'
+                                    : 'text-amber-300'
+                                }`}
+                              >
+                                {vote ? `${vote.vote} (×${vote.weight})` : `${Math.round(bill.ayePct * 100)}% Aye`}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {openAppeals.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => goToRealmGov('laws')}
+                          className="w-full px-2 py-1 rounded bg-sky-950/40 hover:bg-sky-900/50 border border-sky-600/40 text-sky-200 text-[10px] font-medium flex items-center justify-between cursor-pointer"
+                        >
+                          <span>{openAppeals.length} Pending Royal Appeal(s)</span>
+                          <span>Crown Bench →</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                 );
               })()}
@@ -7731,13 +8441,17 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                   </div>
                 )}
 
-                {isOverextended && (
+                {(isOverextended || (realm?.overextensionScore || 0) >= 15) && (
                   <div className="p-2.5 rounded-lg bg-red-900/40 border border-red-700/80 text-[11px] text-red-200 flex items-start gap-2">
                     <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-                    <div>
-                      <strong className="text-red-200">Overextension Penalty Active (+{overextensionExcess} over limit)!</strong>
+                    <div className="tabular-nums">
+                      <strong className="text-red-200">
+                        Overextension Active
+                        {isOverextended ? ` (+${overextensionExcess} fiefs over limit)` : ''}
+                        {(realm?.overextensionScore || 0) >= 15 ? ` · Conquest OE ${Math.round(realm!.overextensionScore!)}` : ''}
+                      </strong>
                       <p className="text-[10px] text-red-300 mt-0.5">
-                        Holding more fiefs than personal stewardship allows degrades tax collection by -{Math.round(overextensionExcess * 20)}% and triggers severe vassal displeasure. Enfeoff new barons or mayors!
+                        Excess holdings and freshly annexed high-value cities degrade tax collection and fuel unrest until integrated or enfeoffed.
                       </p>
                     </div>
                   </div>
@@ -8104,37 +8818,49 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                       )}
                     </div>
 
-                    {activeChar.realmId === ruler.realmId && (
-                      <div className="flex items-center gap-1.5">
-                        <select
-                          value={councilAssignRole}
-                          onChange={(e) => setCouncilAssignRole(e.target.value as any)}
-                          className="flex-1 px-2 py-1 rounded-lg bg-stone-950 border border-stone-800 text-[11px] text-stone-200"
-                        >
-                          <option value="Chancellor">Chancellor</option>
-                          <option value="Marshal">Marshal</option>
-                          <option value="Steward">Steward</option>
-                          <option value="Spymaster">Spymaster</option>
-                          <option value="Court Chaplain">Court Chaplain</option>
-                        </select>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const updated = cloneWorldState(world);
-                            const monarch = updated.characters.find((c) => c.id === ruler.id);
-                            const appointee = updated.characters.find((c) => c.id === activeChar.id);
-                            if (!monarch || !appointee) return;
-                            const res = PlayerActionEngine.appointCouncilSeat(monarch, appointee, councilAssignRole, updated);
-                            onUpdateWorld(updated);
-                            setNotificationMsg(res.summary);
-                            setTimeout(() => setNotificationMsg(null), 3500);
-                          }}
-                          className="px-2.5 py-1 rounded-lg bg-amber-700 hover:bg-amber-600 text-white text-[11px] font-semibold cursor-pointer shrink-0"
-                        >
-                          Appoint Seat
-                        </button>
-                      </div>
-                    )}
+                    {activeChar.realmId === ruler.realmId && (() => {
+                      const rulerRealm = world.realms.find((r) => r.id === ruler.realmId);
+                      const seatOptions = rulerRealm
+                        ? getRealmCouncilConfiguration(rulerRealm, world).seats
+                        : ALL_COUNCIL_OFFICES.slice(0, 5).map((office) => ({
+                            office,
+                            localizedTitle: office,
+                          }));
+                      const selectedSeatValue = seatOptions.some((s) => s.office === councilAssignRole)
+                        ? councilAssignRole
+                        : seatOptions[0].office;
+                      return (
+                        <div className="flex items-center gap-1.5">
+                          <select
+                            value={selectedSeatValue}
+                            onChange={(e) => setCouncilAssignRole(e.target.value as CouncilOffice)}
+                            className="flex-1 px-2 py-1 rounded-lg bg-stone-950 border border-stone-800 text-[11px] text-stone-200"
+                          >
+                            {seatOptions.map((s) => (
+                              <option key={s.office} value={s.office}>
+                                {s.localizedTitle}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const updated = cloneWorldState(world);
+                              const monarch = updated.characters.find((c) => c.id === ruler.id);
+                              const appointee = updated.characters.find((c) => c.id === activeChar.id);
+                              if (!monarch || !appointee) return;
+                              const res = PlayerActionEngine.appointCouncilSeat(monarch, appointee, selectedSeatValue, updated);
+                              onUpdateWorld(updated);
+                              setNotificationMsg(res.summary);
+                              setTimeout(() => setNotificationMsg(null), 3500);
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-amber-700 hover:bg-amber-600 text-white text-[11px] font-semibold cursor-pointer shrink-0"
+                          >
+                            Appoint Seat
+                          </button>
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
 

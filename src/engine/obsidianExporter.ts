@@ -1,7 +1,12 @@
 import { zipSync, strToU8 } from 'fflate';
 import type { WorldState } from '../types/world';
-import type { CompiledCompendiumBook, CompendiumChapter } from '../types/compendium';
+import type {
+  CompiledCompendiumBook,
+  CompendiumChapter,
+  CompendiumExportOptions,
+} from '../types/compendium';
 import { resolveCompendiumPlate } from './compendiumPlates';
+import { filterBookForExport } from './compendiumExporter';
 import { COMPENDIUM_VOICE_META, resolveCrossLinkTargetId } from './narrativeCompendiumEngine';
 
 function sanitizeFileSlug(name: string): string {
@@ -56,15 +61,17 @@ function escapeYaml(val: string): string {
 
 export function buildObsidianVaultFiles(
   world: WorldState,
-  book: CompiledCompendiumBook
+  book: CompiledCompendiumBook,
+  exportOptions?: Partial<CompendiumExportOptions>
 ): Record<string, Uint8Array> {
+  const effectiveBook = exportOptions ? filterBookForExport(world, book, exportOptions) : book;
   const files: Record<string, Uint8Array> = {};
-  const voiceLabel = COMPENDIUM_VOICE_META[book.config.activeVoice].label;
+  const voiceLabel = COMPENDIUM_VOICE_META[effectiveBook.config.activeVoice].label;
   const usedSlugs = new Set<string>();
   const slugByChapterId = new Map<string, string>();
 
   // Assign deterministic unique note names matching [[Entity]] wiki links where possible
-  for (const ch of book.chapters) {
+  for (const ch of effectiveBook.chapters) {
     const base = sanitizeFileSlug(ch.name);
     let candidate = base;
     let n = 2;
@@ -77,7 +84,7 @@ export function buildObsidianVaultFiles(
 
   // Build 03_Houses dynasty hub notes connecting Characters
   const charsByHouse = new Map<string, CompendiumChapter[]>();
-  for (const ch of book.chapters) {
+  for (const ch of effectiveBook.chapters) {
     if (!ch.characterId) continue;
     const charObj = world.characters.find((c) => c.id === ch.characterId);
     const houseName = charObj?.houseName;
@@ -123,10 +130,10 @@ export function buildObsidianVaultFiles(
   }
 
   // Export every chapter & its lazy-rendered attachments
-  for (const ch of book.chapters) {
+  for (const ch of effectiveBook.chapters) {
     const folder = chapterFolder(ch);
     const noteSlug = slugByChapterId.get(ch.id) || sanitizeFileSlug(ch.name);
-    const volDef = book.volumes.find((v) => v.id === ch.volumeId);
+    const volDef = effectiveBook.volumes.find((v) => v.id === ch.volumeId);
 
     const yamlLines = [
       '---',
@@ -159,7 +166,7 @@ export function buildObsidianVaultFiles(
       const pipeIdx = rawLabel.indexOf('|');
       const targetKey = pipeIdx >= 0 ? rawLabel.slice(0, pipeIdx).trim() : rawLabel.trim();
       const displayAlias = pipeIdx >= 0 ? rawLabel.slice(pipeIdx + 1).trim() : rawLabel.trim();
-      const targetId = resolveCrossLinkTargetId(targetKey, book.chapters);
+      const targetId = resolveCrossLinkTargetId(targetKey, effectiveBook.chapters);
       if (!targetId) return full;
       const targetSlug = slugByChapterId.get(targetId);
       if (!targetSlug) return full;
@@ -168,7 +175,7 @@ export function buildObsidianVaultFiles(
 
     sections.push(rewrittenBody, '');
 
-    if (ch.spoilerBlocks && ch.spoilerBlocks.length > 0 && !book.config.playerSafeMode) {
+    if (ch.spoilerBlocks && ch.spoilerBlocks.length > 0 && !effectiveBook.config.playerSafeMode) {
       sections.push('## Confidential Intelligence & Secrets', '');
       for (const sp of ch.spoilerBlocks) {
         sections.push(`> [!secret] ${sp.title}`);
@@ -179,7 +186,7 @@ export function buildObsidianVaultFiles(
       }
     }
 
-    if (book.config.includeVisualPlates && ch.plates.length > 0) {
+    if (effectiveBook.config.includeVisualPlates && ch.plates.length > 0) {
       sections.push('## Archival Plates & Survey Figures', '');
       ch.plates.forEach((plate, pIdx) => {
         const rendered = resolveCompendiumPlate(world, plate);
@@ -225,26 +232,26 @@ export function buildObsidianVaultFiles(
   // Root Index Note
   const indexLines: string[] = [
     '---',
-    `title: ${escapeYaml(book.config.bookTitle)}`,
+    `title: ${escapeYaml(effectiveBook.config.bookTitle)}`,
     `voice: ${escapeYaml(voiceLabel)}`,
-    `player_safe: ${book.config.playerSafeMode}`,
+    `player_safe: ${effectiveBook.config.playerSafeMode}`,
     `year: ${world.currentYear}`,
     '---',
     '',
-    `# ${book.config.bookTitle}`,
-    `*${book.config.subtitle}*`,
+    `# ${effectiveBook.config.bookTitle}`,
+    `*${effectiveBook.config.subtitle}*`,
     '',
-    `**Compiled By**: ${book.config.authorCredit}`,
+    `**Compiled By**: ${effectiveBook.config.authorCredit}`,
     `**Narrative Lens**: ${voiceLabel} · **Edition**: ${
-      book.config.playerSafeMode ? 'Player-Safe Edition' : 'Complete Unredacted Codex'
+      effectiveBook.config.playerSafeMode ? 'Player-Safe Edition' : 'Complete Unredacted Codex'
     }`,
     '',
     '---',
     '',
   ];
 
-  for (const vol of book.volumes) {
-    const list = book.chaptersByVolume[vol.id];
+  for (const vol of effectiveBook.volumes) {
+    const list = effectiveBook.chaptersByVolume[vol.id];
     if (list.length === 0) continue;
     indexLines.push(`## Volume ${vol.roman}: ${vol.title}`, `*${vol.subtitle}*`, '');
     for (const ch of list) {
@@ -261,9 +268,10 @@ export function buildObsidianVaultFiles(
 export function exportObsidianVaultZip(
   world: WorldState,
   book: CompiledCompendiumBook,
-  filename?: string
+  filename?: string,
+  exportOptions?: Partial<CompendiumExportOptions>
 ): { filename: string; fileCount: number } {
-  const files = buildObsidianVaultFiles(world, book);
+  const files = buildObsidianVaultFiles(world, book, exportOptions);
   const zipped = zipSync(files, { level: 6 });
   const copy = new Uint8Array(zipped.byteLength);
   copy.set(zipped);
