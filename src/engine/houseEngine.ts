@@ -258,7 +258,23 @@ export function computeHouseProfile(
     }
   }
 
-  const primaryRealmId = heldRealmIds[0] || head?.realmId;
+  let ancestralRealmId: string | undefined;
+  if (heldRealmIds.length === 0 && livingMembers.length === 0 && ancestors.length > 0) {
+    const realmWeights = new Map<string, number>();
+    for (const anc of ancestors) {
+      if (!anc.realmId) continue;
+      const weight = 1 + tierRank(anc) * 2 + Math.min(2, (anc.prestige || 0) / 500);
+      realmWeights.set(anc.realmId, (realmWeights.get(anc.realmId) || 0) + weight);
+    }
+    let bestWeight = -1;
+    for (const [rid, wt] of realmWeights.entries()) {
+      if (wt > bestWeight) {
+        bestWeight = wt;
+        ancestralRealmId = rid;
+      }
+    }
+  }
+  const primaryRealmId = heldRealmIds[0] || ancestralRealmId || head?.realmId;
   const primaryRealm = idx
     ? primaryRealmId
       ? idx.realmById.get(primaryRealmId)

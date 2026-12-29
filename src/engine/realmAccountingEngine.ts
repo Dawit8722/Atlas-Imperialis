@@ -863,7 +863,9 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
   const privyTransfer = latestPeriod
     ? latestPeriod.privyTransfer
     : round1(realm.budget?.pendingCycleTotals?.privyContribution || 0);
-  const debasementProceeds = round1(realm.budget?.pendingCycleTotals?.debasementProceeds || 0);
+  const debasementProceeds = latestPeriod
+    ? round1(latestPeriod.debasementProceeds ?? 0)
+    : round1(realm.budget?.pendingCycleTotals?.debasementProceeds || 0);
   const financingCashFlow = latestPeriod
     ? latestPeriod.financingCashFlow
     : round1(debtIssued - debtRepaid + privyTransfer + debasementProceeds);
@@ -1327,11 +1329,17 @@ export function buildConsolidatedTwoDecadeArchive(
     .filter((s): s is RealmFinancialStatements => Boolean(s));
 
   const monthlyMap = new Map<string, ConsolidatedArchivePeriodRow>();
+  // Track the latest balance snapshot per realm per year so a partial-month close never halves debt/cash
+  const yearRealmLatest = new Map<number, Map<string, typeof realmStatements[number]['periodHistory'][number]>>();
 
   for (const stmt of realmStatements) {
+    const realmPeriodDedup = new Map<string, typeof stmt.periodHistory[number]>();
     for (const p of stmt.periodHistory || []) {
-      if (p.year < minYear) continue;
-      const key = `${p.year}-${String(p.month).padStart(2, '0')}`;
+      if (p.year < minYear || p.year > curYear) continue;
+      const pKey = `${p.year}-${String(p.month).padStart(2, '0')}`;
+      realmPeriodDedup.set(pKey, p); // latest entry wins if a month ran twice
+    }
+    for (const [key, p] of realmPeriodDedup.entries()) {
       const existing = monthlyMap.get(key) || {
         id: key,
         year: p.year,
@@ -1365,6 +1373,16 @@ export function buildConsolidatedTwoDecadeArchive(
       existing.totalLiabilities = round1(existing.totalLiabilities + (p.totalLiabilities || 0));
       existing.netEquity = round1(existing.netEquity + (p.netEquity || 0));
       monthlyMap.set(key, existing);
+
+      let yrMap = yearRealmLatest.get(p.year);
+      if (!yrMap) {
+        yrMap = new Map();
+        yearRealmLatest.set(p.year, yrMap);
+      }
+      const prevForRealm = yrMap.get(stmt.realm.id);
+      if (!prevForRealm || p.month >= prevForRealm.month) {
+        yrMap.set(stmt.realm.id, p);
+      }
     }
   }
 
@@ -1408,6 +1426,27 @@ export function buildConsolidatedTwoDecadeArchive(
     existing.totalLiabilities = row.totalLiabilities;
     existing.netEquity = row.netEquity;
     annualMap.set(row.year, existing);
+  }
+
+  // Reconcile year-end closing balances across all realms that reported in that year
+  for (const [yr, yrRow] of annualMap.entries()) {
+    const realmSnaps = yearRealmLatest.get(yr);
+    if (!realmSnaps || realmSnaps.size === 0) continue;
+    let sumCash = 0;
+    let sumAssets = 0;
+    let sumLiab = 0;
+    let sumEq = 0;
+    for (const snap of realmSnaps.values()) {
+      sumCash += snap.closingCrownCash || 0;
+      sumAssets += snap.totalAssets || 0;
+      sumLiab += snap.totalLiabilities || 0;
+      sumEq += snap.netEquity || 0;
+    }
+    yrRow.realmsReporting = Math.max(yrRow.realmsReporting, realmSnaps.size);
+    yrRow.closingCrownCash = round1(sumCash);
+    yrRow.totalAssets = round1(sumAssets);
+    yrRow.totalLiabilities = round1(sumLiab);
+    yrRow.netEquity = round1(sumEq);
   }
 
   const annualRows = Array.from(annualMap.values()).sort((a, b) => b.year - a.year);

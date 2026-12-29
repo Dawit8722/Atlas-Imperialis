@@ -2245,8 +2245,31 @@ export class SiegeAndPeaceEngine {
   static resolveSiegeFall(siege: SiegeState, holding: Holding, army: Army, w: WorldState, honorableSurrender = false): void {
     const nominalAttacker = w.characters.find((c) => c.id === siege.attackerCommanderId);
     const { effectiveCommander: attacker } = getActiveArmyCommander(nominalAttacker, army.realmId, w);
-    const defender = w.characters.find((c) => c.id === siege.defenderLeaderId);
     const occupierRealmId = army.realmId || attacker?.realmId || w.realms.find((r) => r.rulerId === army.attackerId)?.id;
+    const occupierRealmObj = occupierRealmId ? w.realms.find((r) => r.id === occupierRealmId) : undefined;
+    const allySet = new Set(occupierRealmObj?.alliedRealmIds || []);
+    const rawDefender = w.characters.find((c) => c.id === siege.defenderLeaderId);
+    const defenderIsFriendly = Boolean(
+      rawDefender &&
+        occupierRealmId &&
+        (rawDefender.realmId === occupierRealmId || allySet.has(rawDefender.realmId || ''))
+    );
+    const ownerChar = holding.ownerId ? w.characters.find((c) => c.id === holding.ownerId) : undefined;
+    const holdingBurg = w.burgs?.find((b) => b.id === holding.id || `holding_${b.id}` === holding.id || holding.id.endsWith(b.id));
+    const holdingRealm = holdingBurg ? w.realms.find((r) => r.id === holdingBurg.stateId) : undefined;
+    const holdingRealmRuler = holdingRealm?.rulerId ? w.characters.find((c) => c.id === holdingRealm.rulerId) : undefined;
+    const enemyWar = army.warId ? (w.activeWars || []).find((wr) => wr.id === army.warId) : undefined;
+    const enemyWarLeaderId = enemyWar
+      ? enemyWar.attackerRealmId === occupierRealmId || allySet.has(enemyWar.attackerRealmId || '')
+        ? enemyWar.defenderLeaderId
+        : enemyWar.attackerLeaderId
+      : undefined;
+    const enemyWarLeader = enemyWarLeaderId ? w.characters.find((c) => c.id === enemyWarLeaderId) : undefined;
+    const defender = defenderIsFriendly
+      ? [ownerChar, holdingRealmRuler, enemyWarLeader].find(
+          (c) => c && c.realmId !== occupierRealmId && !allySet.has(c.realmId || '')
+        ) || rawDefender
+      : rawDefender || ownerChar || holdingRealmRuler;
     const atkProfile = evaluateCommanderWarfareProfile(attacker, army, undefined, w);
 
     const effectiveHonorable = honorableSurrender || (atkProfile.sparesKeepOnSurrender && !atkProfile.triggersThreeDaysPlunder);

@@ -581,7 +581,14 @@ export class ReligionEngine {
           });
           if (absolveCheck.tier === 'success' || absolveCheck.tier === 'critical_success') {
             const fee = affordPenance ? Math.round(Math.min(200, dossier.legateDemandGold || 120)) : 0;
-            if (fee > 0) realm.treasury = Math.round(((realm.treasury || 0) - fee) * 10) / 10;
+            if (fee > 0) {
+              realm.treasury = Math.round(((realm.treasury || 0) - fee) * 10) / 10;
+              if (realm.budget) {
+                if (!realm.budget.pendingCycleTotals) realm.budget.pendingCycleTotals = {};
+                realm.budget.pendingCycleTotals.religiousPatronage =
+                  Math.round(((realm.budget.pendingCycleTotals.religiousPatronage || 0) + fee) * 10) / 10;
+              }
+            }
             dossier.isExcommunicated = false;
             dossier.excommunicatedUntilYear = undefined;
             dossier.interdictActive = false;

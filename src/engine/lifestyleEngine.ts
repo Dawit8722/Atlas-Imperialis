@@ -1762,7 +1762,16 @@ export function stepLifestyleAndScholarsMonthly(w: WorldState, monthsDelta = 1):
   }
 
   const month = w.month || 1;
-  if (month === 1 || monthsDelta >= 12) {
+  const curYr = w.currentYear || 1042;
+  const worldAny = w as unknown as { __lastAnnualLifestyleYear?: number };
+  if (
+    month === 1 ||
+    monthsDelta >= 12 ||
+    worldAny.__lastAnnualLifestyleYear !== curYr ||
+    !w.courtScholars ||
+    w.courtScholars.length === 0
+  ) {
+    worldAny.__lastAnnualLifestyleYear = curYr;
     stepCouncilPolitics(w, charsByRealm);
     stepCourtScholarsAnnual(w, burgsByRealm, charsByRealm);
   }

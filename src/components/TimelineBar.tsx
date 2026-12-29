@@ -17,7 +17,10 @@ import {
   Snowflake,
   Dices,
   SlidersHorizontal,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
+import { playSfx, toggleSoundEnabled, useSoundSettings } from '../utils/soundEngine';
 
 interface TimelineBarProps {
   currentYear: number;
@@ -93,6 +96,7 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
 }) => {
   const [isPauseMenuOpen, setIsPauseMenuOpen] = useState(false);
   const pauseMenuRef = useRef<HTMLDivElement | null>(null);
+  const soundSettings = useSoundSettings();
 
   useEffect(() => {
     if (!isPauseMenuOpen) return;
@@ -160,7 +164,11 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
           {onTogglePlay && (
             <button
               type="button"
-              onClick={() => !isBuilderMode && onTogglePlay()}
+              onClick={() => {
+                if (isBuilderMode) return;
+                playSfx('latch', { direction: isPlaying ? 'down' : 'up' });
+                onTogglePlay();
+              }}
               disabled={isBuilderMode}
               className={`p-1.5 rounded-md transition-colors whitespace-nowrap shrink-0 ${
                 isBuilderMode
@@ -276,7 +284,11 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
                   key={spd}
                   type="button"
                   disabled={isBuilderMode}
-                  onClick={() => !isBuilderMode && onChangeSimSpeed(spd)}
+                  onClick={() => {
+                    if (isBuilderMode) return;
+                    playSfx('click');
+                    onChangeSimSpeed(spd);
+                  }}
                   className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-medium transition-colors whitespace-nowrap shrink-0 tabular-nums ${
                     isBuilderMode
                       ? 'text-stone-600 cursor-not-allowed'
@@ -337,7 +349,11 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
 
           <button
             type="button"
-            onClick={() => !isBuilderMode && onAdvanceYears(25)}
+            onClick={() => {
+              if (isBuilderMode) return;
+              playSfx('whoosh');
+              onAdvanceYears(25);
+            }}
             disabled={isBuilderMode}
             className={`flex items-center gap-1 px-2 py-1 rounded-md font-mono text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 tabular-nums ${
               isBuilderMode
@@ -383,12 +399,15 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
         )}
       </div>
 
-      {/* Court Event & Chronicles Shortcuts */}
+      {/* Court Event, Sound Toggle & Chronicles Shortcuts */}
       <div className="flex items-center gap-3 shrink-0">
         {onTriggerCourtEvent && (
           <button
             type="button"
-            onClick={onTriggerCourtEvent}
+            onClick={() => {
+              playSfx('dice');
+              onTriggerCourtEvent();
+            }}
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-stone-900 hover:bg-stone-800 border border-amber-500/40 text-amber-200 hover:text-amber-100 transition-colors cursor-pointer text-xs font-medium whitespace-nowrap shrink-0"
             title="Trigger an interactive Court Event for the active ruler or noble"
           >
@@ -399,7 +418,31 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
 
         <button
           type="button"
-          onClick={onOpenChronicles}
+          onClick={() => {
+            toggleSoundEnabled();
+          }}
+          aria-label={soundSettings.enabled ? 'Mute sound' : 'Enable sound'}
+          aria-pressed={soundSettings.enabled}
+          title={
+            soundSettings.enabled
+              ? 'Sound on — click to mute'
+              : 'Enable subtle ambience & UI sounds'
+          }
+          className="p-1.5 rounded-md text-stone-400 hover:bg-stone-800 hover:text-amber-200 transition-colors cursor-pointer shrink-0"
+        >
+          {soundSettings.enabled ? (
+            <Volume2 className="w-3.5 h-3.5 text-amber-300" />
+          ) : (
+            <VolumeX className="w-3.5 h-3.5" />
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            playSfx('parchment');
+            onOpenChronicles();
+          }}
           className="flex items-center gap-1.5 text-stone-300 hover:text-amber-300 transition-colors cursor-pointer text-xs font-medium whitespace-nowrap shrink-0"
         >
           <span>Chronicles</span>

@@ -150,15 +150,70 @@ export function stepEraModulator(
     }
   }
 
-  // 2. Apply trade boom / pestilence slump to realm treasuries
+  // 2. Apply trade boom / pestilence slump to realm treasuries (ledger-logged, 0.1g precision)
   for (const r of world.realms || []) {
     const tradeSwing = Math.round((mod.tradeMult - 1.0) * 28);
     if (tradeSwing !== 0) {
-      r.treasury = Math.max(0, Math.round((r.treasury || 0) + tradeSwing));
+      const prevTreasury = Math.round((r.treasury || 0) * 10) / 10;
+      const nextTreasury = Math.max(0, Math.round((prevTreasury + tradeSwing) * 10) / 10);
+      const actualDelta = Math.round((nextTreasury - prevTreasury) * 10) / 10;
+      r.treasury = nextTreasury;
+      if (actualDelta !== 0 && r.budget) {
+        if (!r.budget.pendingCycleTotals) r.budget.pendingCycleTotals = {};
+        if (actualDelta > 0) {
+          r.budget.pendingCycleTotals.customsTariffs =
+            Math.round(((r.budget.pendingCycleTotals.customsTariffs || 0) + actualDelta) * 10) / 10;
+          r.budget.financialJournal = r.budget.financialJournal || [];
+          r.budget.financialJournal.push({
+            id: `je_era_${year}_${r.id}_trade`,
+            year,
+            month: world.month || 1,
+            statementScope: 'Operating',
+            debitAccount: 'Crown Fisc Cash Vault',
+            creditAccount: 'Trade Node Customs Revenue',
+            amount: actualDelta,
+            memo: `Macro-era trade tailwind (${mod.name})`,
+            counterparty: 'Continental Trade',
+          });
+        } else {
+          const loss = Math.abs(actualDelta);
+          r.budget.pendingCycleTotals.administrationAndJustice =
+            Math.round(((r.budget.pendingCycleTotals.administrationAndJustice || 0) + loss) * 10) / 10;
+          r.budget.financialJournal = r.budget.financialJournal || [];
+          r.budget.financialJournal.push({
+            id: `je_era_${year}_${r.id}_slump`,
+            year,
+            month: world.month || 1,
+            statementScope: 'Operating',
+            debitAccount: 'Chancery, Diplomacy & Patronage Expense',
+            creditAccount: 'Crown Fisc Cash Vault',
+            amount: loss,
+            memo: `Macro-era trade contraction (${mod.name})`,
+            counterparty: 'Continental Trade',
+          });
+        }
+      }
     }
     if (mod.inflationDelta >= 0.10 && r.budget?.domesticDebtOwed) {
-      // Silver glut eases nominal debt pressure slightly
-      r.budget.domesticDebtOwed = Math.max(0, Math.round(r.budget.domesticDebtOwed * 0.96));
+      // Silver glut eases nominal debt pressure slightly — log the real liability reduction
+      const prevDebt = Math.round(r.budget.domesticDebtOwed * 10) / 10;
+      const nextDebt = Math.max(0, Math.round(prevDebt * 0.96 * 10) / 10);
+      const haircut = Math.round((prevDebt - nextDebt) * 10) / 10;
+      r.budget.domesticDebtOwed = nextDebt;
+      if (haircut > 0) {
+        r.budget.financialJournal = r.budget.financialJournal || [];
+        r.budget.financialJournal.push({
+          id: `je_era_${year}_${r.id}_debt`,
+          year,
+          month: world.month || 1,
+          statementScope: 'Balance Sheet',
+          debitAccount: 'Domestic Crown Bonds Payable',
+          creditAccount: 'Bullion Inflation Debt Relief Gain',
+          amount: haircut,
+          memo: `Real debt erosion during ${mod.name} (4% nominal relief)`,
+          counterparty: 'Domestic Bondholders',
+        });
+      }
     }
   }
 

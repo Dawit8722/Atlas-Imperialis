@@ -898,6 +898,7 @@ export function stepNavalOperations(
             const loot = Math.min(45, Math.max(12, Math.round((rivalBurg.treasury || 30) * 0.12)));
             rivalBurg.treasury = Math.max(0, Math.round(((rivalBurg.treasury || 0) - loot) * 10) / 10);
             realm.treasury = Math.round(((realm.treasury || 0) + loot) * 10) / 10;
+            recordRealmBudgetExtra(realm, world, 'plunderAndIndemnityIncome', loot);
             if (!world.history) world.history = [];
             world.history.push({
               id: makeNavalId('hist_corsair_raid'),
@@ -1001,7 +1002,9 @@ export function stepNavalOperations(
 
         const cleanFleetName = fleet.name.replace(/\)([A-Za-z])/g, ') $1');
         const interceptEvId = makeNavalId('hist_naval_intercept');
-        const interceptDesc = `${cleanFleetName} caught an enemy expedition at sea, sinking transports and drowning ${casualties.toLocaleString()} soldiers before they could reach shore.`;
+        const escortLosses = Math.max(4, Math.min(Math.round(casualties * 0.12), Math.round(casualties * (0.04 + Math.min(0.04, (army.discipline ?? 70) / 2500)))));
+        const totalInterceptLosses = casualties + escortLosses;
+        const interceptDesc = `${cleanFleetName} caught an enemy expedition at sea, sinking transports and drowning ${casualties.toLocaleString()} soldiers while taking ${escortLosses.toLocaleString()} boarding and escort casualties.`;
 
         // Log battle into the active war's permanent battleLog so peace treaties inherit the casualties
         const interceptRecord: WarBattleRecord = {
@@ -1017,8 +1020,8 @@ export function stepNavalOperations(
           attackerWon: fIsAtk,
           attackerTactic: 'Standard Line',
           defenderTactic: 'Standard Line',
-          attackerCasualties: fIsAtk ? 0 : casualties,
-          defenderCasualties: fIsAtk ? casualties : 0,
+          attackerCasualties: fIsAtk ? escortLosses : casualties,
+          defenderCasualties: fIsAtk ? casualties : escortLosses,
           tacticalSummary: interceptDesc,
           isNavalBattle: true,
         };
@@ -1036,9 +1039,9 @@ export function stepNavalOperations(
           realmId: fleet.realmId,
           meta: {
             isNavalBattle: true,
-            totalCasualties: casualties,
-            attackerLosses: fIsAtk ? 0 : casualties,
-            defenderLosses: fIsAtk ? casualties : 0,
+            totalCasualties: totalInterceptLosses,
+            attackerLosses: fIsAtk ? escortLosses : casualties,
+            defenderLosses: fIsAtk ? casualties : escortLosses,
           },
         });
         break;

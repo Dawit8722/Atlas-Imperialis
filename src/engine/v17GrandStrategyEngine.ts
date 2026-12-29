@@ -7605,6 +7605,8 @@ export class ClaimAndWarEngine {
           ? `Victory for ${atkRealmObj?.name || attacker?.name || 'the Attacker'} — ${initialDefRealmName || defender?.name || 'the defeated house'} swore feudal fealty as ${subjugationResult.vassalTitle || 'a vassal fief'}${transferredBurgs.length > 0 ? ` (${formatTransferredSettlementsSummary(transferredBurgs, 'absorbed')})` : ''}`
           : tributaryResult
           ? `Victory for ${atkRealmObj?.name || attacker?.name || 'the Attacker'} — ${defRealmObj?.name || initialDefRealmName || defender?.name || 'the Defender'} bound as a 10-year Tributary State${transferredBurgs.length > 0 ? ` (after ceding ${targetPhrase})` : ''}`
+          : atkRealmObj && defRealmObj && atkRealmObj.id === defRealmObj.id
+          ? `Victory for ${war.attackerFactionName || attacker?.name || 'the Insurgent House'} — ${targetPhrase} wrested from the crown of ${defRealmObj.name}`
           : `Victory for ${atkRealmObj?.name || attacker?.name || 'the Attacker'} — ${targetPhrase} seized from ${defRealmObj?.name || initialDefRealmName || defender?.name || 'the Defender'}`
         : outcome === 'defender_win'
         ? war.warType === 'popular_revolt' || war.warType === 'republic_charter'
@@ -10555,6 +10557,12 @@ export class DynasticFeudEngine {
       return null;
     }
     if (!w.cadetHouses) w.cadetHouses = {};
+    const existingByFounder = Object.values(w.cadetHouses).find(
+      (ch) => ch && ch.founderId === founder.id && (ch.foundedYear === w.currentYear || ch.seatName === estate.name)
+    );
+    if (existingByFounder) {
+      return existingByFounder;
+    }
 
     const cleanHouseNoNumbers = (raw?: string): string => {
       const cleaned = sanitizeHouseName(raw || '')
@@ -10747,6 +10755,9 @@ export class JusticeEngine {
   ): { convicted: boolean; punishment?: PunishmentType; summary: string } {
     if (!accuser.isAlive || !accused.isAlive) {
       return { convicted: false, summary: 'Judicial accusations require living accuser and defendant.' };
+    }
+    if (accuser.id === accused.id) {
+      return { convicted: false, summary: 'A noble cannot bring formal accusation against themselves.' };
     }
     if (accuser.realmId && accused.realmId && accuser.realmId !== accused.realmId && !accused.isImprisoned) {
       return {
@@ -12526,6 +12537,20 @@ export class SuccessionEngine {
           }
           distributeInheritanceTreasury(ruler, world);
 
+          const houseStillLivesElsewhere = Boolean(
+            ruler.houseName &&
+              world.characters.some(
+                (ch) =>
+                  ch.isAlive !== false &&
+                  ch.id !== ruler.id &&
+                  ch.houseName &&
+                  ch.houseName.toLowerCase() === ruler.houseName!.toLowerCase()
+              )
+          );
+          const extinctionClause = houseStillLivesElsewhere
+            ? `The ruling branch of House ${ruler.houseName} in ${realm.name} ended without a lawful local heir (surviving kin endure abroad)!`
+            : `House ${ruler.houseName} died out with no lawful heirs!`;
+
           if (canClaimPeacefully) {
             usurper.prestige = (usurper.prestige || 100) + 150;
             events.push({
@@ -12533,7 +12558,7 @@ export class SuccessionEngine {
               year: world.currentYear,
               title: `Interregnum Ended: ${usurper.name} Acclaimed for ${realm.name}`,
               category: 'Coronation',
-              description: `House ${ruler.houseName} died out with no lawful heirs! In an extraordinary feat of authority, ${usurper.name} achieved near-unanimous submission (${usurperGrav} gravitas) and peacefully claimed the crown of ${realm.name}.`,
+              description: `${extinctionClause} In an extraordinary feat of authority, ${usurper.name} achieved near-unanimous submission (${usurperGrav} gravitas) and peacefully claimed the crown of ${realm.name}.`,
               primaryActorId: usurper.id,
               secondaryActorId: ruler.id,
               realmId: realm.id,
@@ -12600,7 +12625,7 @@ export class SuccessionEngine {
               year: world.currentYear,
               title: `Contested Interregnum: ${usurper.name} Seizes ${realm.name} by Force`,
               category: 'Coronation',
-              description: `House ${ruler.houseName} died out with no lawful heirs! Refused peaceful submission despite ${usurperGrav} gravitas, ${usurper.name} seized the crown of ${realm.name} by intimidation and steel${rivalNames.length > 0 ? `, provoking pressed rival claims from ${rivalNames.join(', ')}` : ''}.`,
+              description: `${extinctionClause} Refused peaceful submission despite ${usurperGrav} gravitas, ${usurper.name} seized the crown of ${realm.name} by intimidation and steel${rivalNames.length > 0 ? `, provoking pressed rival claims from ${rivalNames.join(', ')}` : ''}.`,
               primaryActorId: usurper.id,
               secondaryActorId: leadRival?.id || ruler.id,
               realmId: realm.id,
@@ -13161,8 +13186,8 @@ export class SuccessionEngine {
           : `Fief Partition: ${primary.name} Succeeds ${ruler.name}`,
         category: isSovereignSuccession ? 'Coronation' : 'Diplomacy',
         description: isSovereignSuccession
-          ? `Following ${ruler.name}'s death, ${primary.name} ascended the throne of ${succRealm?.name || 'the realm'} under ${laws.gender} Partition law while junior heirs received cadet fiefs.`
-          : `Following ${ruler.name}'s death, ${primary.name} inherited the senior fiefs under ${laws.gender} Partition law while junior heirs received cadet estates.`,
+          ? `Following ${ruler.name}'s ${ruler.isAlive === false ? 'death' : 'abdication'}, ${primary.name} ascended the throne of ${succRealm?.name || 'the realm'} under ${laws.gender} Partition law while junior heirs received cadet fiefs.`
+          : `Following ${ruler.name}'s ${ruler.isAlive === false ? 'death' : 'relinquishment'}, ${primary.name} inherited the senior fiefs under ${laws.gender} Partition law while junior heirs received cadet estates.`,
         primaryActorId: primary.id,
         secondaryActorId: ruler.id,
         realmId: ruler.realmId,

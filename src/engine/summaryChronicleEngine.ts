@@ -217,7 +217,12 @@ function cleanEventProse(raw: string | undefined, voice: CompendiumVoice): strin
       return `${numStr} ${n === 1 ? w : `${w}s`}`;
     })
     .replace(/\bHouse\s+House(?:\s+of)?\s+/gi, 'House ')
+    .replace(/\bof\s+House\s+([A-Z][a-zA-Z'-]+)\s+of\s+House\s+\1\b/g, 'of House $1')
+    .replace(/\b([Tt]he)\s+the\b/g, '$1')
     .replace(/\b1\s+wars\b/gi, '1 war')
+    .replace(/\b1\s+ongoing\s+wars\b/gi, '1 ongoing war')
+    .replace(/\b1\s+active\s+sieges\b/gi, '1 active siege')
+    .replace(/\b1\s+coalitions\b/gi, '1 coalition')
     .replace(/\b1\s+battles\b/gi, '1 battle')
     .replace(/\b1\s+sieges\b/gi, '1 siege')
     .replace(/\b1\s+coronations\b/gi, '1 coronation')
@@ -904,7 +909,15 @@ function buildChronicleContext(
   const burgById = new Map((world.burgs || []).map((b) => [b.id, b]));
   const charById = new Map((world.characters || []).map((c) => [c.id, c]));
 
-  const allEvents = getChronicleFromLedger(world);
+  const rawAllEvents = getChronicleFromLedger(world);
+  // Hard future-year cutoff so no post-snapshot events can leak into an earlier report edition
+  const allEvents = rawAllEvents.filter((ev) => (ev.year || 0) <= endYear);
+  const clampedEras = eras
+    .filter((er) => er.startYear <= endYear)
+    .map((er) => ({
+      ...er,
+      endYear: Math.min(er.endYear, endYear),
+    }));
   const windowEvents = allEvents.filter((ev) => {
     if (ev.year < startYear || ev.year > endYear) return false;
     if (!focusRealm) return true;
@@ -922,14 +935,58 @@ function buildChronicleContext(
     );
   });
 
-  // Deduplicate WarChronicleData by warId
-  const warMap = new Map<string, WarChronicleData>();
+  // Deduplicate WarChronicleData by warId AND canonical conflict signature, reconciling stale Ongoing zombies
+  const liveActiveWarIds = new Set((world.activeWars || []).map((w) => w.id));
+  const warById = new Map<string, WarChronicleData>();
   for (const ev of windowEvents) {
-    if (ev.warRecord) {
-      warMap.set(ev.warRecord.warId, ev.warRecord);
+    if (!ev.warRecord) continue;
+    const prev = warById.get(ev.warRecord.warId);
+    if (!prev || (!prev.endYear && ev.warRecord.endYear) || (ev.warRecord.totalCasualties || 0) >= (prev.totalCasualties || 0)) {
+      warById.set(ev.warRecord.warId, ev.warRecord);
     }
   }
-  const warRecords = Array.from(warMap.values()).sort((a, b) => a.startYear - b.startYear);
+  const canonicalWarMap = new Map<string, WarChronicleData>();
+  const rankWarDedup = (w: WarChronicleData): number =>
+    (w.endYear && w.status !== 'Ongoing' ? 1_000_000 : 0) +
+    (w.treatySummary ? 200_000 : 0) +
+    (w.totalCasualties || 0) +
+    (w.battlesFought || 0) * 500;
+  for (const raw of warById.values()) {
+    const pairKey = [raw.attackerRealmId || raw.attackerRealmName || '', raw.defenderRealmId || raw.defenderRealmName || '']
+      .map((s) => String(s).toLowerCase().trim())
+      .sort()
+      .join('::');
+    const titleKey = (raw.warTitle || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+    const sigKey = `${raw.startYear}::${pairKey}::${titleKey}`;
+    const existing = canonicalWarMap.get(sigKey);
+    if (!existing || rankWarDedup(raw) > rankWarDedup(existing)) {
+      // Reconcile future endYear or zombie Ongoing status against live activeWars
+      const isActuallyActive = liveActiveWarIds.has(raw.warId);
+      let reconciled: WarChronicleData = raw;
+      if (raw.endYear && raw.endYear > endYear) {
+        reconciled = {
+          ...reconciled,
+          endYear: undefined,
+          status: 'Ongoing',
+        };
+      } else if ((reconciled.status === 'Ongoing' || !reconciled.endYear) && !isActuallyActive) {
+        const lastChapterYear = (reconciled.chapters || []).reduce(
+          (mx, c) => Math.max(mx, c.year && c.year <= endYear ? c.year : 0),
+          reconciled.startYear
+        );
+        reconciled = {
+          ...reconciled,
+          endYear: Math.min(endYear, Math.max(reconciled.startYear, lastChapterYear)),
+          status: reconciled.endYear ? reconciled.status : 'White Peace',
+        };
+      }
+      canonicalWarMap.set(sigKey, reconciled);
+    }
+  }
+  const warRecords = Array.from(canonicalWarMap.values()).sort((a, b) => a.startYear - b.startYear);
 
   const battleEvents = windowEvents.filter((ev) => isBattleOrSiegeEvent(ev));
   const civilWarEvents = windowEvents.filter(
@@ -1234,7 +1291,7 @@ function buildChronicleContext(
     charById,
     windowEvents,
     allEvents,
-    eras,
+    eras: clampedEras,
     warRecords,
     battleEvents,
     civilWarEvents,
@@ -1370,7 +1427,13 @@ function buildFolio01ExecutiveAudit(ctx: ChronicleContext): CompendiumChapter {
       [
         'Sovereign Liabilities (Debt)',
         `${fmtNum(ctx.totalDebt)}g`,
-        `Debt-to-Asset ratio: ${ctx.totalAssets > 0 ? ((ctx.totalDebt / ctx.totalAssets) * 100).toFixed(1) : '0.0'}%`,
+        `Debt-to-Asset ratio: ${
+          ctx.totalAssets <= 0 || ctx.totalDebt <= 0
+            ? '0.0%'
+            : (ctx.totalDebt / ctx.totalAssets) * 100 < 0.1
+            ? '<0.1%'
+            : `${((ctx.totalDebt / ctx.totalAssets) * 100).toFixed(1)}%`
+        }`,
       ],
       [
         'Estimated Annualized GDP',
@@ -1819,7 +1882,7 @@ function buildFolio03Demographics(ctx: ChronicleContext): CompendiumChapter {
             (e) => `- **Year ${e.year} AC — ${e.title}**: ${cleanEventProse(e.description, voice)}`
           ),
         ].join('\n')}`
-      : `\n\n### Public Health Record\nZero plague outbreaks or epidemic waves appear in the canonical ledger during ${ctx.spanLabel}; demographic shifts track regional food supply, migration, and warfare exposure.`;
+      : `\n\n### Public Health & Mortality Drivers\nZero plague outbreaks or epidemic waves appear in the canonical ledger during ${ctx.spanLabel}. Population shifts across this span primarily reflect **${fmtNum(ctx.totalWarCasualties)}** recorded war casualties, **${plural(starvingBurgs.length, 'burg')}** experiencing rationed or famine granaries, **${plural(devastatedBurgs.length, 'settlement')}** bearing >=15% war devastation (continental mean **${avgDev.toFixed(1)}%**), and ongoing migration toward higher-SoL capitals.`;
 
   const cataclysmSection =
     nonPlagueCataclysms.length > 0
@@ -2271,16 +2334,26 @@ function buildFolio06GeopoliticsAndBorders(ctx: ChronicleContext): CompendiumCha
     dm_gazetteer: `### Contested Marches, Fallen Capitals & Refugee Courts\nBorders across ${ctx.spanLabel} are anything but settled. Exiled princes plot reclamation, newly forged breakaway dukes guard fragile boundary stones, and tributary borderers grumble under foreign tax-collectors.`,
   });
 
-  const transferLines = [
-    ...warTransfers.map(
-      (w) =>
-        `- **${w.endYear || ctx.endYear} AC — ${w.warTitle}** (*${w.status}*): ${w.territoryChanged} (${linkRealm(ctx.realmById.get(w.attackerRealmId), w.attackerRealmName)} vs. ${linkRealm(ctx.realmById.get(w.defenderRealmId), w.defenderRealmName)}).`
-    ),
-    ...ctx.borderTransferEvents
-      .filter((e) => !e.warRecord)
-      .slice(0, 12)
-      .map((e) => `- **Year ${e.year} AC — ${e.title}**: ${cleanEventProse(e.description, voice)}`),
-  ];
+  const seenTransferKeys = new Set<string>();
+  const transferLines: string[] = [];
+  for (const w of warTransfers) {
+    const yr = w.endYear || ctx.endYear;
+    const normTerr = String(w.territoryChanged || '').toLowerCase().split(/[,;]/).map((s) => s.trim()).sort().join('|');
+    const key = `${yr}::${(w.warTitle || '').toLowerCase().trim()}::${normTerr}`;
+    if (seenTransferKeys.has(key)) continue;
+    seenTransferKeys.add(key);
+    transferLines.push(
+      `- **${yr} AC — ${w.warTitle}** (*${w.status}*): ${w.territoryChanged} (${linkRealm(ctx.realmById.get(w.attackerRealmId), w.attackerRealmName)} vs. ${linkRealm(ctx.realmById.get(w.defenderRealmId), w.defenderRealmName)}).`
+    );
+  }
+  for (const e of ctx.borderTransferEvents.filter((ev) => !ev.warRecord)) {
+    const normTitle = String(e.title || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const key = `${e.year}::${normTitle}`;
+    if (seenTransferKeys.has(key)) continue;
+    seenTransferKeys.add(key);
+    transferLines.push(`- **Year ${e.year} AC — ${e.title}**: ${cleanEventProse(e.description, voice)}`);
+    if (transferLines.length >= warTransfers.length + 12) break;
+  }
 
   const charterDataRows = chartered.slice(0, 8).map((r) => {
     const ch = r.sovereigntyCharter!;
@@ -2391,7 +2464,7 @@ function buildFolio07EpochalSynthesis(ctx: ChronicleContext): CompendiumChapter 
                 isRoyalCoronationEvent(ev, ctx.world)
             ).length;
       return [
-        `${er.roman}. ${er.title.replace(/^Epoch\s+[IVX]+:\s*/i, '')}`,
+        `${er.roman}. ${er.title.replace(/^Epoch\s+[IVXLCDM]+:\s*/i, '')}`,
         `${er.startYear}–${er.endYear} AC`,
         er.warsCount,
         fmtNum(er.totalCasualties),
@@ -2407,8 +2480,19 @@ function buildFolio07EpochalSynthesis(ctx: ChronicleContext): CompendiumChapter 
       const isLastEra = eraIdx === eras.length - 1;
       const inEpoch = (y: number) =>
         isLastEra ? y >= er.startYear && y <= er.endYear : y >= er.startYear && y < er.endYear;
+      const liveActiveIds = new Set((ctx.world.activeWars || []).map((aw) => aw.id));
       const topWar = [...ctx.warRecords]
-        .filter((w) => (isLastEra ? w.startYear <= er.endYear : w.startYear < er.endYear) && (w.endYear ?? ctx.endYear) >= er.startYear)
+        .filter((w) => {
+          const warEnd = w.endYear ?? (liveActiveIds.has(w.warId) ? ctx.endYear : w.startYear);
+          const startedOrEndedInEpoch =
+            (isLastEra ? w.startYear <= er.endYear : w.startYear < er.endYear) &&
+            warEnd >= er.startYear;
+          if (!startedOrEndedInEpoch) return false;
+          // Prevent long-running or stale wars from hijacking every subsequent epoch digest unless active in this epoch
+          if (w.startYear >= er.startYear) return true;
+          if (w.endYear && w.endYear >= er.startYear && w.endYear <= er.endYear) return true;
+          return (w.chapters || []).some((ch) => inEpoch(ch.year));
+        })
         .sort((a, b) => (b.totalCasualties || 0) - (a.totalCasualties || 0))[0];
       const topSecession = ctx.borderTransferEvents.find(
         (e) => inEpoch(e.year) && /seced|independence|republic|elevat/i.test(`${e.title} ${e.description}`)
@@ -2458,10 +2542,17 @@ function buildFolio07EpochalSynthesis(ctx: ChronicleContext): CompendiumChapter 
     ? `\n\n> **Historiographical Pivot:** **${deadliestEra.title}**${deadliestHasSpan ? '' : ` (${deadliestEra.startYear}–${deadliestEra.endYear} AC)`} stands as the hinge of recent memory, claiming **${fmtNum(deadliestEra.totalCasualties)} casualties** across **${plural(deadliestEra.warsCount, 'campaign')}** (*${deadliestEra.triggerReason}*).`
     : '';
 
+  const seenEraMods = new Set<string>();
   const eraModRows = [
     ...(ctx.world.eraModulatorHistory || []),
     ...(ctx.world.activeEraModulator ? [ctx.world.activeEraModulator] : []),
-  ];
+  ].filter((m) => {
+    if (!m || m.startYear > ctx.endYear) return false;
+    const key = `${(m.name || '').toLowerCase().trim()}::${m.startYear}::${m.endYear}`;
+    if (seenEraMods.has(key)) return false;
+    seenEraMods.add(key);
+    return true;
+  });
   const eraModSection =
     eraModRows.length > 0
       ? `\n\n### Macro-Historical Tides & Climate/Economic Cycles\n${eraModRows
@@ -2617,8 +2708,22 @@ function formatWarSection(w: WarChronicleData, ctx: ChronicleContext): string {
     ? `**${w.attackerRealmName || `${w.attackerLeaderName}'s Rebels`}**`
     : linkRealm(att, w.attackerRealmName);
   const span = w.endYear ? `${w.startYear}–${w.endYear} AC` : `${w.startYear}–Ongoing`;
-  const chapters = w.chapters || [];
-  const chapterBullets = chapters
+  const seenChapterKeys = new Set<string>();
+  const dedupedChapters = (w.chapters || [])
+    .filter((c) => {
+      if (c.year && c.year > ctx.endYear) return false;
+      const key = `${c.year}::${String(c.title || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()}`;
+      if (seenChapterKeys.has(key)) return false;
+      seenChapterKeys.add(key);
+      return true;
+    })
+    .sort((a, b) => {
+      if (a.year !== b.year) return a.year - b.year;
+      const aTreaty = /treaty of peace/i.test(a.title || '') ? 1 : 0;
+      const bTreaty = /treaty of peace/i.test(b.title || '') ? 1 : 0;
+      return aTreaty - bTreaty;
+    });
+  const chapterBullets = dedupedChapters
     .slice(0, 14)
     .map((c) => {
       const firstPara = String(c.summary || '').split(/\r?\n/)[0] || '';
@@ -2831,7 +2936,7 @@ function buildFolio11WarsPart2AndActive(ctx: ChronicleContext): CompendiumChapte
     11,
     'wars_campaigns_ii',
     'Later Campaigns, Active Wars & Defensive Coalitions',
-    `${secondHalf.length} later concluded wars · ${activeWars.length} ongoing wars · ${activeSieges.length} active sieges · ${coalitions.length} coalitions.`,
+    `${plural(secondHalf.length, 'later concluded war')} · ${plural(activeWars.length, 'ongoing war')} · ${plural(activeSieges.length, 'active siege')} · ${plural(coalitions.length, 'coalition')}.`,
     `${lateLead}${secondHalfText}${activeWarsSection}${siegeLines}${coalitionLines}`,
     {
       epigraph: epigraphFor(ctx, 11),
@@ -2842,9 +2947,16 @@ function buildFolio11WarsPart2AndActive(ctx: ChronicleContext): CompendiumChapte
 
 function buildFolio12BattlesAndSieges(ctx: ChronicleContext): CompendiumChapter {
   const { world, voice } = ctx;
+  const seenRankedBattleKeys = new Set<string>();
   const rankedBattles = [...ctx.battleEvents]
     .map((ev) => ({ ev, casualties: extractCasualties(ev) }))
-    .sort((a, b) => b.casualties - a.casualties || b.ev.year - a.ev.year);
+    .sort((a, b) => b.casualties - a.casualties || b.ev.year - a.ev.year)
+    .filter(({ ev }) => {
+      const key = `${ev.year}::${(ev.title || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()}`;
+      if (seenRankedBattleKeys.has(key)) return false;
+      seenRankedBattleKeys.add(key);
+      return true;
+    });
 
   const warDeaths = (world.characters || [])
     .filter(
@@ -3240,7 +3352,10 @@ function buildFolio13CivilWarsAndUnrest(ctx: ChronicleContext): CompendiumChapte
     (_yr, cnt) => (cnt >= 2 ? 'Spreading unrest across multiple jurisdictions' : undefined)
   );
 
-  const factionDataRows = activeFactions.slice(0, 10).map((f) => {
+  const factionDataRows = [...activeFactions]
+    .sort((a, b) => (b.ultimatumIssued ? 1 : 0) - (a.ultimatumIssued ? 1 : 0) || b.members.length - a.members.length)
+    .slice(0, 10)
+    .map((f) => {
     const ldr = ctx.charById.get(f.leaderId);
     const r = ldr ? ctx.realmById.get(ldr.realmId) : undefined;
     return [
@@ -3400,9 +3515,11 @@ function buildFolio14SuccessionsAndCoups(ctx: ChronicleContext): CompendiumChapt
     .slice(0, 6)
     .map((rl) => {
       const bs = rl.beliefSystem!;
-      const apex = ctx.charById.get(bs.institutional.apexActorId!);
-      const rival = bs.institutional.rivalApexActorId ? ctx.charById.get(bs.institutional.rivalApexActorId) : undefined;
-      return `- **${rl.name}**: ${apex ? linkChar(apex) : 'Conclave seat'} (${bs.institutional.successionLaw})${
+      const rawApex = ctx.charById.get(bs.institutional.apexActorId!);
+      const apex = rawApex && rawApex.isAlive !== false ? rawApex : undefined;
+      const rawRival = bs.institutional.rivalApexActorId ? ctx.charById.get(bs.institutional.rivalApexActorId) : undefined;
+      const rival = rawRival && rawRival.isAlive !== false ? rawRival : undefined;
+      return `- **${rl.name}**: ${apex ? linkChar(apex) : 'Vacant see (awaiting conclave)'} (${bs.institutional.successionLaw})${
         rival ? ` · Rival claimant: ${linkChar(rival)}` : ''
       }.`;
     });
@@ -3482,13 +3599,20 @@ function buildFolio15DynastiesAndExtinctions(ctx: ChronicleContext): CompendiumC
       return `- ${linkHouse(h.houseName)} (*"${h.motto}"*, former ${h.powerTier} in ${h.primaryRealmName || 'the marches'}): Extinguished ca. **${getHouseMaxDeathYear(h, ctx.endYear)} AC** via **${reason}**${execDetail} (${fmtNum(h.totalPrestige)} historical prestige).`;
     });
 
+  const seenCadetNames = new Set<string>();
   const selectedCadets = [...cadets]
     .sort((a, b) => {
       const scoreA =
         (a.prestige || 0) + (a.feudTargetDynasty ? 350 : 0) + (a.connectedHouse ? 200 : 0);
       const scoreB =
         (b.prestige || 0) + (b.feudTargetDynasty ? 350 : 0) + (b.connectedHouse ? 200 : 0);
-      return scoreB - scoreA || (a.foundedYear || 0) - (b.foundedYear || 0);
+      return scoreB - scoreA || (b.foundedYear || 0) - (a.foundedYear || 0);
+    })
+    .filter((cd) => {
+      const key = (cd.name || '').trim().toLowerCase();
+      if (!key || seenCadetNames.has(key)) return false;
+      seenCadetNames.add(key);
+      return true;
     })
     .slice(0, 12)
     .sort((a, b) => (a.foundedYear || 0) - (b.foundedYear || 0));
@@ -3581,6 +3705,10 @@ function buildFolio16JusticeAndTrials(ctx: ChronicleContext): CompendiumChapter 
   const tyrannical = ctx.realms.filter((r) => (r.tyranny || 0) >= 35).sort((a, b) => (b.tyranny || 0) - (a.tyranny || 0));
 
   const formatSentenceVictim = (s: JudicialSentenceRecord): string => {
+    if (s.victimId && s.subjectId && s.victimId === s.subjectId) return '';
+    if (s.victimName && s.subjectName && s.victimName.trim().toLowerCase() === s.subjectName.trim().toLowerCase()) {
+      return '';
+    }
     const vChar = s.victimId ? ctx.charById.get(s.victimId) : undefined;
     const victimLabel = vChar ? linkChar(vChar) : s.victimName;
     return victimLabel ? ` (Victim: ${victimLabel})` : '';
@@ -3590,8 +3718,12 @@ function buildFolio16JusticeAndTrials(ctx: ChronicleContext): CompendiumChapter 
   const maxExtraTrials = ctx.completeDecadeCoverage ? 25 : 8;
   const selectedSentences: JudicialSentenceRecord[] = [];
   const usedSentenceIds = new Set<string>();
+  const seenSentenceSigs = new Set<string>();
   const byDecade = new Map<number, JudicialSentenceRecord[]>();
   for (const s of sentences) {
+    const sig = `${s.year}::${s.subjectId}::${s.crime}`;
+    if (seenSentenceSigs.has(sig)) continue;
+    seenSentenceSigs.add(sig);
     const dec = Math.floor(s.year / 10) * 10;
     const arr = byDecade.get(dec) || [];
     arr.push(s);
@@ -3730,7 +3862,12 @@ function buildFolio17IntrigueAndDiplomacy(ctx: ChronicleContext): CompendiumChap
     ? (world.characters || []).filter((c) => c.isAlive !== false && c.darkSecret && c.darkSecret !== 'None' && !c.darkSecretRevealed)
     : [];
   const activeSchemes = !playerSafe
-    ? (world.characters || []).filter((c) => c.isAlive !== false && Boolean(c.activeScheme))
+    ? (world.characters || []).filter(
+        (c) =>
+          c.isAlive !== false &&
+          Boolean(c.activeScheme) &&
+          c.activeScheme!.targetId !== c.id
+      )
     : [];
 
   // Deduplicate rebellion/uprising reports already covered in Folio XIII
@@ -3798,14 +3935,17 @@ function buildFolio17IntrigueAndDiplomacy(ctx: ChronicleContext): CompendiumChap
               ),
               ...spyMasterActors.slice(0, 5).map((c) => {
                 const details: string[] = [];
-                if (c.infiltratedRealmIds?.length) details.push(`${c.infiltratedRealmIds.length} spy ring(s)`);
-                if (c.knownCharacterSecrets?.length) details.push(`${c.knownCharacterSecrets.length} hoarded secret(s)`);
+                if (c.infiltratedRealmIds?.length) details.push(plural(c.infiltratedRealmIds.length, 'spy ring'));
+                if (c.knownCharacterSecrets?.length) details.push(plural(c.knownCharacterSecrets.length, 'hoarded secret'));
                 if (c.counterEspionageActive) details.push('counter-espionage active');
                 return `- **Intelligence Network**: ${linkChar(c)} maintains ${details.join(', ')}.`;
               }),
-              ...covertSecrets.slice(0, 6).map(
-                (c) => `- **Unrevealed Secret**: ${linkChar(c)} conceals *${c.darkSecret}*.`
-              ),
+              ...covertSecrets
+                .filter((c, i, arr) => arr.findIndex((o) => o.id === c.id) === i)
+                .slice(0, 6)
+                .map(
+                  (c) => `- **Unrevealed Secret**: ${linkChar(c)} conceals *${c.darkSecret}*.`
+                ),
             ].join('\n'),
           },
         ]
@@ -3825,7 +3965,18 @@ function buildFolio17IntrigueAndDiplomacy(ctx: ChronicleContext): CompendiumChap
     dm_gazetteer: `### Poisoned Goblets & Ciphered Treaties\nBehind velvet curtains, couriers race between embassies and apothecaries. Use these exposed scandals and public treaties to anchor espionage missions without guessing who crossed whom.`,
   });
 
-  const numEvents = (world.numinousEvents || []).slice(-5);
+  const seenNumKeys = new Set<string>();
+  const numEvents = [...(world.numinousEvents || [])]
+    .filter((ne) => ne.year <= ctx.endYear)
+    .reverse()
+    .filter((ne) => {
+      const k = `${ne.year}::${ne.kind}::${(ne.summary || '').slice(0, 60).toLowerCase()}`;
+      if (seenNumKeys.has(k)) return false;
+      seenNumKeys.add(k);
+      return true;
+    })
+    .slice(0, 5)
+    .reverse();
   const numinousSection =
     numEvents.length > 0
       ? `\n\n### Numinous Moments, Quiet Doubt & Relic Transfers\n${numEvents
@@ -4068,9 +4219,9 @@ function buildFolio18CouncilsAndLaws(ctx: ChronicleContext): CompendiumChapter {
     })
     .filter(Boolean);
 
-  const filteredSynods = (world.ecumenicalSynods || []).filter(
-    (sy) => !ctx.decadeVolume || (sy.year >= ctx.startYear && sy.year <= ctx.endYear)
-  );
+  const filteredSynods = (world.ecumenicalSynods || [])
+    .filter((sy) => sy.year <= ctx.endYear && (!ctx.decadeVolume || (sy.year >= ctx.startYear && sy.year <= ctx.endYear)))
+    .sort((a, b) => a.year - b.year);
   const synodBullets = (ctx.completeDecadeCoverage ? filteredSynods : filteredSynods.slice(-6))
     .map((sy) => `- **${sy.year} AC — ${sy.systemName}** (${sy.seatBurgName}): Voted **${sy.ayes}-${sy.nays}** on *${sy.axisProposed}* (*${sy.direction}*).`);
 
@@ -4112,7 +4263,14 @@ function buildFolio19FaithCulturesSagas(ctx: ChronicleContext): CompendiumChapte
   const religions = world.religions || [];
   const cultures = world.cultures || [];
 
-  const relDataRows = religions.slice(0, 12).map((rl) => {
+  const relDataRows = [...religions]
+    .sort((a, b) => {
+      const aR = ctx.realms.filter((r) => r.religionId === a.id || r.religion === a.name).length;
+      const bR = ctx.realms.filter((r) => r.religionId === b.id || r.religion === b.name).length;
+      return bR - aR || (b.followerBurgsCount || 0) - (a.followerBurgsCount || 0);
+    })
+    .slice(0, 12)
+    .map((rl) => {
     const holy = ctx.burgById.get(rl.holySiteBurgId);
     const adherents = ctx.realms.filter((r) => r.religionId === rl.id || r.religion === rl.name).length;
     const burgCount =
@@ -4183,7 +4341,17 @@ function buildFolio19FaithCulturesSagas(ctx: ChronicleContext): CompendiumChapte
       ? `\n- **Sacred Boundaries**: ${boundaryLines.join(' · ')}.`
       : '';
 
-  const cultBullets = cultures
+  const cultPopByKey = new Map<string, number>();
+  for (const b of world.burgs || []) {
+    if (b.cultureId) cultPopByKey.set(b.cultureId, (cultPopByKey.get(b.cultureId) || 0) + (b.population || 0));
+    if (b.culture) cultPopByKey.set(b.culture, (cultPopByKey.get(b.culture) || 0) + (b.population || 0));
+  }
+  const cultBullets = [...cultures]
+    .sort((a, b) => {
+      const pa = (cultPopByKey.get(a.id) || 0) + (cultPopByKey.get(a.name) || 0);
+      const pb = (cultPopByKey.get(b.id) || 0) + (cultPopByKey.get(b.name) || 0);
+      return pb - pa;
+    })
     .slice(0, 14)
     .map((cu) => {
       const contact = (cu.languageInteractions || [])[0];

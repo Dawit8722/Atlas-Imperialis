@@ -22,6 +22,7 @@ import {
 } from '../engine/economyEngine';
 import { cloneWorldState } from '../utils/cloneWorldState';
 import { computeRealmFinancialStatements } from '../engine/realmAccountingEngine';
+import { playSfx } from '../utils/soundEngine';
 import {
   RealmFinancialStatementsView,
   type FinancialStatementTab,
@@ -191,6 +192,7 @@ export const RoyalBudgetModal: React.FC<RoyalBudgetModalProps> = ({
     const res = contributePersonalGoldToCrown(liveRealm.id, next, amount);
     setNotice({ ok: res.success, text: res.message });
     if (res.success) {
+      playSfx('coin');
       onUpdateWorld(next);
       onNotify?.(res.message);
     }
@@ -201,6 +203,7 @@ export const RoyalBudgetModal: React.FC<RoyalBudgetModalProps> = ({
     const res = takeDomesticRealmLoan(liveRealm.id, next);
     setNotice({ ok: res.success, text: res.message });
     if (res.success) {
+      playSfx('coin');
       onUpdateWorld(next);
       onNotify?.(res.message);
     }
@@ -211,6 +214,7 @@ export const RoyalBudgetModal: React.FC<RoyalBudgetModalProps> = ({
     const res = repayDomesticRealmLoan(liveRealm.id, next, amountOverride);
     setNotice({ ok: res.success, text: res.message });
     if (res.success) {
+      playSfx('coin');
       onUpdateWorld(next);
       onNotify?.(res.message);
     }
@@ -221,6 +225,13 @@ export const RoyalBudgetModal: React.FC<RoyalBudgetModalProps> = ({
     const res = executeCrownBudgetAction(liveRealm.id, action, next);
     setNotice({ ok: res.success, text: res.message });
     if (res.success) {
+      playSfx(
+        action === 'royal_assizes'
+          ? 'gavel'
+          : action === 'endow_abbey'
+          ? 'chime_sacred'
+          : 'coin'
+      );
       onUpdateWorld(next);
       onNotify?.(res.message);
     }

@@ -1238,7 +1238,12 @@ export function stepCalendarAndEconomyCouplings(world: WorldState): void {
       ) {
         const seized = Math.min(120, Math.round(bs.institutional.treasuryGold * 0.25));
         bs.institutional.treasuryGold -= seized;
-        r.treasury = (r.treasury || 0) + seized;
+        r.treasury = Math.round(((r.treasury || 0) + seized) * 10) / 10;
+        if (seized > 0 && r.budget) {
+          if (!r.budget.pendingCycleTotals) r.budget.pendingCycleTotals = {};
+          r.budget.pendingCycleTotals.scutageAndAidsIncome =
+            Math.round(((r.budget.pendingCycleTotals.scutageAndAidsIncome || 0) + seized) * 10) / 10;
+        }
         checkDesecration(world, monarch, 'taxing_clergy', 'ACTION', 'taxing_clergy', undefined, `seized ${seized}g of institutional reserves`);
       }
     }
@@ -1562,26 +1567,33 @@ export function stepInstitutionalPoliticsAndSynods(world: WorldState): void {
     const bs = rel.beliefSystem;
     if (!bs) continue;
 
-    // Living Apex Head appointment/maintenance for hierarchical systems
+    // Living Apex Head & rival claimant hygiene — never leave a deceased character seated
     const rulerIds = new Set((world.realms || []).map((rm) => rm.rulerId).filter(Boolean));
-    if (bs.institutional.hierarchy >= 0.55) {
-      const curApex = bs.institutional.apexActorId
-        ? (world.characters || []).find((c) => c.id === bs.institutional.apexActorId && c.isAlive !== false)
-        : undefined;
-      if (!curApex) {
-        const candidate = (world.characters || [])
-          .filter(
-            (c) =>
-              c.isAlive !== false &&
-              (c.religionId === rel.id || c.realmReligionId === rel.id) &&
-              (c.age || 30) >= 28 &&
-              !rulerIds.has(c.id)
-          )
-          .sort((a, b) => (b.devotion ?? 0.5) - (a.devotion ?? 0.5))[0];
-        if (candidate) {
-          bs.institutional.apexActorId = candidate.id;
-          candidate.clericalOfficeId = `apex_${bs.id}`;
-        }
+    if (bs.institutional.apexActorId) {
+      const existingApex = (world.characters || []).find((c) => c.id === bs.institutional.apexActorId);
+      if (!existingApex || existingApex.isAlive === false) {
+        bs.institutional.apexActorId = null;
+      }
+    }
+    if (bs.institutional.rivalApexActorId) {
+      const existingRival = (world.characters || []).find((c) => c.id === bs.institutional.rivalApexActorId);
+      if (!existingRival || existingRival.isAlive === false) {
+        bs.institutional.rivalApexActorId = null;
+      }
+    }
+    if (bs.institutional.hierarchy >= 0.55 && !bs.institutional.apexActorId) {
+      const candidate = (world.characters || [])
+        .filter(
+          (c) =>
+            c.isAlive !== false &&
+            (c.religionId === rel.id || c.realmReligionId === rel.id) &&
+            (c.age || 30) >= 28 &&
+            !rulerIds.has(c.id)
+        )
+        .sort((a, b) => (b.devotion ?? 0.5) - (a.devotion ?? 0.5))[0];
+      if (candidate) {
+        bs.institutional.apexActorId = candidate.id;
+        candidate.clericalOfficeId = `apex_${bs.id}`;
       }
     }
 

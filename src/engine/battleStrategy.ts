@@ -25,6 +25,7 @@ import {
 import { grantCharacterTrait } from './v17TraitDB';
 import { pickContextualDeathCause, registerHouseFeud } from './deathAndJusticeEngine';
 import { killCharacter } from './v17GrandStrategyEngine';
+import { recordRealmBudgetExtra } from './economyEngine';
 import { hasEqualMartialGenderLaw } from './feudalEngine';
 import { ReligionEngine } from './religion/religionEngine';
 import { computeBeliefDistance, getBeliefSystem } from './religion/beliefSystemEngine';
@@ -3166,13 +3167,25 @@ export function applyCivilianRebellionMeasure(
     summary = `Mounted patrols and show of force rattled ${war.attackerFactionName || 'the civilian uprising'}, driving cohesion down to ${Math.round(cohesion)}%.`;
   } else if (measure === 'grain_concessions') {
     goldCost = Math.max(30, Math.round(Math.min((realm?.treasury || 0) * 0.12, 180)));
-    if (realm) realm.treasury = Math.max(0, Math.round(((realm.treasury || 0) - goldCost) * 10) / 10);
+    if (realm) {
+      const prevT = realm.treasury || 0;
+      const nextT = Math.max(0, Math.round((prevT - goldCost) * 10) / 10);
+      const actualPaid = Math.round((prevT - nextT) * 10) / 10;
+      realm.treasury = nextT;
+      if (actualPaid > 0) recordRealmBudgetExtra(realm, world, 'administrationAndJustice', actualPaid);
+    }
     cohesion = Math.max(0, cohesion - 28);
     if (seatBurg) seatBurg.unrest = Math.max(0, Math.round(((seatBurg.unrest || 0) - 15) * 10) / 10);
     summary = `Emergency grain relief and charter concessions (${goldCost}g) drew hungry commons away from ${war.attackerFactionName || 'the uprising'} (cohesion ${Math.round(cohesion)}%).`;
   } else if (measure === 'coopt_ringleaders') {
     goldCost = Math.max(25, Math.round(Math.min((realm?.treasury || 0) * 0.08, 120)));
-    if (realm) realm.treasury = Math.max(0, Math.round(((realm.treasury || 0) - goldCost) * 10) / 10);
+    if (realm) {
+      const prevT = realm.treasury || 0;
+      const nextT = Math.max(0, Math.round((prevT - goldCost) * 10) / 10);
+      const actualPaid = Math.round((prevT - nextT) * 10) / 10;
+      realm.treasury = nextT;
+      if (actualPaid > 0) recordRealmBudgetExtra(realm, world, 'diplomacyAndPatronage', actualPaid);
+    }
     cohesion = Math.max(0, cohesion - 24);
     discipline = Math.max(0.25, Math.round((discipline - 0.12) * 100) / 100);
     summary = `Secret pardons and coin (${goldCost}g) turned ringleaders inside ${war.attackerFactionName || 'the uprising'}, fracturing its cohesion (${Math.round(cohesion)}%) and drill.`;

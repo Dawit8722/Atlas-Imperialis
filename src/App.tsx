@@ -89,7 +89,7 @@ import { generateProceduralInitialEraName } from './engine/narrativeCompendiumEn
 import { getArmyPositionAtProgress } from './engine/armyPathfinding';
 import type { SelectionFocus } from './engine/territorySelection';
 import { cloneWorldState } from './utils/cloneWorldState';
-import { MapCanvas, MapCanvasHandle, MapLayer } from './components/MapCanvas';
+import { MapCanvas, MapCanvasHandle, MapLayer, type ReferenceImageOverlay } from './components/MapCanvas';
 import { FloatingToolbar } from './components/FloatingToolbar';
 import { CourtDossier } from './components/CourtDossier';
 import { AdaptivePanel } from './components/AdaptivePanel';
@@ -156,6 +156,13 @@ import {
 import { LandingScreen } from './components/LandingScreen';
 import { SettingsModal, SettingsTab } from './components/SettingsModal';
 import { WikiModal } from './components/WikiModal';
+import {
+  computeRegionalPitchTint,
+  computeWorldPan,
+  playSfx,
+  setAmbientScene,
+  setAudioRuntimeState,
+} from './utils/soundEngine';
 import type { WikiActionKind } from './data/wikiArticles';
 import { reconcileFeudalHierarchy, recalculateFeudalDemesne } from './engine/feudalEngine';
 import { ensureEconomy } from './engine/economyEngine';
@@ -541,6 +548,57 @@ export default function App() {
       setStatusBanner(null);
     }, 3600);
   }, []);
+
+  const [referenceImage, setReferenceImage] = useState<ReferenceImageOverlay | null>(null);
+  const referenceImageUrlRef = useRef<string | null>(null);
+  useEffect(() => {
+    return () => {
+      if (referenceImageUrlRef.current) {
+        URL.revokeObjectURL(referenceImageUrlRef.current);
+        referenceImageUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleImportReferenceImage = useCallback(
+    (file: File) => {
+      if (!file.type.startsWith('image/')) {
+        showStatusBanner('Please select an image file (PNG, JPG, WebP, or SVG).');
+        return;
+      }
+      if (referenceImageUrlRef.current) {
+        URL.revokeObjectURL(referenceImageUrlRef.current);
+      }
+      const url = URL.createObjectURL(file);
+      referenceImageUrlRef.current = url;
+      setReferenceImage({
+        url,
+        name: file.name,
+        visible: true,
+        opacity: 0.45,
+        fit: 'contain',
+        blendMode: 'normal',
+        scale: 1,
+        offsetX: 0,
+        offsetY: 0,
+      });
+      showStatusBanner(`Loaded reference image "${file.name}". Adjust opacity in the Builder Palette.`);
+    },
+    [showStatusBanner]
+  );
+
+  const handleUpdateReferenceImage = useCallback((patch: Partial<ReferenceImageOverlay>) => {
+    setReferenceImage((prev) => (prev ? { ...prev, ...patch } : null));
+  }, []);
+
+  const handleRemoveReferenceImage = useCallback(() => {
+    if (referenceImageUrlRef.current) {
+      URL.revokeObjectURL(referenceImageUrlRef.current);
+      referenceImageUrlRef.current = null;
+    }
+    setReferenceImage(null);
+    showStatusBanner('Removed reference image overlay.');
+  }, [showStatusBanner]);
 
   // Global Modals State
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState<boolean>(false);
@@ -1342,6 +1400,12 @@ export default function App() {
     });
     handleSelectRealm(targetRealm);
     mapCanvasRef.current?.centerOnRealm(targetRealm);
+    const capBurg = world.burgs?.find((b) => b.stateId === targetRealm.id && b.isCapital);
+    playSfx('coronation', {
+      force: true,
+      pan: computeWorldPan(capBurg?.x),
+      semitones: computeRegionalPitchTint(targetRealm.culture || targetRealm.id),
+    });
     const rank = getRealmSovereignRank(targetRealm, livingRuler?.gender);
     showStatusBanner(
       livingRuler
@@ -1388,6 +1452,7 @@ export default function App() {
       if (activePauseRules.succession) {
         setPauseReason('Succession occurred');
         setIsPlaying(false);
+        playSfx('solemn');
         setSuccessionNotice({
           realmId: ruledRealm.id,
           realmName: ruledRealm.name,
@@ -1579,6 +1644,19 @@ export default function App() {
             if (pauseTrigger) {
               setPauseReason(pauseTrigger.reason);
               setIsPlaying(false);
+              if (pauseTrigger.category === 'warDeclared') {
+                playSfx('horn', { force: true });
+              } else if (pauseTrigger.category === 'siegeEnded') {
+                playSfx('siege_bell', { force: true });
+              } else if (pauseTrigger.category === 'succession') {
+                playSfx('solemn', { force: true });
+              } else if (pauseTrigger.category === 'bankruptcy') {
+                playSfx('blight', { force: true });
+              } else if (pauseTrigger.category === 'courtDecision') {
+                playSfx('parchment', { force: true });
+              } else {
+                playSfx('bell', { force: true });
+              }
             }
             worldRef.current = updated;
             lastProgressSyncAtRef.current = now;
@@ -1677,6 +1755,18 @@ export default function App() {
     [seasonPhase, world.activeWeather, world.settings?.climateTemplate]
   );
   const currentSeason = seasonalState.currentSeason;
+
+  useEffect(() => {
+    if (showLandingScreen) return;
+    setAmbientScene('map', currentSeason);
+  }, [showLandingScreen, currentSeason]);
+
+  useEffect(() => {
+    setAudioRuntimeState({
+      isFastForward: isPlaying && simSpeed >= 4,
+      isOverlayMuffled: isCompendiumOpen || isWikiOpen,
+    });
+  }, [isPlaying, simSpeed, isCompendiumOpen, isWikiOpen]);
 
   const activeRealm = useMemo(() => {
     const directRealm = selectedRealmId ? entityLookups.realmById.get(selectedRealmId) : undefined;
@@ -3151,6 +3241,10 @@ export default function App() {
                     setReligionBuilderTargetKey(religionKey || null);
                     setIsReligionBuilderOpen(true);
                   }}
+                  referenceImage={referenceImage}
+                  onImportReferenceImage={handleImportReferenceImage}
+                  onUpdateReferenceImage={handleUpdateReferenceImage}
+                  onRemoveReferenceImage={handleRemoveReferenceImage}
                 />
               )}
 
@@ -3161,6 +3255,7 @@ export default function App() {
                   world={world}
                   isPlaying={isPlaying}
                   simSpeed={simSpeed}
+                  referenceImage={referenceImage}
                   onRenameWorld={handleRenameWorldPlate}
                   activeLayers={activeLayers}
                   onToggleLayer={handleToggleLayer}
@@ -4311,6 +4406,7 @@ export default function App() {
             seasonPhaseRef.current = phase;
             setSeasonPhase(phase);
             setShowLandingScreen(false);
+            playSfx('seal');
             setUxPrefs((p) => ({ ...p, onboardingCompleted: true }));
             mapCanvasRef.current?.resetView();
             showStatusBanner(`Resumed ${slot.worldName} (Year ${loadedWorld.currentYear} AC).`);
@@ -4322,6 +4418,7 @@ export default function App() {
               onboardingCompleted: true,
             }));
             setShowLandingScreen(false);
+            playSfx('seal');
             handleSwitchAppMode('game');
             if (!world.playerRealmId) setIsAssumeLeadershipOpen(true);
           }}
@@ -4332,12 +4429,14 @@ export default function App() {
               onboardingCompleted: true,
             }));
             setShowLandingScreen(false);
+            playSfx('seal');
             handleSwitchAppMode('game');
             handleEnterObserverMode();
           }}
           onOpenWorldBuilder={() => {
             setUxPrefs((p) => ({ ...p, onboardingCompleted: true }));
             setShowLandingScreen(false);
+            playSfx('seal');
             handleSwitchAppMode('builder');
           }}
           onOpenNewWorld={() => setIsNewWorldModalOpen(true)}
@@ -4345,7 +4444,10 @@ export default function App() {
           onOpenSettings={(tab) => openSettings(tab || 'gameplay')}
           onOpenMods={() => setIsModManagerOpen(true)}
           onOpenShortcuts={() => setIsShortcutsOpen(true)}
-          onOpenWiki={() => openWiki(null)}
+          onOpenWiki={() => {
+            playSfx('parchment');
+            openWiki(null);
+          }}
           onRerollSeed={handleRegenerateWorld}
           onCopySeed={handleCopySeedRaw}
         />

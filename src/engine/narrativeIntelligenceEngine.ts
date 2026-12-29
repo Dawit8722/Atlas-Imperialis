@@ -278,7 +278,9 @@ export function renderNarrativeIntelligenceAppendix(
   const mode = getDepthFlag(world, 'narrative_editor');
   if (mode !== 'LIVE') return '';
 
-  const motifs = discoverCausalMotifs(world, 2).slice(0, 5);
+  const motifs = discoverCausalMotifs(world, 2)
+    .filter((m) => (m.sampleYear || 0) <= endYear)
+    .slice(0, 5);
   const absences = detectNarrativeAbsences(world, windowEvents, startYear, endYear);
   if (motifs.length === 0 && absences.length === 0) return '';
 

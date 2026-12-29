@@ -30,6 +30,9 @@ import {
   Anchor,
   Dices,
   Flame,
+  ImagePlus,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import {
   WorldState,
@@ -42,6 +45,7 @@ import {
   BorderKind,
   RouteClassification,
 } from '../../types/world';
+import type { ReferenceImageOverlay } from '../MapCanvas';
 
 export interface BuilderPaletteProps {
   world: WorldState;
@@ -105,6 +109,10 @@ export interface BuilderPaletteProps {
   onBeginEnvironmentAdjust?: () => void;
   onRandomizeAllHeraldry?: () => void;
   onOpenReligionBuilder?: (religionKey?: string) => void;
+  referenceImage?: ReferenceImageOverlay | null;
+  onImportReferenceImage?: (file: File) => void;
+  onUpdateReferenceImage?: (patch: Partial<ReferenceImageOverlay>) => void;
+  onRemoveReferenceImage?: () => void;
 }
 
 const BURG_TYPES: Burg['type'][] = [
@@ -197,7 +205,13 @@ export const BuilderPalette: React.FC<BuilderPaletteProps> = ({
   onBeginEnvironmentAdjust,
   onRandomizeAllHeraldry,
   onOpenReligionBuilder,
+  referenceImage = null,
+  onImportReferenceImage,
+  onUpdateReferenceImage,
+  onRemoveReferenceImage,
 }) => {
+  const refFileInputRef = React.useRef<HTMLInputElement | null>(null);
+  const [isRefSectionOpen, setIsRefSectionOpen] = useState<boolean>(false);
   const [isCollapsed, setIsCollapsed] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
   );
@@ -521,6 +535,236 @@ export const BuilderPalette: React.FC<BuilderPaletteProps> = ({
               <Flame className="w-3.5 h-3.5 text-amber-400 shrink-0" />
               <span>Religion Builder</span>
             </button>
+          )}
+
+          {onImportReferenceImage && (
+            <div className="space-y-1.5">
+              <input
+                ref={refFileInputRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) {
+                    setIsRefSectionOpen(true);
+                    onImportReferenceImage(file);
+                  }
+                  e.target.value = '';
+                }}
+              />
+              {!isRefSectionOpen && !referenceImage ? (
+                <button
+                  type="button"
+                  onClick={() => setIsRefSectionOpen(true)}
+                  title="Optional local tracing overlay for sculpting maps (never required or saved)"
+                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-stone-900/60 hover:bg-stone-900 border border-stone-800 hover:border-stone-700 text-[11px] text-stone-400 hover:text-amber-200 cursor-pointer transition-colors"
+                >
+                  <span className="flex items-center gap-1.5 min-w-0">
+                    <ImagePlus className="w-3.5 h-3.5 text-stone-400 shrink-0" />
+                    <span className="truncate">Reference Image</span>
+                  </span>
+                  <span className="text-[9px] uppercase tracking-wider text-stone-500 shrink-0">
+                    Optional
+                  </span>
+                </button>
+              ) : (
+                <div className="p-2.5 rounded-xl bg-stone-900/70 border border-stone-800 space-y-2">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!referenceImage) setIsRefSectionOpen(false);
+                      }}
+                      className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-stone-400 hover:text-stone-200 cursor-pointer"
+                    >
+                      <span>Reference Image</span>
+                      <span className="text-[9px] font-normal normal-case text-stone-500">
+                        (optional)
+                      </span>
+                    </button>
+                    <div className="flex items-center gap-0.5">
+                      {referenceImage ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateReferenceImage?.({ visible: !referenceImage.visible })
+                            }
+                            title={referenceImage.visible ? 'Hide reference overlay' : 'Show reference overlay'}
+                            className={`p-1 rounded cursor-pointer transition-colors ${
+                              referenceImage.visible
+                                ? 'text-amber-300 hover:bg-stone-800'
+                                : 'text-stone-500 hover:bg-stone-800 hover:text-stone-300'
+                            }`}
+                          >
+                            {referenceImage.visible ? (
+                              <Eye className="w-3 h-3" />
+                            ) : (
+                              <EyeOff className="w-3 h-3" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onRemoveReferenceImage?.();
+                              setIsRefSectionOpen(false);
+                            }}
+                            title="Remove reference image"
+                            className="p-1 rounded text-stone-500 hover:text-rose-400 hover:bg-stone-800 cursor-pointer transition-colors"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setIsRefSectionOpen(false)}
+                          title="Close optional reference panel"
+                          className="p-1 rounded text-stone-500 hover:text-stone-200 hover:bg-stone-800 cursor-pointer transition-colors"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {!referenceImage ? (
+                    <div className="space-y-1.5">
+                      <button
+                        type="button"
+                        onClick={() => refFileInputRef.current?.click()}
+                        className="w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-stone-950 hover:bg-stone-800 border border-dashed border-stone-700 hover:border-amber-500/50 text-[11px] font-medium text-stone-300 hover:text-amber-200 cursor-pointer transition-colors"
+                      >
+                        <ImagePlus className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        <span>Import Image</span>
+                      </button>
+                      <p className="text-[10px] text-stone-500 leading-snug">
+                        Local tracing guide only — not required and never saved to your world.
+                      </p>
+                    </div>
+                  ) : (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span
+                      className="text-[10px] text-stone-300 truncate min-w-0"
+                      title={referenceImage.name}
+                    >
+                      {referenceImage.name}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => refFileInputRef.current?.click()}
+                      className="px-1.5 py-0.5 rounded bg-stone-950 border border-stone-700 hover:border-amber-500/50 text-[10px] text-stone-300 hover:text-amber-200 cursor-pointer shrink-0"
+                    >
+                      Replace
+                    </button>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="text-stone-400">Opacity</span>
+                      <span className="font-mono text-amber-200 tabular-nums">
+                        {Math.round(referenceImage.opacity * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={Math.round(referenceImage.opacity * 100)}
+                      onChange={(e) =>
+                        onUpdateReferenceImage?.({ opacity: Number(e.target.value) / 100 })
+                      }
+                      aria-label="Reference image opacity"
+                      className="w-full accent-amber-500 cursor-pointer"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="text-stone-400">Scale</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono text-stone-300 tabular-nums">
+                          {Math.round((referenceImage.scale || 1) * 100)}%
+                        </span>
+                        {(referenceImage.scale !== 1 ||
+                          referenceImage.offsetX !== 0 ||
+                          referenceImage.offsetY !== 0) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateReferenceImage?.({ scale: 1, offsetX: 0, offsetY: 0 })
+                            }
+                            className="text-[9px] text-amber-300 hover:text-amber-200 cursor-pointer"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={50}
+                      max={200}
+                      value={Math.round((referenceImage.scale || 1) * 100)}
+                      onChange={(e) =>
+                        onUpdateReferenceImage?.({ scale: Number(e.target.value) / 100 })
+                      }
+                      aria-label="Reference image scale"
+                      className="w-full accent-amber-500 cursor-pointer"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1">
+                    {(
+                      [
+                        { id: 'contain', label: 'Fit' },
+                        { id: 'cover', label: 'Fill' },
+                        { id: 'fill', label: 'Stretch' },
+                      ] as const
+                    ).map(({ id, label }) => (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => onUpdateReferenceImage?.({ fit: id })}
+                        className={`py-1 rounded border text-[10px] cursor-pointer transition-colors ${
+                          referenceImage.fit === id
+                            ? 'bg-amber-600/25 border-amber-500/60 text-amber-200'
+                            : 'bg-stone-950 border-stone-800 text-stone-400 hover:text-stone-200'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1">
+                    {(
+                      [
+                        { id: 'normal', label: 'Normal' },
+                        { id: 'multiply', label: 'Multiply' },
+                      ] as const
+                    ).map(({ id, label }) => (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => onUpdateReferenceImage?.({ blendMode: id })}
+                        className={`py-1 rounded border text-[10px] cursor-pointer transition-colors ${
+                          referenceImage.blendMode === id
+                            ? 'bg-amber-600/25 border-amber-500/60 text-amber-200'
+                            : 'bg-stone-950 border-stone-800 text-stone-400 hover:text-stone-200'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                  )}
+                </div>
+              )}
+            </div>
           )}
 
           <div className="grid grid-cols-3 gap-1 pt-0.5">

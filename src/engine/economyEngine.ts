@@ -4249,8 +4249,9 @@ export function processDebtLeverageAndDefaults(
             : 1.0;
         const extracted = market.monthlyProduction * toolsMultiplier * saturationThrottle;
         market.stockpile = Math.min(capLimit, market.stockpile + extracted);
-        if (comm === 'Gold') realmGoldExtracted[realmId] = (realmGoldExtracted[realmId] || 0) + extracted;
-        if (comm === 'Silver') realmSilverExtracted[realmId] = (realmSilverExtracted[realmId] || 0) + extracted;
+        // Track bullion minting flow from real productive capacity (tools-adjusted) rather than local town stockpile saturation cliff
+        if (comm === 'Gold') realmGoldExtracted[realmId] = (realmGoldExtracted[realmId] || 0) + market.monthlyProduction * toolsMultiplier;
+        if (comm === 'Silver') realmSilverExtracted[realmId] = (realmSilverExtracted[realmId] || 0) + market.monthlyProduction * toolsMultiplier;
       }
     }
 
@@ -5733,9 +5734,29 @@ export function processDebtLeverageAndDefaults(
 
       if (isBankrupt) {
         budget.armyMaintenanceRate = Math.min(budget.armyMaintenanceRate ?? 0.35, 0.25);
+        if (deficit > 0.05) {
+          recordRealmJournalEntry(realm, world, {
+            statementScope: 'Balance Sheet',
+            debitAccount: 'Crown Fisc Cash Vault',
+            creditAccount: 'Bankruptcy Deficit Forbearance',
+            amount: r1(deficit),
+            memo: 'Unfunded deficit suspended under ongoing Crown Bankruptcy',
+            counterparty: 'Realm Creditors',
+          });
+        }
         nextCrown = 0;
       } else if (onRecentOverdraftCooldown && deficit < 35 && !realmAtWar) {
         budget.armyMaintenanceRate = Math.min(budget.armyMaintenanceRate ?? 0.55, 0.35);
+        if (deficit > 0.05) {
+          recordRealmJournalEntry(realm, world, {
+            statementScope: 'Balance Sheet',
+            debitAccount: 'Crown Fisc Cash Vault',
+            creditAccount: 'Shortfall Forbearance & Arrears',
+            amount: r1(deficit),
+            memo: 'Minor shortfall absorbed during overdraft cooldown',
+            counterparty: 'Realm Creditors',
+          });
+        }
         nextCrown = 0;
       } else if (budget.domesticDebtOwed + deficit <= creditLimit && !debtServiceUnsustainable) {
         const borrowAmt = Math.min(r1(deficit + 25), creditLimit - budget.domesticDebtOwed);
@@ -5760,6 +5781,27 @@ export function processDebtLeverageAndDefaults(
         cycleDebtIssued += borrowAmt;
       } else {
         // CROWN BANKRUPTCY!
+        const wipedDebt = r1(budget.domesticDebtOwed || 0);
+        if (wipedDebt > 0) {
+          recordRealmJournalEntry(realm, world, {
+            statementScope: 'Balance Sheet',
+            debitAccount: 'Domestic Crown Bonds Payable',
+            creditAccount: 'Crown Bankruptcy Debt Write-Off Gain',
+            amount: wipedDebt,
+            memo: 'Domestic sovereign bonds defaulted in Crown Bankruptcy',
+            counterparty: 'Domestic Bondholders',
+          });
+        }
+        if (deficit > 0.05) {
+          recordRealmJournalEntry(realm, world, {
+            statementScope: 'Balance Sheet',
+            debitAccount: 'Crown Fisc Cash Vault',
+            creditAccount: 'Crown Bankruptcy Deficit Discharge',
+            amount: r1(deficit),
+            memo: 'Unfunded sovereign cash shortfall discharged in bankruptcy',
+            counterparty: 'Realm Creditors',
+          });
+        }
         nextCrown = 0;
         budget.domesticDebtOwed = 0;
         budget.bankruptcyUntilYear = world.currentYear + 5;
@@ -5874,12 +5916,15 @@ export function processDebtLeverageAndDefaults(
       tributePaid: r1(tributePaid / circuitMonths),
       netBalance: r1(
         (totalGrossForCivilList +
-          tributeIncome -
+          tributeIncome +
+          cycleWarIncome -
           recurringStateExpenses -
           externalBankInterest -
           (pendingExtras.administrationAndJustice || 0) -
           (pendingExtras.diplomacyAndPatronage || 0) -
           (pendingExtras.religiousPatronage || 0) -
+          (pendingExtras.buildingSubsidies || 0) -
+          cycleIndemnityPaid -
           totalRansomsReported) /
           circuitMonths
       ),
@@ -5893,8 +5938,17 @@ export function processDebtLeverageAndDefaults(
     const totalCycleDelta = r1(closingCrownCash - trueOpeningCash);
     const unloggedInterTick = r1(interTickCashDelta - loggedInterTickDelta);
 
-    const cycleRev = r1(totalGrossForCivilList + tributeIncome);
-    const cycleOpExp = r1(recurringStateExpenses - buildingSubsidies + totalRansomsReported);
+    const cycleRev = r1(totalGrossForCivilList + tributeIncome + cycleWarIncome);
+    const cycleTotalExp = r1(
+      recurringStateExpenses +
+        externalBankInterest +
+        (pendingExtras.administrationAndJustice || 0) +
+        (pendingExtras.diplomacyAndPatronage || 0) +
+        (pendingExtras.religiousPatronage || 0) +
+        (pendingExtras.buildingSubsidies || 0) +
+        cycleIndemnityPaid +
+        totalRansomsReported
+    );
 
     // P1: decompose investing into named components instead of one mislabeled plug.
     // W3: Capture BOTH positive and negative unattributed drift (signed)
@@ -5910,10 +5964,11 @@ export function processDebtLeverageAndDefaults(
 
     const privyClosingCash = r1(Math.max(0, monarch?.treasury || 0));
 
-    budget.periodHistory = budget.periodHistory || [];
-    budget.periodHistory.push({
-      year: world.currentYear || 1042,
-      month: world.month || 1,
+    const curPeriodYear = world.currentYear || 1042;
+    const curPeriodMonth = world.month || 1;
+    const periodEntry = {
+      year: curPeriodYear,
+      month: curPeriodMonth,
       openingCrownCash: trueOpeningCash,
       closingCrownCash,
       operatingCashFlow: cycleOperatingCF,
@@ -5921,8 +5976,8 @@ export function processDebtLeverageAndDefaults(
       financingCashFlow: cycleFinancingCF,
       netCashChange: cycleNetCashChange,
       totalRevenue: cycleRev,
-      totalExpense: r1(recurringStateExpenses + externalBankInterest + totalRansomsReported),
-      netIncome: r1(cycleRev - recurringStateExpenses - externalBankInterest - totalRansomsReported),
+      totalExpense: cycleTotalExp,
+      netIncome: r1(cycleRev - cycleTotalExp),
       totalAssets: estTotalAssets,
       totalLiabilities: estTotalLiabilities,
       netEquity: r1(estTotalAssets - estTotalLiabilities),
@@ -5931,13 +5986,25 @@ export function processDebtLeverageAndDefaults(
       buildingCapex: totalSubsidiesReported,
       fleetCharterOutflow: cycleFleetCharter,
       militaryCapex: cycleMilitaryCapex,
+      debasementProceeds: r1(cycleDebaseProceeds),
+      plunderAndIndemnityIncome: cycleWarIncome,
+      indemnityPaid: cycleIndemnityPaid,
       unreconciledMovement: cycleUnreconciled,
       privyOpening: privyOpeningCash,
       privyClosing: privyClosingCash,
       privyTransfer: r1(cyclePrivyInject),
-    });
+    };
+    budget.periodHistory = budget.periodHistory || [];
+    const existingPeriodIdx = budget.periodHistory.findIndex(
+      (p) => p.year === curPeriodYear && p.month === curPeriodMonth
+    );
+    if (existingPeriodIdx >= 0) {
+      budget.periodHistory[existingPeriodIdx] = periodEntry;
+    } else {
+      budget.periodHistory.push(periodEntry);
+    }
     // Retain two full decades (20 years = 240 monthly closes)
-    const twoDecadeCutoffYear = (world.currentYear || 1042) - 20;
+    const twoDecadeCutoffYear = curPeriodYear - 20;
     budget.periodHistory = budget.periodHistory.filter((p) => p.year >= twoDecadeCutoffYear);
     if (budget.periodHistory.length > 240) {
       budget.periodHistory = budget.periodHistory.slice(-240);
@@ -6003,15 +6070,65 @@ export function processDebtLeverageAndDefaults(
         counterparty: monarch?.name || 'Royal Household',
       });
     }
-    const adminCourtOut = r1(administrationAndJustice + diplomacyAndPatronage + religiousPatronage);
+    const adminCourtOut = r1(totalAdminReported + totalDiplomacyReported + totalReligionReported);
     if (adminCourtOut > 0) {
       recordRealmJournalEntry(realm, world, {
         statementScope: 'Operating',
         debitAccount: 'Chancery, Diplomacy & Patronage Expense',
         creditAccount: 'Crown Fisc Cash Vault',
         amount: adminCourtOut,
-        memo: 'Assizes, foreign envoys & ecclesiastical grants',
+        memo: 'Assizes, foreign envoys, ecclesiastical grants & inter-tick outlays',
         counterparty: 'Realm Governance',
+      });
+    }
+    if (tributeIncome > 0) {
+      recordRealmJournalEntry(realm, world, {
+        statementScope: 'Operating',
+        debitAccount: 'Crown Fisc Cash Vault',
+        creditAccount: 'Tributary Remittance Revenue',
+        amount: tributeIncome,
+        memo: 'Suzerain tribute received from subject realms',
+        counterparty: 'Tributary Realms',
+      });
+    }
+    if (tributePaid > 0) {
+      recordRealmJournalEntry(realm, world, {
+        statementScope: 'Operating',
+        debitAccount: 'Tributary Remittance Expense',
+        creditAccount: 'Crown Fisc Cash Vault',
+        amount: tributePaid,
+        memo: 'Treaty tribute remitted to foreign suzerain',
+        counterparty: 'Suzerain Crown',
+      });
+    }
+    if (cycleWarIncome > 0) {
+      recordRealmJournalEntry(realm, world, {
+        statementScope: 'Operating',
+        debitAccount: 'Crown Fisc Cash Vault',
+        creditAccount: 'War Plunder & Reparations Revenue',
+        amount: cycleWarIncome,
+        memo: 'Battle booty, corsair prizes & war indemnities received',
+        counterparty: 'Foreign Belligerents',
+      });
+    }
+    if (cycleIndemnityPaid > 0) {
+      recordRealmJournalEntry(realm, world, {
+        statementScope: 'Operating',
+        debitAccount: 'War Indemnities & Reparations Expense',
+        creditAccount: 'Crown Fisc Cash Vault',
+        amount: cycleIndemnityPaid,
+        memo: 'Peace treaty reparations & war indemnities paid',
+        counterparty: 'Foreign Belligerents',
+      });
+    }
+    if (totalRansomsReported > 0) {
+      recordRealmJournalEntry(realm, world, {
+        statementScope: 'Operating',
+        debitAccount: 'Royal Ransoms Disbursed Expense',
+        creditAccount: 'Crown Fisc Cash Vault',
+        amount: totalRansomsReported,
+        memo: 'Captive noble & commander ransoms paid',
+        counterparty: 'Foreign Captors',
       });
     }
     if (totalSubsidiesReported > 0) {

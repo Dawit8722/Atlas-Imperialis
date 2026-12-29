@@ -9,6 +9,7 @@ import { mapTitleTierToRankTier, resolveAchievementResult, resolveHeraldryResult
 import { renderContinentalAtlasPlateSvg } from './continentalAtlasSvg';
 import { formatHouseLabel } from './namingEngine';
 import { getChronicleFromLedger } from './canonicalLedgerEngine';
+import { computeRealmFinancialStatements } from './realmAccountingEngine';
 
 export interface RenderedCompendiumPlate {
   type: CompendiumPlate['type'];
@@ -608,8 +609,15 @@ export function renderPedigreePlateSvg(
 
   const fmtYears = (c?: Character) => {
     if (!c) return '';
-    const b = c.birthYear ?? world.currentYear - (c.age || 30);
-    return c.isAlive === false ? `${b}–${c.deathYear ?? b + c.age}` : `b. ${b}`;
+    const capYear = world.currentYear || 1042;
+    const rawBirth = c.birthYear ?? capYear - (c.age || 30);
+    const b = Math.min(capYear, rawBirth);
+    if (c.isAlive === false) {
+      const rawDeath = c.deathYear ?? b + (c.age || 0);
+      const d = Math.max(b, Math.min(capYear, rawDeath));
+      return `${b}–${d}`;
+    }
+    return `b. ${b}`;
   };
 
   const nodeBox = (
@@ -1090,11 +1098,12 @@ export function renderEconomyChartPlateSvg(
   if (realm) {
     const history = (realm.budget?.periodHistory || []).slice(-20);
     const rpt = realm.budget?.lastReport;
-    const rev = rpt ? rpt.domainTax + rpt.vassalTax + rpt.customsTariffs + rpt.mintingIncome + (rpt.scutageAndAidsIncome || 0) : 0;
-    const exp = rpt ? rpt.armyMaintenance + rpt.civilListStipend + rpt.buildingSubsidies + rpt.loanInterest + (rpt.castleAndGarrisonUpkeep || 0) : 0;
-    const net = rpt ? rpt.netBalance : rev - exp;
+    const stmt = computeRealmFinancialStatements(realm.id, world);
+    const rev = stmt?.totalRevenue ?? (rpt ? rpt.domainTax + rpt.vassalTax + rpt.customsTariffs + rpt.mintingIncome + (rpt.scutageAndAidsIncome || 0) : 0);
+    const exp = stmt ? stmt.totalRevenue - stmt.netIncome : (rpt ? rpt.armyMaintenance + rpt.civilListStipend + rpt.buildingSubsidies + rpt.loanInterest + (rpt.castleAndGarrisonUpkeep || 0) : 0);
+    const net = stmt?.netIncome ?? (rpt ? rpt.netBalance : rev - exp);
     const treasury = Math.round(realm.treasury || 0);
-    const debt = Math.round(realm.budget?.domesticDebtOwed || 0);
+    const debt = Math.round(stmt?.totalLiabilities ?? (realm.budget?.domesticDebtOwed || 0));
 
     let chartInner = '';
     if (history.length >= 2) {
@@ -1218,7 +1227,8 @@ export function renderEconomyChartPlateSvg(
     const y = 60 + idx * 21;
     const t = Math.round(r.treasury || 0);
     const w = Math.max(6, Math.round((Math.max(0, t) / maxTreas) * 268));
-    const net = Math.round(r.budget?.lastReport?.netBalance || 0);
+    const stmt = computeRealmFinancialStatements(r.id, world);
+    const net = Math.round(stmt?.netIncome ?? (r.budget?.lastReport?.netBalance || 0));
     const labelFont = fitSvgFontSize(r.name, 146, 9.5, 7.0);
     return `
       <text x="18" y="${y + 11}" font-family="Georgia, serif" font-size="${labelFont}" fill="#1c1917">${escapeXml(r.name)}</text>

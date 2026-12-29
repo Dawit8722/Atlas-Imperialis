@@ -346,6 +346,272 @@
   animation: atlas-dot-pulse 1.4s ease-in-out infinite 0.4s;
 }
 
+/* Landing screen live candle flames & ambient war-room candlelight */
+@keyframes candle-flicker-a {
+  0%, 100% {
+    transform: translateY(0px) scale(1, 1) skewX(0deg);
+    opacity: 0.92;
+  }
+  14% {
+    transform: translateY(-0.5px) scale(0.95, 1.07) skewX(-3deg);
+    opacity: 1;
+  }
+  29% {
+    transform: translateY(0.3px) scale(1.04, 0.94) skewX(2.5deg);
+    opacity: 0.84;
+  }
+  47% {
+    transform: translateY(-0.4px) scale(0.97, 1.09) skewX(4deg);
+    opacity: 0.98;
+  }
+  63% {
+    transform: translateY(0.2px) scale(1.02, 0.96) skewX(-2deg);
+    opacity: 0.88;
+  }
+  79% {
+    transform: translateY(-0.6px) scale(0.96, 1.06) skewX(-4.5deg);
+    opacity: 0.99;
+  }
+  91% {
+    transform: translateY(0.1px) scale(1.03, 0.97) skewX(1.5deg);
+    opacity: 0.86;
+  }
+}
+
+@keyframes candle-flicker-b {
+  0%, 100% {
+    transform: translateY(0px) scale(1, 1) skewX(1deg);
+    opacity: 0.9;
+  }
+  19% {
+    transform: translateY(-0.7px) scale(0.94, 1.1) skewX(4.5deg);
+    opacity: 1;
+  }
+  37% {
+    transform: translateY(0.3px) scale(1.05, 0.93) skewX(-3.5deg);
+    opacity: 0.82;
+  }
+  56% {
+    transform: translateY(-0.3px) scale(0.98, 1.05) skewX(-1.5deg);
+    opacity: 0.96;
+  }
+  74% {
+    transform: translateY(0.2px) scale(1.03, 0.95) skewX(3deg);
+    opacity: 0.85;
+  }
+  88% {
+    transform: translateY(-0.4px) scale(0.96, 1.08) skewX(-2.5deg);
+    opacity: 0.98;
+  }
+}
+
+@keyframes candle-halo-pulse {
+  0%, 100% {
+    opacity: 0.62;
+    transform: scale(1);
+  }
+  22% {
+    opacity: 0.82;
+    transform: scale(1.06);
+  }
+  41% {
+    opacity: 0.54;
+    transform: scale(0.95);
+  }
+  65% {
+    opacity: 0.78;
+    transform: scale(1.04);
+  }
+  83% {
+    opacity: 0.58;
+    transform: scale(0.97);
+  }
+}
+
+@keyframes candle-room-glow {
+  0%, 100% {
+    opacity: 0.34;
+  }
+  18% {
+    opacity: 0.48;
+  }
+  34% {
+    opacity: 0.28;
+  }
+  53% {
+    opacity: 0.46;
+  }
+  71% {
+    opacity: 0.31;
+  }
+  86% {
+    opacity: 0.44;
+  }
+}
+
+@keyframes candle-ember-rise {
+  0% {
+    transform: translate(0px, 0px) scale(0.9);
+    opacity: 0;
+  }
+  18% {
+    opacity: 0.65;
+  }
+  55% {
+    transform: translate(-8px, -22px) scale(0.75);
+    opacity: 0.42;
+  }
+  100% {
+    transform: translate(6px, -44px) scale(0.3);
+    opacity: 0;
+  }
+}
+
+.candle-flame-a {
+  transform-box: fill-box;
+  transform-origin: 50% 92%;
+  animation: candle-flicker-a 2.3s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.candle-flame-b {
+  transform-box: fill-box;
+  transform-origin: 50% 92%;
+  animation: candle-flicker-b 2.7s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.candle-halo {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: candle-halo-pulse 3.1s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.candle-room-glow {
+  animation: candle-room-glow 3.8s ease-in-out infinite;
+  will-change: opacity;
+}
+
+.candle-ember {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: candle-ember-rise 4.4s ease-out infinite;
+  will-change: transform, opacity;
+}
+
+@keyframes cabin-mist-drift {
+  0%, 100% {
+    transform: translateX(-18px);
+    opacity: 0.45;
+  }
+  50% {
+    transform: translateX(22px);
+    opacity: 0.85;
+  }
+}
+
+@keyframes star-twinkle {
+  0%, 100% {
+    transform: scale(0.85);
+    opacity: 0.35;
+  }
+  50% {
+    transform: scale(1.25);
+    opacity: 0.95;
+  }
+}
+
+.cabin-mist-drift {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: cabin-mist-drift 11s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.star-twinkle {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: star-twinkle 3.8s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@keyframes atlas-compass-seek {
+  0%, 100% {
+    transform: rotate(-18deg);
+  }
+  22% {
+    transform: rotate(24deg);
+  }
+  44% {
+    transform: rotate(-9deg);
+  }
+  62% {
+    transform: rotate(12deg);
+  }
+  78% {
+    transform: rotate(-3deg);
+  }
+}
+
+@keyframes atlas-ripple-expand {
+  0% {
+    transform: scale(0.58);
+    opacity: 0;
+  }
+  18% {
+    opacity: 0.65;
+  }
+  100% {
+    transform: scale(1.06);
+    opacity: 0;
+  }
+}
+
+@keyframes atlas-sweep {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.atlas-compass-seek {
+  animation: atlas-compass-seek 5.6s ease-in-out infinite;
+  will-change: transform;
+}
+
+.atlas-ripple-a {
+  animation: atlas-ripple-expand 3.6s ease-out infinite 0s;
+  will-change: transform, opacity;
+}
+
+.atlas-ripple-b {
+  animation: atlas-ripple-expand 3.6s ease-out infinite 1.2s;
+  will-change: transform, opacity;
+}
+
+.atlas-ripple-c {
+  animation: atlas-ripple-expand 3.6s ease-out infinite 2.4s;
+  will-change: transform, opacity;
+}
+
+.atlas-sweep-slow {
+  animation: atlas-sweep 11s linear infinite;
+  will-change: transform;
+}
+
+.atlas-sweep-mid {
+  animation: atlas-sweep 7.5s linear infinite reverse;
+  will-change: transform;
+}
+
+.atlas-sweep-fast {
+  animation: atlas-sweep 5.2s linear infinite;
+  will-change: transform;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .atlas-logo-breathe,
   .atlas-ring-spin,
@@ -354,8 +620,23 @@
   .atlas-progress-shimmer,
   .atlas-dot-1,
   .atlas-dot-2,
-  .atlas-dot-3 {
+  .atlas-dot-3,
+  .atlas-compass-seek,
+  .atlas-ripple-a,
+  .atlas-ripple-b,
+  .atlas-ripple-c,
+  .atlas-sweep-slow,
+  .atlas-sweep-mid,
+  .atlas-sweep-fast,
+  .candle-flame-a,
+  .candle-flame-b,
+  .candle-halo,
+  .candle-room-glow,
+  .candle-ember,
+  .cabin-mist-drift,
+  .star-twinkle {
     animation: none !important;
   }
 }
+
 

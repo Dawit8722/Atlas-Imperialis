@@ -27,6 +27,7 @@ import { onAtlasLoaded, ReliefAtlasStyle, getForestBrushPreviewUrl } from '../en
 import { computeSeasonalState } from '../engine/weatherSimulation';
 import { CartographyStyle } from '../types/world';
 import { SelectionFocus, SelectedTerritoryMask, resolveHoveredTerritoryMask, resolveSelectedTerritoryMask } from '../engine/territorySelection';
+import { playSfx, setMapAmbienceContext, type MapAmbienceZone } from '../utils/soundEngine';
 
 export type MapLayer =
   | 'political'
@@ -62,6 +63,18 @@ export interface MapCanvasHandle {
   centerOnPoint: (worldX: number, worldY: number, zoom?: number) => void;
   resetView: () => void;
   setMapMode: (mode: MapMode) => void;
+}
+
+export interface ReferenceImageOverlay {
+  url: string;
+  name: string;
+  visible: boolean;
+  opacity: number; // 0..1
+  fit: 'contain' | 'cover' | 'fill';
+  blendMode: 'normal' | 'multiply';
+  scale: number; // 0.5..2.0
+  offsetX: number; // world-space px
+  offsetY: number; // world-space px
 }
 
 interface MapCanvasProps {
@@ -120,6 +133,7 @@ interface MapCanvasProps {
   onRenameWorld?: (nextName: string) => void;
   simSpeed?: number;
   isMapHidden?: boolean;
+  referenceImage?: ReferenceImageOverlay | null;
   topHudStartSlot?: React.ReactNode;
   leftHudSlot?: React.ReactNode;
 }
@@ -209,6 +223,7 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
   onRenameWorld,
   simSpeed = 1,
   isMapHidden = false,
+  referenceImage = null,
   topHudStartSlot,
   leftHudSlot,
 }, ref) => {
@@ -307,6 +322,53 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
     }, 80);
     return () => window.clearTimeout(timer);
   }, [pan.x, pan.y, zoom]);
+
+  // Adaptive map ambience — runs only once camera settles (never per animation frame)
+  useEffect(() => {
+    const zNorm = Math.max(0, Math.min(1, (settledCam.zoom - 0.85) / 2.2));
+    if (settledCam.zoom < 1.15 || !viewport.w || !viewport.h) {
+      setMapAmbienceContext({ zoomNorm: zNorm, zone: 'overview' });
+      return;
+    }
+    const cx = (viewport.w / 2 - settledCam.x) / settledCam.zoom;
+    const cy = (viewport.h / 2 - settledCam.y) / settledCam.zoom;
+    let zone: MapAmbienceZone = 'land';
+
+    const nearbySiege = (world.activeSieges || []).some((sg) => {
+      const b = world.burgs?.find((bg) => bg.id === sg.holdingId || bg.name === sg.holdingName);
+      return Boolean(b && Math.hypot(b.x - cx, b.y - cy) < 130);
+    });
+    if (nearbySiege) {
+      zone = 'siege';
+    } else {
+      const nearbyCity = (world.burgs || []).some(
+        (b) => (b.isCapital || (b.population || 0) >= 4000) && Math.hypot(b.x - cx, b.y - cy) < 85
+      );
+      if (nearbyCity) {
+        zone = 'city';
+      } else {
+        const sampleStep = Math.max(1, Math.floor((world.cells?.length || 1) / 350));
+        let nearest: WorldCell | undefined;
+        let bestDist = Infinity;
+        for (let i = 0; i < (world.cells?.length || 0); i += sampleStep) {
+          const c = world.cells[i];
+          const d = (c.x - cx) * (c.x - cx) + (c.y - cy) * (c.y - cy);
+          if (d < bestDist) {
+            bestDist = d;
+            nearest = c;
+          }
+        }
+        if (nearest) {
+          if (nearest.biome === 'Deep Ocean' || nearest.biome === 'Shallow Sea' || nearest.isCoast) {
+            zone = 'ocean';
+          } else if ((nearest.elevation ?? 0) >= 0.58) {
+            zone = 'mountain';
+          }
+        }
+      }
+    }
+    setMapAmbienceContext({ zoomNorm: zNorm, zone });
+  }, [settledCam, viewport.w, viewport.h, world.activeSieges, world.burgs, world.cells]);
 
   const [isPanning, setIsPanning] = useState(false);
   const [panStart, setPanStart] = useState({ x: 0, y: 0 });
@@ -2276,7 +2338,7 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
         style={{ width: viewport.w, height: viewport.h }}
       />
 
-      {/* World-Space DOM Overlay Layer (Interactive Builder Cartouche Plate) */}
+      {/* World-Space DOM Overlay Layer (Reference Image & Interactive Builder Cartouche Plate) */}
       <div
         className="absolute top-0 left-0 pointer-events-none will-change-transform"
         style={{
@@ -2286,6 +2348,21 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
           transformOrigin: '0 0',
         }}
       >
+        {world.appMode === 'builder' && referenceImage?.visible && referenceImage.url && (
+          <img
+            src={referenceImage.url}
+            alt="Map reference overlay"
+            draggable={false}
+            className="pointer-events-none absolute inset-0 w-full h-full select-none"
+            style={{
+              opacity: Math.max(0, Math.min(1, referenceImage.opacity)),
+              objectFit: referenceImage.fit,
+              mixBlendMode: referenceImage.blendMode,
+              transform: `translate(${referenceImage.offsetX || 0}px, ${referenceImage.offsetY || 0}px) scale(${referenceImage.scale || 1})`,
+              transformOrigin: '50% 50%',
+            }}
+          />
+        )}
 
         {/* Builder Mode Interactive Cartouche Name Plate Overlay (exact plate rect x:752, y:22, w:224, h:92) */}
         {world.appMode === 'builder' && onRenameWorld && (
@@ -3333,7 +3410,7 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
                 <ZoomOut className="w-3.5 h-3.5" />
               </button>
               <button
-                onClick={(e) => { e.stopPropagation(); resetView(); }}
+                onClick={(e) => { e.stopPropagation(); playSfx('whoosh'); resetView(); }}
                 title="Reset View"
                 className="p-1.5 text-stone-300 hover:text-white hover:bg-stone-800 rounded-lg transition-colors cursor-pointer"
               >

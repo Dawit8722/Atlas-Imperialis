@@ -15,10 +15,23 @@ import {
   Sliders,
   Map as MapIcon,
   BookOpen,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import type { CartographyStyle, WorldState } from '../types/world';
 import { listSaveSlotsAsync, SaveSlotMeta } from '../engine/storageManager';
-import landingBackdropUrl from '../assets/images/landing_backdrop_fictional_1798454473741.webp';
+import {
+  getLandingBackdropSpec,
+  getNextLandingBackdropId,
+  LandingBackdropId,
+  pickRandomLandingBackdropId,
+} from './LandingBackdrops';
+import {
+  playSfx,
+  setAmbientScene,
+  toggleSoundEnabled,
+  useSoundSettings,
+} from '../utils/soundEngine';
 
 const STYLE_LABELS: Record<CartographyStyle, string> = {
   atlas: 'Atlas',
@@ -80,6 +93,20 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
   const [backdropFailed, setBackdropFailed] = useState(false);
   const [backdropAttempt, setBackdropAttempt] = useState(0);
   const [copied, setCopied] = useState(false);
+  const [backdropId, setBackdropId] = useState<LandingBackdropId>(() =>
+    pickRandomLandingBackdropId()
+  );
+  const prevVisibleRef = React.useRef(visible);
+
+  useEffect(() => {
+    const justOpened = visible && !prevVisibleRef.current;
+    prevVisibleRef.current = visible;
+    if (justOpened) {
+      setBackdropId((prev) => pickRandomLandingBackdropId(prev));
+      setBackdropFailed(false);
+      setBackdropAttempt(0);
+    }
+  }, [visible]);
 
   useEffect(() => {
     if (!visible) return;
@@ -92,6 +119,22 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
       active = false;
     };
   }, [visible]);
+
+  const soundSettings = useSoundSettings();
+
+  useEffect(() => {
+    if (!visible) return;
+    setAmbientScene(backdropId);
+  }, [visible, backdropId]);
+
+  const activeBackdrop = getLandingBackdropSpec(backdropId);
+
+  const handleCycleBackdrop = () => {
+    setBackdropId((prev) => getNextLandingBackdropId(prev));
+    setBackdropFailed(false);
+    setBackdropAttempt(0);
+    playSfx('click');
+  };
 
   const handleBackdropError = () => {
     if (backdropAttempt >= 2) {
@@ -128,25 +171,35 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
       aria-label="Atlas Imperialis Main Menu"
       className="fixed inset-0 z-[60] flex flex-col justify-between overflow-y-auto bg-[#090807] text-stone-100 select-none"
     >
-      {/* Atmospheric Full-Bleed Backdrop */}
+      {/* Atmospheric Full-Bleed Backdrop with Pixel-Locked Live Candlelight Loop */}
       <div className="pointer-events-none fixed inset-0 overflow-hidden">
         <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_74%_48%,rgba(138,90,38,0.28),rgba(24,19,14,0.95)_62%,#090807_100%)]" />
         {!backdropFailed && (
-          <img
-            key={backdropAttempt}
-            src={
-              backdropAttempt === 0 || landingBackdropUrl.startsWith('data:')
-                ? landingBackdropUrl
-                : `${landingBackdropUrl}?retry=${backdropAttempt}`
-            }
-            alt=""
-            loading="eager"
-            decoding="async"
-            fetchPriority="high"
-            onError={handleBackdropError}
-            className="relative h-full w-full object-cover object-right opacity-95"
-            draggable={false}
-          />
+          <div
+            className="absolute right-0 top-1/2 -translate-y-1/2"
+            style={{
+              width: 'max(100vw, 177.7778vh)',
+              height: 'max(100vh, 56.25vw)',
+            }}
+          >
+            <img
+              key={`${activeBackdrop.id}-${backdropAttempt}`}
+              src={
+                backdropAttempt === 0 || activeBackdrop.src.startsWith('data:')
+                  ? activeBackdrop.src
+                  : `${activeBackdrop.src}?retry=${backdropAttempt}`
+              }
+              alt=""
+              loading="eager"
+              decoding="async"
+              fetchPriority="high"
+              referrerPolicy="no-referrer"
+              onError={handleBackdropError}
+              className="h-full w-full object-fill opacity-95"
+              draggable={false}
+            />
+            {activeBackdrop.renderOverlay()}
+          </div>
         )}
         {/* Directional editorial scrim for crisp left-rail contrast while showcasing the map */}
         <div className="absolute inset-0 bg-gradient-to-r from-[#090807]/95 via-[#090807]/58 to-[#090807]/12" />
@@ -162,6 +215,7 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
               src="/atlas-imperialis-logo.png"
               alt="Atlas Imperialis"
               decoding="async"
+              referrerPolicy="no-referrer"
               className="h-9 w-9 sm:h-11 sm:w-11 object-contain drop-shadow-[0_6px_18px_rgba(0,0,0,0.85)]"
               draggable={false}
             />
@@ -403,9 +457,41 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
           <span>
             {world.settings?.template || 'Continents'} · Deterministic pre-history complete
           </span>
-          <span>
-            Press <kbd className="font-mono text-stone-300">?</kbd> anytime for keyboard controls
-          </span>
+          <div className="flex items-center gap-4">
+            <button
+              type="button"
+              onClick={() => {
+                toggleSoundEnabled();
+              }}
+              aria-label={soundSettings.enabled ? 'Mute sound' : 'Enable sound'}
+              aria-pressed={soundSettings.enabled}
+              title={
+                soundSettings.enabled
+                  ? 'Sound on — click to mute'
+                  : 'Enable subtle scene ambience & UI sounds (off by default)'
+              }
+              className="inline-flex items-center gap-1.5 text-stone-400 transition-colors hover:text-amber-200 cursor-pointer"
+            >
+              {soundSettings.enabled ? (
+                <Volume2 className="h-3.5 w-3.5 text-amber-300" />
+              ) : (
+                <VolumeX className="h-3.5 w-3.5" />
+              )}
+              <span>{soundSettings.enabled ? 'Sound' : 'Muted'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleCycleBackdrop}
+              title="Switch title screen scene"
+              className="inline-flex items-center gap-1.5 text-stone-400 transition-colors hover:text-amber-200 cursor-pointer"
+            >
+              <RefreshCw className="h-3 w-3" />
+              <span>{activeBackdrop.label}</span>
+            </button>
+            <span>
+              Press <kbd className="font-mono text-stone-300">?</kbd> anytime for keyboard controls
+            </span>
+          </div>
         </div>
       </div>
     </div>

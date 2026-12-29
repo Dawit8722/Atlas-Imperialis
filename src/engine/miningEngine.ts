@@ -828,20 +828,25 @@ export function advanceMiningEconomyYear(world: WorldState, dtYears: number): Hi
       burgRoyalty += m.royaltyGoldMo * activeMult * (hasVentures ? 1.15 : 1.0) * mintDirBonus;
       burgDev += m.devBonusYr * activeMult;
 
-      // Feed bullion minting / realm bullion extractors
-      if (realm && (m.commodity === 'Gold' || m.commodity === 'Silver')) {
-        const bullionCredit = Math.round(m.monthlyOutput * (m.commodity === 'Gold' ? 1.15 : 0.65) * 12 * dtYears * activeMult);
+      // Track global bullion mined telemetry (Crown minting/seigniorage is settled authoritatively in economyEngine.stepMintingIncome to avoid double-minting)
+      if (realm && (m.commodity === 'Gold' || m.commodity === 'Silver' || m.byproductCommodity === 'Silver')) {
+        const reserveFactor = m.reservesRemaining < 18 ? 0.55 : 1.0;
+        const effMonthly = m.monthlyOutput * reserveFactor;
         if (eco) {
           if (m.commodity === 'Gold') {
-            eco.globalBullionMinedGold = (eco.globalBullionMinedGold || 0) + bullionCredit;
-          } else {
-            eco.globalBullionMinedSilver = (eco.globalBullionMinedSilver || 0) + bullionCredit;
+            const goldBullion = Math.round(effMonthly * 1.15 * 12 * dtYears * activeMult);
+            eco.globalBullionMinedGold = (eco.globalBullionMinedGold || 0) + goldBullion;
+            if (m.byproductCommodity === 'Silver' && (m.byproductOutput || 0) > 0) {
+              const silverByprod = Math.round((m.byproductOutput || 0) * reserveFactor * 0.65 * 12 * dtYears * activeMult);
+              eco.globalBullionMinedSilver = (eco.globalBullionMinedSilver || 0) + silverByprod;
+            }
+          } else if (m.commodity === 'Silver') {
+            const silverBullion = Math.round(effMonthly * 0.65 * 12 * dtYears * activeMult);
+            eco.globalBullionMinedSilver = (eco.globalBullionMinedSilver || 0) + silverBullion;
+          } else if (m.byproductCommodity === 'Silver' && (m.byproductOutput || 0) > 0) {
+            const silverByprod = Math.round((m.byproductOutput || 0) * reserveFactor * 0.65 * 12 * dtYears * activeMult);
+            eco.globalBullionMinedSilver = (eco.globalBullionMinedSilver || 0) + silverByprod;
           }
-        }
-        const crownBullionGain = Math.round(bullionCredit * 0.08 * 10) / 10;
-        if (crownBullionGain > 0) {
-          realm.treasury = Math.round(((realm.treasury || 0) + crownBullionGain) * 10) / 10;
-          recordRealmBudgetExtra(realm, world, 'mintingIncome', crownBullionGain);
         }
       } else if (realm) {
         // Crown mineral royalty tithe
@@ -895,10 +900,23 @@ export function advanceMiningEconomyYear(world: WorldState, dtYears: number): Hi
       const exhaustedMine = (luckyBurg.mines || []).find((m) => m.exhausted);
       if (exhaustedMine) {
         const spec = DEPOSIT_CATALOG[exhaustedMine.commodity];
+        const deepMult = gradeMultiplier('Deep Vein');
+        const reopenedOutput = Math.max(6, Math.round((spec?.baseOutput || 14) * deepMult));
         exhaustedMine.exhausted = false;
         exhaustedMine.grade = 'Deep Vein';
         exhaustedMine.reservesRemaining = 68;
-        exhaustedMine.monthlyOutput = Math.max(6, Math.round((spec?.baseOutput || 14) * 1.1));
+        exhaustedMine.monthlyOutput = reopenedOutput;
+        if (spec) {
+          exhaustedMine.royaltyGoldMo = Number((reopenedOutput * spec.royaltyPerUnit).toFixed(1));
+          exhaustedMine.minersCount = Math.round(reopenedOutput * spec.minersPerUnit);
+          exhaustedMine.devBonusYr = Number((spec.devBonusYr * deepMult).toFixed(2));
+          exhaustedMine.hazardLevel = Number(Math.min(0.85, spec.hazard * 1.15).toFixed(2));
+          exhaustedMine.byproductCommodity = spec.byproductCommodity;
+          exhaustedMine.byproductOutput =
+            spec.byproductCommodity && spec.byproductRatio
+              ? Math.max(1, Number((reopenedOutput * spec.byproductRatio).toFixed(1)))
+              : undefined;
+        }
         exhaustedMine.extractionMethod = 'Deep Shaft';
         exhaustedMine.discoveredYear = year;
         exhaustedMine.specialtyTrait = 'Deep-Bore Adit Extension';

@@ -12,7 +12,13 @@ import {
   Save,
   Eye,
   Crown,
+  Volume2,
 } from 'lucide-react';
+import {
+  playSfx,
+  updateSoundSettings,
+  useSoundSettings,
+} from '../utils/soundEngine';
 import type { CartographyStyle } from '../types/world';
 import type { MapLayer } from './MapCanvas';
 import {
@@ -129,6 +135,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [pauseProfile, setPauseProfile] = useState<PlaystyleMode>(uxPrefs.preferredPlaystyle);
   const [confirmReset, setConfirmReset] = useState(false);
+  const soundSettings = useSoundSettings();
 
   useEffect(() => {
     if (isOpen) {
@@ -411,6 +418,195 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     >
                       Reset {pauseProfile} auto-pause defaults
                     </button>
+                  </div>
+                </section>
+
+                <section className="space-y-3 border-t border-white/[0.08] pt-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-amber-200/90">
+                        <Volume2 className="h-3.5 w-3.5 text-amber-400" />
+                        <span>Sound &amp; Ambience</span>
+                      </h3>
+                      <p className="mt-1 text-xs text-stone-400">
+                        Lightweight synthesized 4-bus audio with zero downloads. Off until enabled.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(
+                        [
+                          { id: 'bell', label: 'Bell' },
+                          { id: 'horn', label: 'Horn' },
+                          { id: 'accord', label: 'Accord' },
+                          { id: 'seal', label: 'Seal' },
+                          { id: 'coin', label: 'Coin' },
+                          { id: 'gavel', label: 'Gavel' },
+                        ] as const
+                      ).map(({ id, label }) => (
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={() => {
+                            if (!soundSettings.enabled) {
+                              updateSoundSettings({ enabled: true });
+                            }
+                            playSfx(id, { force: true });
+                          }}
+                          className="rounded-md border border-white/[0.1] bg-stone-900/70 px-2 py-1 text-[11px] text-stone-300 hover:border-amber-500/45 hover:text-amber-200 transition-colors cursor-pointer"
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="divide-y divide-white/[0.06] rounded-lg border border-white/[0.08] bg-stone-900/40">
+                    <button
+                      type="button"
+                      onClick={() => updateSoundSettings({ enabled: !soundSettings.enabled })}
+                      className="flex w-full items-center justify-between gap-4 px-3.5 py-2.5 text-left transition-colors hover:bg-white/[0.03] cursor-pointer"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-stone-100">Enable Audio</div>
+                        <div className="text-[11px] text-stone-400">
+                          Suspends automatically when muted or the tab is hidden
+                        </div>
+                      </div>
+                      <span
+                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                          soundSettings.enabled
+                            ? 'border-amber-400/60 bg-amber-600/50'
+                            : 'border-white/[0.12] bg-stone-800'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 transform rounded-full bg-stone-100 transition-transform ${
+                            soundSettings.enabled ? 'translate-x-4' : 'translate-x-1'
+                          }`}
+                        />
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={!soundSettings.enabled}
+                      onClick={() => updateSoundSettings({ ambience: !soundSettings.ambience })}
+                      className={`flex w-full items-center justify-between gap-4 px-3.5 py-2.5 text-left transition-colors ${
+                        soundSettings.enabled ? 'hover:bg-white/[0.03] cursor-pointer' : 'opacity-50 cursor-not-allowed'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-stone-100">Scene Ambience</div>
+                        <div className="text-[11px] text-stone-400">
+                          Hearth crackle, cabin wind, observatory ticks, or seasonal breeze
+                        </div>
+                      </div>
+                      <span
+                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                          soundSettings.ambience && soundSettings.enabled
+                            ? 'border-amber-400/60 bg-amber-600/50'
+                            : 'border-white/[0.12] bg-stone-800'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 transform rounded-full bg-stone-100 transition-transform ${
+                            soundSettings.ambience && soundSettings.enabled ? 'translate-x-4' : 'translate-x-1'
+                          }`}
+                        />
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={!soundSettings.enabled}
+                      onClick={() =>
+                        updateSoundSettings({
+                          muteStingsInFastForward: !soundSettings.muteStingsInFastForward,
+                        })
+                      }
+                      className={`flex w-full items-center justify-between gap-4 px-3.5 py-2.5 text-left transition-colors ${
+                        soundSettings.enabled ? 'hover:bg-white/[0.03] cursor-pointer' : 'opacity-50 cursor-not-allowed'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-stone-100">Silence Stings in Fast-Forward</div>
+                        <div className="text-[11px] text-stone-400">
+                          Suppresses horns and bells when running at 4× speed or faster
+                        </div>
+                      </div>
+                      <span
+                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                          soundSettings.muteStingsInFastForward && soundSettings.enabled
+                            ? 'border-amber-400/60 bg-amber-600/50'
+                            : 'border-white/[0.12] bg-stone-800'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 transform rounded-full bg-stone-100 transition-transform ${
+                            soundSettings.muteStingsInFastForward && soundSettings.enabled
+                              ? 'translate-x-4'
+                              : 'translate-x-1'
+                          }`}
+                        />
+                      </span>
+                    </button>
+
+                    {(
+                      [
+                        {
+                          key: 'volume' as const,
+                          label: 'Master Volume',
+                          aria: 'Master sound volume',
+                          value: soundSettings.volume,
+                        },
+                        {
+                          key: 'ambienceVolume' as const,
+                          label: 'Ambience',
+                          aria: 'Ambience bus volume',
+                          value: soundSettings.ambienceVolume,
+                        },
+                        {
+                          key: 'sfxVolume' as const,
+                          label: 'UI Foley',
+                          aria: 'UI foley bus volume',
+                          value: soundSettings.sfxVolume,
+                        },
+                        {
+                          key: 'eventsVolume' as const,
+                          label: 'Event Stings',
+                          aria: 'Event stings bus volume',
+                          value: soundSettings.eventsVolume,
+                        },
+                      ] as const
+                    ).map(({ key, label, aria, value }) => (
+                      <div
+                        key={key}
+                        className={`flex items-center justify-between gap-4 px-3.5 py-2.5 ${
+                          soundSettings.enabled ? '' : 'opacity-50'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-stone-100">{label}</div>
+                        </div>
+                        <div className="flex items-center gap-2.5">
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            disabled={!soundSettings.enabled}
+                            value={Math.round(value * 100)}
+                            onChange={(e) =>
+                              updateSoundSettings({ [key]: Number(e.target.value) / 100 })
+                            }
+                            aria-label={aria}
+                            className="w-28 accent-amber-500 cursor-pointer disabled:cursor-not-allowed"
+                          />
+                          <span className="w-9 text-right font-mono text-[11px] text-stone-300 tabular-nums">
+                            {Math.round(value * 100)}%
+                          </span>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 </section>
               </>

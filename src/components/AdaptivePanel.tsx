@@ -17,6 +17,7 @@ import {
 } from '../types/world';
 import { CouncilConsensusPanel } from './CouncilConsensusPanel';
 import { HeraldryShield, ImpaledMarriageShield } from './HeraldryShield';
+import { computeRegionalPitchTint, computeWorldPan, playSfx } from '../utils/soundEngine';
 import {
   Crown,
   Castle,
@@ -4617,6 +4618,13 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                                   targetUnderTruce ? { allowTruceBreak: true } : undefined
                                 );
                                 onUpdateWorld(updated);
+                                {
+                                  const cap = world.burgs?.find((b) => b.stateId === targetId && b.isCapital);
+                                  playSfx('horn', {
+                                    pan: computeWorldPan(cap?.x),
+                                    semitones: computeRegionalPitchTint(realm.culture || realm.id),
+                                  });
+                                }
                                 setNotificationMsg(res.summary);
                                 setTimeout(() => setNotificationMsg(null), 4000);
                               }}
@@ -5287,6 +5295,13 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                                     updated
                                   );
                                   onUpdateWorld(updated);
+                                  {
+                                    const cap = world.burgs?.find((b) => b.stateId === realm.id && b.isCapital);
+                                    playSfx('accord', {
+                                      pan: computeWorldPan(cap?.x),
+                                      semitones: computeRegionalPitchTint(realm.culture || realm.id),
+                                    });
+                                  }
                                   setNotificationMsg(res.summary);
                                   setTimeout(() => setNotificationMsg(null), 4500);
                                 }}
@@ -5301,6 +5316,13 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                                 const updated = cloneWorldState(world);
                                 const res = ClaimAndWarEngine.resolveWarPeace(war.id, 'white_peace', updated);
                                 onUpdateWorld(updated);
+                                {
+                                  const cap = world.burgs?.find((b) => b.stateId === realm.id && b.isCapital);
+                                  playSfx('accord', {
+                                    pan: computeWorldPan(cap?.x),
+                                    semitones: computeRegionalPitchTint(realm.culture || realm.id),
+                                  });
+                                }
                                 setNotificationMsg(res.summary);
                                 setTimeout(() => setNotificationMsg(null), 4000);
                               }}
@@ -9175,6 +9197,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                                       onKillCharacter: killCharacter,
                                     });
                                     onUpdateWorld(updated);
+                                    playSfx('gavel');
                                     setNotificationMsg(res.summary);
                                     setTimeout(() => setNotificationMsg(null), 5000);
                                   }}
@@ -9205,6 +9228,9 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                                   onKillCharacter: killCharacter,
                                 });
                                 onUpdateWorld(updated);
+                                playSfx('siege_bell', {
+                                  semitones: computeRegionalPitchTint(subjObj.cultureId || subjObj.realmId),
+                                });
                                 setNotificationMsg(res.summary);
                                 setTimeout(() => setNotificationMsg(null), 5000);
                               }}

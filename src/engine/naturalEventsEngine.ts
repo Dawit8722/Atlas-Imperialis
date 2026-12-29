@@ -195,7 +195,14 @@ function computeRealmEventWealthScale(realm: Realm): number {
   return Math.max(0.75, Math.min(4.0, monthlyRev / 60));
 }
 
-function adjustRealmTreasury(realm: Realm, monarch: Character | undefined, delta: number, world: WorldState): void {
+function adjustRealmTreasury(
+  realm: Realm,
+  monarch: Character | undefined,
+  delta: number,
+  world: WorldState,
+  incomeField: 'scutageAndAidsIncome' | 'mintingIncome' = 'scutageAndAidsIncome',
+  expenseField: 'diplomacyAndPatronage' | 'buildingSubsidies' = 'diplomacyAndPatronage'
+): void {
   const scaledDelta = Math.round(delta * computeRealmEventWealthScale(realm) * 10) / 10;
   const cur = realm.treasury ?? monarch?.treasury ?? 100;
   const next = Math.max(0, Math.round((cur + scaledDelta) * 10) / 10);
@@ -203,9 +210,9 @@ function adjustRealmTreasury(realm: Realm, monarch: Character | undefined, delta
   if (realm.treasury !== undefined || !monarch) {
     realm.treasury = next;
     if (actualDelta > 0) {
-      recordRealmBudgetExtra(realm, world, 'scutageAndAidsIncome', actualDelta);
+      recordRealmBudgetExtra(realm, world, incomeField, actualDelta);
     } else if (actualDelta < 0) {
-      recordRealmBudgetExtra(realm, world, 'diplomacyAndPatronage', Math.abs(actualDelta));
+      recordRealmBudgetExtra(realm, world, expenseField, Math.abs(actualDelta));
     }
   } else {
     monarch.treasury = next;
@@ -714,7 +721,7 @@ export function resolveWorldEventChoice(
       const gold = Math.round(22 * gainM);
       const dev = tier === 'critical_success' ? 3 : tier === 'success' ? 2 : tier === 'partial' ? 1 : 0;
       const prestige = tier === 'critical_success' ? 18 : tier === 'success' ? 10 : tier === 'partial' ? 4 : -6;
-      if (realm && gold > 0) adjustRealmTreasury(realm, monarch, gold, world);
+      if (realm && gold > 0) adjustRealmTreasury(realm, monarch, gold, world, 'mintingIncome');
       if (burg && dev > 0) burg.developmentLevel = Math.min(100, (burg.developmentLevel || 25) + dev);
       if (monarch) monarch.prestige = Math.max(0, (monarch.prestige || 100) + prestige);
       outcomeDetail =
@@ -728,7 +735,7 @@ export function resolveWorldEventChoice(
       const unrest = Math.round(8 * costM);
       const tyr = tier === 'critical_failure' ? 5 : 3;
       if (realm) {
-        adjustRealmTreasury(realm, monarch, gold, world);
+        adjustRealmTreasury(realm, monarch, gold, world, 'mintingIncome');
         realm.tyranny = clamp((realm.tyranny || 0) + tyr, 0, 100);
       }
       if (burg) burg.unrest = clamp((burg.unrest || 10) + unrest, 0, 100);
@@ -739,7 +746,7 @@ export function resolveWorldEventChoice(
       const spent = Math.round(25 * (tier === 'critical_success' ? 0.7 : isFailure ? 1.25 : 1));
       const dev = tier === 'critical_success' ? 6 : tier === 'success' ? 4 : tier === 'partial' ? 2 : 0;
       const prestige = tier === 'critical_success' ? 26 : tier === 'success' ? 18 : tier === 'partial' ? 8 : -8;
-      if (realm) adjustRealmTreasury(realm, monarch, -spent, world);
+      if (realm) adjustRealmTreasury(realm, monarch, -spent, world, 'mintingIncome', 'buildingSubsidies');
       if (burg && dev > 0) burg.developmentLevel = Math.min(100, (burg.developmentLevel || 25) + dev);
       if (monarch) monarch.prestige = Math.max(0, (monarch.prestige || 100) + prestige);
       outcomeDetail = isFailure

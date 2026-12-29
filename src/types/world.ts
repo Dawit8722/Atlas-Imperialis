@@ -933,6 +933,12 @@ export interface RealmFinancialPeriodSnapshot {
   fleetCharterOutflow?: number;
   /** NEW: explicit military recruitment & mercenary capex booked this cycle. */
   militaryCapex?: number;
+  /** NEW: currency debasement bullion proceeds booked this cycle. */
+  debasementProceeds?: number;
+  /** NEW: war plunder, battle booty, and reparations received this cycle. */
+  plunderAndIndemnityIncome?: number;
+  /** NEW: treaty indemnities and reparations paid this cycle. */
+  indemnityPaid?: number;
   /** NEW: negative treasury drift the engine could not attribute to a known flow. */
   unreconciledMovement?: number;
   /** NEW: monarch treasury at cycle open/close, for privy disclosure (P4). */

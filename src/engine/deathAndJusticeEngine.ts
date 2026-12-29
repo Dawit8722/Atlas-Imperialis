@@ -3465,9 +3465,13 @@ function applySixConsequenceLayers(params: {
     ? idx?.charById.get(crimeRecord.victimId) || (world.characters || []).find((c) => c.id === crimeRecord.victimId)
     : undefined;
   const victimChar =
-    rawVictimChar && rawVictimChar.realmId === accused.realmId ? rawVictimChar : undefined;
+    rawVictimChar && rawVictimChar.id !== accused.id && rawVictimChar.realmId === accused.realmId
+      ? rawVictimChar
+      : undefined;
 
   // Layer 5 & 6: Judicial Record, Appeals, Memories, Epithets & Chronicles
+  const safeVictimId =
+    victimChar?.id || (crimeRecord?.victimId && crimeRecord.victimId !== accused.id ? crimeRecord.victimId : undefined);
   const record: JudicialSentenceRecord = {
     id: nextDeterministicId(world, 'sent'),
     year: world.currentYear,
@@ -3482,7 +3486,7 @@ function applySixConsequenceLayers(params: {
     burgId: burg?.id,
     crimeId: crimeDef?.id || crimeRecord?.crimeId,
     crime: crimeLabel,
-    victimId: victimChar?.id || crimeRecord?.victimId,
+    victimId: safeVictimId,
     victimName: victimChar ? formatCharacterDisplayName(victimChar) : undefined,
     gravity: crimeRecord?.gravity ?? crimeDef?.gravity,
     evidenceStrength,
