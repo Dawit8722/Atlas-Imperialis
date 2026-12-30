@@ -577,6 +577,30 @@ export interface Burg {
   foodSecurity?: FoodSecurityState;
   monthsOfFoodReserves?: number;
   demographics?: BurgDemographics;
+  /** WD1: Exact-integer monthly demographic attribution record (births, cause-specific deaths, conservative migration). */
+  demographicLedger?: {
+    year: number;
+    month: number;
+    birthsLogistic: number;
+    famineDeaths: number;
+    plagueDeaths: number;
+    warDeaths: number;
+    ruinDeaths: number;
+    inMigration: number;
+    outMigration: number;
+  };
+  /** Compact ring buffer of recent monthly demographic ledgers (last 12 months). */
+  demographicLedgerHistory?: Array<{
+    year: number;
+    month: number;
+    birthsLogistic: number;
+    famineDeaths: number;
+    plagueDeaths: number;
+    warDeaths: number;
+    ruinDeaths: number;
+    inMigration: number;
+    outMigration: number;
+  }>;
 
   // Defined Territorial Area & Municipal Vassals
   vassalIds?: string[];
@@ -894,8 +918,20 @@ export interface RealmBudgetReport {
   tributeIncome?: number;
   tributePaid?: number;
   netBalance: number;
-    /** NEW: configured civil-list rate as a percentage, for statement disclosure. */
+  /** NEW: configured civil-list rate as a percentage, for statement disclosure. */
   civilListRatePct?: number;
+  /** T4: Origin of this report ('computed' from settled tick or 'estimated' baseline). */
+  provenance?: 'computed' | 'estimated';
+  /** T4: Canonical integer-copper snapshot summary (1/100g) verifying exact P&L and cash roll-forward. */
+  fiscalSnapshotCu?: {
+    openingCashCu: number;
+    totalRevenueCu: number;
+    totalExpenseCu: number;
+    totalTransferCu: number;
+    netMonthlyCu: number;
+    closingCashCu: number;
+    provenance: 'computed' | 'estimated';
+  };
 }
 
 export interface RealmFinancialJournalEntry {
@@ -1496,6 +1532,17 @@ export interface WorldSettings {
   continentConfigs?: ContinentConfig[];
   terrainSim: TerrainSimConfig;
   enabledOptionalPlugins?: Record<string, boolean>;
+  /** Sovereign's Hand control profile preset (defaults to 'sovereign'). */
+  controlProfile?: 'absolutist' | 'sovereign' | 'constitutional' | 'observer';
+  /** Save-visible balance tuning knobs (B1–B6). */
+  simTuning?: {
+    decreeCostMult?: number;
+    unrestPressureMult?: number;
+    aiAggressionMult?: number;
+    ministerReserveMult?: number;
+    allowDelegationOnJump?: boolean;
+    tyrannyMult?: number;
+  };
 }
 
 export type Season = 'Spring' | 'Summer' | 'Autumn' | 'Winter';
@@ -2159,6 +2206,16 @@ export interface WorldState {
   ledgerChainIndex?: Record<string, string[]>;
   ledgerTagIndex?: Record<string, string[]>;
   aiAutonomyAwakened?: boolean;
+  /** WA2: Active multi-year deliberative AI plans per realm. */
+  aiPlans?: Record<string, {
+    realmId: string;
+    goalId: string;
+    horizonYears: number;
+    steps: Array<{ cmd: Record<string, unknown>; earliestYear: number; done: boolean }>;
+    replanTriggers: string[];
+    distortionNotes?: string[];
+    lastEvaluatedYear: number;
+  }>;
 
   // Commodity Markets & Fiscal State
   burgMarkets?: Record<string, BurgMarket>;

@@ -1,4 +1,5 @@
 import React, { useMemo, useState, useEffect } from 'react';
+import { getUnifiedHistory } from '../engine/historyReadModel';
 import {
   X,
   Search,
@@ -836,7 +837,7 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
       });
     }
 
-    for (const ev of world.history || []) {
+    for (const ev of getUnifiedHistory(world, { ledgerLimit: 10000 })) {
       if (ev.warRecord && !seen.has(`hist-${ev.id}`)) {
         seen.add(`hist-${ev.id}`);
         out.push({
@@ -880,7 +881,7 @@ export const WorldLedgerModal: React.FC<WorldLedgerModalProps> = ({
     }
 
     return out;
-  }, [world.activeWars, world.recentBattles, world.history, charById]);
+  }, [world.activeWars, world.recentBattles, world.history, world.canonicalLedger, charById]);
 
   // 8. ECONOMY DATASETS
   const commodityRows = useMemo(() => {

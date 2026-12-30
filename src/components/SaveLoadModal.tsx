@@ -214,6 +214,30 @@ export const SaveLoadModal: React.FC<SaveLoadModalProps> = ({
                 Import .json
               </button>
               <button
+                onClick={async () => {
+                  setErrorMsg(null);
+                  try {
+                    const resp = await fetch('/demo/nidalsund-demo.json');
+                    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                    const raw = await resp.text();
+                    const parsed = parseWorldArchive(raw);
+                    if (!parsed.world) {
+                      setErrorMsg(parsed.error || 'Could not parse Nidalsund demo archive.');
+                      return;
+                    }
+                    onLoadWorld(parsed.world);
+                    onNotify('Loaded bundled Nidalsund demo campaign.');
+                    onClose();
+                  } catch {
+                    setErrorMsg('Failed to load bundled Nidalsund demo save.');
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-900/40 hover:bg-amber-800/50 border border-amber-500/40 text-xs text-amber-200 transition-colors cursor-pointer"
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-amber-400" />
+                Load Nidalsund Demo
+              </button>
+              <button
                 onClick={handleCopyPermalink}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-stone-800 hover:bg-stone-700 border border-stone-700 text-xs text-stone-200 transition-colors ml-auto"
               >

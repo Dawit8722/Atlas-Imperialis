@@ -1,5 +1,6 @@
 import { getDepthFlag, nextDeterministicId, worldRand } from './proceduralDepthCore';
 import { appendToLedger, syncLedgerFromHistory } from './canonicalLedgerEngine';
+import { checkVerbInvariants } from './control/invariantRegistry';
 import {
   commissionShipsAtPort,
   countTotalShips,
@@ -393,7 +394,10 @@ export function stepAIBudgetAndDebt(realm: Realm, w: WorldState, ctx: AITickCont
     ? evaluateDispositionBias(monarch, 'fiscal_risk', w, arch.preferredTaxMaxIdx)
     : 0;
   if (hasFamine || maxUnrest >= unrestDropThreshold) {
-    if (currentTierIdx > 0) {
+    if (
+      currentTierIdx > 0 &&
+      checkVerbInvariants('adjust_tax_policy', w, { realmId: realm.id, actorId: monarch?.id }).ok
+    ) {
       const prevTax = budget.taxPolicy || 'Normal';
       budget.taxPolicy = TAX_TIERS[currentTierIdx - 1];
       if (monarch) recordBehaviorChannel(monarch, 'conciliatory', false, w);
@@ -415,7 +419,10 @@ export function stepAIBudgetAndDebt(realm: Realm, w: WorldState, ctx: AITickCont
       const d1TierShift = fiscalBiasD1 >= 0.18 ? 1 : fiscalBiasD1 <= -0.18 ? -1 : 0;
       const baseMaxIdx = isCompassionateOrJust ? Math.min(1, arch.preferredTaxMaxIdx) : arch.preferredTaxMaxIdx;
       const maxTierIdx = Math.max(0, Math.min(TAX_TIERS.length - 1, baseMaxIdx + d1TierShift));
-      if (currentTierIdx < maxTierIdx) {
+      if (
+        currentTierIdx < maxTierIdx &&
+        checkVerbInvariants('adjust_tax_policy', w, { realmId: realm.id, actorId: monarch?.id }).ok
+      ) {
         const prevTax = budget.taxPolicy || 'Normal';
         budget.taxPolicy = TAX_TIERS[currentTierIdx + 1];
         if (monarch) recordBehaviorChannel(monarch, 'extractive', false, w);
@@ -554,7 +561,12 @@ export function stepAIBudgetAndDebt(realm: Realm, w: WorldState, ctx: AITickCont
 
     if (pet.type === 'tax_relief') {
       const idxTier = Math.max(0, TAX_TIERS.indexOf(budget.taxPolicy || 'Normal'));
-      if (idxTier > 0) budget.taxPolicy = TAX_TIERS[idxTier - 1];
+      if (
+        idxTier > 0 &&
+        checkVerbInvariants('adjust_tax_policy', w, { realmId: realm.id, actorId: monarch?.id }).ok
+      ) {
+        budget.taxPolicy = TAX_TIERS[idxTier - 1];
+      }
       b.unrest = Math.max(5, Math.round((b.unrest || 40) - 24));
       b.grievancePetitionPending = undefined;
     } else if (pet.type === 'grain_dole') {
@@ -1833,7 +1845,12 @@ export function stepAICouncilBills(realm: Realm, w: WorldState, ctx: AITickConte
     realm.budget.taxPolicy !== 'Low'
   ) {
     const idxTax = TAX_TIERS.indexOf(realm.budget.taxPolicy);
-    if (idxTax > 0) realm.budget.taxPolicy = TAX_TIERS[idxTax - 1];
+    if (
+      idxTax > 0 &&
+      checkVerbInvariants('adjust_tax_policy', w, { realmId: realm.id, actorId: monarch?.id }).ok
+    ) {
+      realm.budget.taxPolicy = TAX_TIERS[idxTax - 1];
+    }
   }
 
   const estatesMap = EstatesEngine.ensureEstatesInitialized(w);
@@ -2182,6 +2199,15 @@ export function stepAIDynasticStatecraft(realm: Realm, w: WorldState, ctx: AITic
     const holdings = ctx.holdingsByOwner.get(ch.id) || [];
     if (holdings.length > 0) {
       const spouse = ch.spouseId ? ctx.idx.charById.get(ch.spouseId) : undefined;
+      if (
+        !checkVerbInvariants('create_cadet_branch', w, {
+          realmId: realm.id,
+          actorId: ch.id,
+          targetId: spouse?.id,
+        }).ok
+      ) {
+        continue;
+      }
       const created = DynasticFeudEngine.createCadetBranch(
         ch,
         holdings[0],
@@ -2330,7 +2356,14 @@ export function stepAIDiplomacyAndGrandStrategy(realm: Realm, w: WorldState, ctx
     const grudge = harms.length > 0 ? computeDecayedGrudgeScore(harms, capRatio) : 0;
 
     // (a) Forge Alliance with friendly peers when below alliance cap (especially if threatened or AE is high)
-    if (!isAllied && !isRival && currentAllies < maxAllies && rel >= 38 && grudge < 0.25) {
+    if (
+      !isAllied &&
+      !isRival &&
+      currentAllies < maxAllies &&
+      rel >= 38 &&
+      grudge < 0.25 &&
+      checkVerbInvariants('propose_defensive_alliance', w, { realmId: realm.id, actorId: monarch.id }).ok
+    ) {
       const res = RealmDiplomacyEngine.forgeAlliance(realm.id, other.id, w, false, 'Full Military Alliance');
       if (res.success) {
         recordBehaviorChannel(monarch, 'conciliatory', false, w);
@@ -2356,7 +2389,8 @@ export function stepAIDiplomacyAndGrandStrategy(realm: Realm, w: WorldState, ctx
       !isRival &&
       !(realm.tradePactRealmIds || []).includes(other.id) &&
       rel >= 12 &&
-      (memory.persona.mercantile >= 0.4 || (realm.treasury || 0) < 220)
+      (memory.persona.mercantile >= 0.4 || (realm.treasury || 0) < 220) &&
+      checkVerbInvariants('propose_trade_pact', w, { realmId: realm.id, actorId: monarch.id }).ok
     ) {
       const res = RealmDiplomacyEngine.signTradePact(realm.id, other.id, w, false);
       if (res.success) {
@@ -2399,7 +2433,8 @@ export function stepAIDiplomacyAndGrandStrategy(realm: Realm, w: WorldState, ctx
       !isRival &&
       (aeOnUs >= 25 || (rel >= 8 && rel < 42 && currentAllies < maxAllies)) &&
       (realm.treasury || 0) > minReserve + 60 &&
-      worldRand(w, 'ai_diplo', `${realm.id}_${other.id}`, 'envoy') < 0.25
+      worldRand(w, 'ai_diplo', `${realm.id}_${other.id}`, 'envoy') < 0.25 &&
+      checkVerbInvariants('send_royal_envoy', w, { realmId: realm.id, actorId: monarch.id }).ok
     ) {
       const res = RealmDiplomacyEngine.sendDiplomaticEnvoy(realm.id, other.id, w);
       if (res.success) {
@@ -2425,7 +2460,12 @@ export function stepAIDiplomacyAndGrandStrategy(realm: Realm, w: WorldState, ctx
     }
 
     // (f) Declare or end rivalry based on D4 grudge + D1 aggression bias
-    if (!isAllied && !isRival && (rel <= -52 || (grudge >= 0.6 && aggressionBias >= 0.1))) {
+    if (
+      !isAllied &&
+      !isRival &&
+      (rel <= -52 || (grudge >= 0.6 && aggressionBias >= 0.1)) &&
+      checkVerbInvariants('denounce_rival_crown', w, { realmId: realm.id, actorId: monarch.id }).ok
+    ) {
       if (RealmDiplomacyEngine.declareRivalry(realm.id, other.id, w).success) {
         recordBehaviorChannel(monarch, 'aggressive', false, w);
         appendToLedger(w, {
@@ -2684,7 +2724,14 @@ export function stepAIDiplomacyAndGrandStrategy(realm: Realm, w: WorldState, ctx
       : undefined;
     if (cashPoorNeighbor && saleBurg) {
       const price = Math.round(650 + (saleBurg.developmentLevel || 20) * 18);
-      if ((realm.treasury || 0) >= price + 800) {
+      if (
+        (realm.treasury || 0) >= price + 800 &&
+        checkVerbInvariants('purchase_border_charter', w, {
+          realmId: realm.id,
+          actorId: monarch.id,
+          goldCost: price,
+        }).ok
+      ) {
         realm.treasury = Math.round(((realm.treasury || 0) - price) * 10) / 10;
         recordRealmBudgetExtra(realm, w, 'diplomacyAndPatronage', price);
         cashPoorNeighbor.treasury = Math.round(((cashPoorNeighbor.treasury || 0) + price) * 10) / 10;

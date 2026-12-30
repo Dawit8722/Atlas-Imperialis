@@ -93,6 +93,8 @@ import { MapCanvas, MapCanvasHandle, MapLayer, type ReferenceImageOverlay } from
 import { FloatingToolbar } from './components/FloatingToolbar';
 import { CourtDossier } from './components/CourtDossier';
 import { AdaptivePanel } from './components/AdaptivePanel';
+import { ActionsRail } from './components/ActionsRail';
+import { executeCommand } from './engine/control/commandBus';
 import { FeudalDomainPanel } from './components/FeudalDomainPanel';
 import { FlowEconomyPanels } from './components/FlowEconomyPanels';
 import { V17GrandStrategyPanels } from './components/V17GrandStrategyPanels';
@@ -3571,6 +3573,15 @@ export default function App() {
                       )}
                     </div>
                   )}
+                  {activeRealm && (
+                    <ActionsRail
+                      world={world}
+                      realm={activeRealm}
+                      selectedCharacter={activeChar}
+                      onUpdateWorld={setWorld}
+                      onNotify={(msg) => showStatusBanner(msg)}
+                    />
+                  )}
                   <AdaptivePanel
                     world={world}
                     selectedBurg={activeBurg}
@@ -3711,6 +3722,60 @@ export default function App() {
         {/* FOOTER BAR: TIMELINE CONTROLS                                       */}
         {/* ==================================================================== */}
         <div className="z-30 shrink-0 no-print">
+          {world.lastSimulationWarnings && world.lastSimulationWarnings.length > 0 && (
+            <div className="flex items-center justify-between gap-3 bg-amber-950/90 border-t border-amber-500/40 px-4 py-1.5 text-xs text-amber-100">
+              <div className="min-w-0 flex items-center gap-2">
+                <span className="font-semibold text-amber-300 shrink-0">
+                  Temporal Scar ({world.lastSimulationWarnings.length})
+                </span>
+                <span className="truncate text-amber-100/90">
+                  {world.lastSimulationWarnings[world.lastSimulationWarnings.length - 1]}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    try {
+                      const blob = new Blob(
+                        [
+                          JSON.stringify(
+                            {
+                              year: world.currentYear,
+                              month: world.month || 1,
+                              seed: world.settings?.seed,
+                              warnings: world.lastSimulationWarnings,
+                            },
+                            null,
+                            2
+                          ),
+                        ],
+                        { type: 'application/json' }
+                      );
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `temporal-scars-${world.currentYear}-m${world.month || 1}.json`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    } catch {
+                      // ignore download errors
+                    }
+                  }}
+                  className="px-2 py-0.5 rounded border border-amber-400/50 text-amber-200 hover:bg-amber-800/50 transition-colors"
+                >
+                  Export Scars
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWorld((prev) => ({ ...prev, lastSimulationWarnings: [] }))}
+                  className="px-2 py-0.5 rounded border border-amber-400/30 text-amber-200/80 hover:text-amber-100 hover:bg-amber-800/40 transition-colors"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
           <TimelineBar
             currentYear={world.currentYear}
             currentMonth={world.month || 1}
@@ -3796,6 +3861,16 @@ export default function App() {
           isOpen={isCommandPaletteOpen}
           onClose={() => setIsCommandPaletteOpen(false)}
           world={world}
+          activeRealmId={activeRealm?.id ?? null}
+          onExecuteDecree={(action) => {
+            const res = executeCommand(worldRef.current, action, 'player');
+            if (res.ok) {
+              setWorld(res.nextWorld);
+              showStatusBanner(res.summary);
+            } else {
+              showStatusBanner(res.errors[0] || res.summary);
+            }
+          }}
           onSelectRealm={(realm) => {
             handleSelectRealm(realm);
             mapCanvasRef.current?.centerOnRealm(realm);

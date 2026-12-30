@@ -1,6 +1,6 @@
 appId: com.realmsmith.studio
-productName: RealmSmith
-copyright: Copyright © 2026 RealmSmith Studio
+productName: Atlas Imperialis
+copyright: Copyright © 2026 Atlas Imperialis Studio
 directories:
   output: release
   buildResources: build
@@ -23,7 +23,7 @@ nsis:
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
-  shortcutName: RealmSmith
+  shortcutName: Atlas Imperialis
 mac:
   icon: build/icon.png
   category: public.app-category.games

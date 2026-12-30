@@ -1,10 +1,6 @@
 import { WorldState } from '../types/world';
 import { cloneCoatOfArmsData } from './heraldryBridge';
-import {
-  cloneArchivedHistoryCountsByYear,
-  isLandmarkHistoryEntry,
-  recordEvictedHistoryCounts,
-} from './historyArchive';
+import { cloneArchivedHistoryCountsByYear } from './historyArchive';
 
 function cloneRecordShallowValues<T extends object>(src: Record<string, T> | undefined): Record<string, T> {
   const out: Record<string, T> = {};
@@ -27,111 +23,22 @@ function hasAnyOwnKey(src: Record<string, unknown>): boolean {
 export function cloneWorldState(world: WorldState): WorldState {
   const { mesh, sim, rivers, cells } = world;
 
-  // Sort newest-first by year so pruning never drops recent events when arrays are mixed-order
+  // T1 Lossless cloner: preserve full history, loreEntities, judicialSentences, and archive buckets verbatim.
+  // Retention/windowing belongs exclusively in explicit archive passes, never inside cloneWorldState.
   const rawHistory = world.history || [];
   const archivedHistoryCountsByYear = cloneArchivedHistoryCountsByYear(world.archivedHistoryCountsByYear);
-  let history: typeof rawHistory;
-  const MAX_ACTIVE_HISTORY = 1800;
-  if (rawHistory.length <= MAX_ACTIVE_HISTORY) {
-    history = [...rawHistory].sort((a, b) => (b.year || 0) - (a.year || 0));
-  } else {
-    const ordered = [...rawHistory].filter(Boolean).sort((a, b) => (b.year || 0) - (a.year || 0));
-    const pinned: typeof rawHistory = [];
-    const wars: typeof rawHistory = [];
-    const landmarks: typeof rawHistory = [];
-    const routine: typeof rawHistory = [];
-    for (const ev of ordered) {
-      const idLower = (ev.id || '').toLowerCase();
-      if (idLower === 'hist_1' || idLower === 'hist_2') {
-        pinned.push(ev);
-        continue;
-      }
-      const isPermanentWarRecord =
-        ev.category === 'War & Conquest' ||
-        ev.category === 'Battle' ||
-        Boolean(ev.warRecord) ||
-        /^(hist_battle|hist_clash|hist_naval|hist_war|hist_siege|hist_peace|hist_custom_peace|hist_duel|hist_raid)/i.test(
-          ev.id || ''
-        );
-      if (isPermanentWarRecord) {
-        wars.push(ev);
-      } else if (isLandmarkHistoryEntry(ev)) {
-        landmarks.push(ev);
-      } else {
-        routine.push(ev);
-      }
-    }
+  const history: typeof rawHistory = rawHistory.map((ev) => ({ ...ev }));
+  const loreEntities: WorldState['loreEntities'] = (world.loreEntities || []).map((e) => ({ ...e }));
 
-    const pickWithOldestQuota = (
-      list: typeof rawHistory,
-      quota: number,
-      oldestShare: number
-    ): { keep: typeof rawHistory; drop: typeof rawHistory } => {
-      if (list.length <= quota) return { keep: list, drop: [] };
-      if (quota <= 0) return { keep: [], drop: list };
-      const oldestQuota = Math.max(1, Math.floor(quota * oldestShare));
-      const newestQuota = Math.max(0, quota - oldestQuota);
-      const oldestStart = Math.max(newestQuota, list.length - oldestQuota);
-      return {
-        keep: [...list.slice(0, newestQuota), ...list.slice(oldestStart)],
-        drop: list.slice(newestQuota, oldestStart),
-      };
-    };
-
-    const warSplit = pickWithOldestQuota(wars, 850, 0.25);
-    const lmSplit = pickWithOldestQuota(landmarks, 700, 0.3);
-    const routineKept = routine.slice(0, 250);
-    const routineDropped = routine.slice(250);
-
-    const evicted = [...warSplit.drop, ...lmSplit.drop, ...routineDropped];
-    if (evicted.length > 0) {
-      recordEvictedHistoryCounts({ archivedHistoryCountsByYear, currentYear: world.currentYear } as WorldState, evicted);
-    }
-    history = [...pinned, ...warSplit.keep, ...lmSplit.keep, ...routineKept].sort(
-      (a, b) => (b.year || 0) - (a.year || 0)
-    );
-  }
-  const rawLore = world.loreEntities || [];
-  const cloneLore = (e: WorldState['loreEntities'][number]) => ({ ...e });
-  let loreEntities: WorldState['loreEntities'];
-  if (rawLore.length <= 450) {
-    loreEntities = rawLore.map(cloneLore);
-  } else {
-    loreEntities = [];
-    let dynKept = 0;
-    for (const e of rawLore) {
-      if (e.id.startsWith('lore_dyn_')) {
-        if (dynKept >= 60) continue;
-        dynKept++;
-      }
-      loreEntities.push(cloneLore(e));
-    }
-  }
-
-  // Archive evicted judicial sentences so headline trial/execution counters remain uncapped
   const archivedJudicialStatsByYear: NonNullable<WorldState['archivedJudicialStatsByYear']> = {};
   if (world.archivedJudicialStatsByYear) {
     for (const [k, v] of Object.entries(world.archivedJudicialStatsByYear)) {
       archivedJudicialStatsByYear[Number(k)] = { ...v };
     }
   }
-  const rawSentences = world.judicialSentences || [];
-  let judicialSentences: NonNullable<WorldState['judicialSentences']>;
-  if (rawSentences.length <= 400) {
-    judicialSentences = rawSentences.map((js) => ({ ...js }));
-  } else {
-    const sortedSentences = [...rawSentences].sort((a, b) => (a.year || 0) - (b.year || 0));
-    const cutCount = sortedSentences.length - 400;
-    for (let i = 0; i < cutCount; i++) {
-      const s = sortedSentences[i];
-      const y = s.year || world.currentYear || 1042;
-      const bucket = archivedJudicialStatsByYear[y] || { total: 0, executions: 0 };
-      bucket.total += 1;
-      if (s.sentence === 'Execution') bucket.executions += 1;
-      archivedJudicialStatsByYear[y] = bucket;
-    }
-    judicialSentences = sortedSentences.slice(cutCount).map((js) => ({ ...js }));
-  }
+  const judicialSentences: NonNullable<WorldState['judicialSentences']> = (world.judicialSentences || []).map(
+    (js) => ({ ...js })
+  );
 
   return {
     ...world,
@@ -150,7 +57,7 @@ export function cloneWorldState(world: WorldState): WorldState {
     realms: world.realms.map((r) => ({
       ...r,
       countyIds: [...(r.countyIds || [])],
-      heraldry: cloneCoatOfArmsData(r.heraldry),
+      heraldry: r.heraldry ? cloneCoatOfArmsData(r.heraldry) : (undefined as any),
       coatOfArms: r.coatOfArms ? cloneCoatOfArmsData(r.coatOfArms) : undefined,
       alliedRealmIds: r.alliedRealmIds ? [...r.alliedRealmIds] : undefined,
       enemyRealmIds: r.enemyRealmIds ? [...r.enemyRealmIds] : undefined,
@@ -158,7 +65,7 @@ export function cloneWorldState(world: WorldState): WorldState {
       embargoedRealmIds: r.embargoedRealmIds ? [...r.embargoedRealmIds] : undefined,
       councilTasks: r.councilTasks ? { ...r.councilTasks } : undefined,
       councilLog: r.councilLog
-        ? (r.councilLog.length > 120 ? r.councilLog.slice(-120) : r.councilLog).map((entry) => ({ ...entry }))
+        ? r.councilLog.map((entry) => ({ ...entry }))
         : undefined,
       diplomaticRelations: r.diplomaticRelations ? { ...r.diplomaticRelations } : undefined,
       truceUntilYearByRealm: r.truceUntilYearByRealm ? { ...r.truceUntilYearByRealm } : undefined,
@@ -212,26 +119,6 @@ export function cloneWorldState(world: WorldState): WorldState {
         : undefined,
     })),
     characters: world.characters.map((ch) => {
-      if (ch.isAlive === false) {
-        // One-time compaction for deceased characters from older saves/alternate death paths
-        const hasStaleRuntime =
-          Boolean(ch.activeThoughts?.length) ||
-          Boolean(ch.hooksHeld?.length) ||
-          Boolean(ch.hooksOnMe?.length) ||
-          Boolean(ch.knownSecrets?.length) ||
-          Boolean(ch.activeScheme) ||
-          (ch.opinions && hasAnyOwnKey(ch.opinions));
-        if (!hasStaleRuntime) return ch;
-        return {
-          ...ch,
-          opinions: {},
-          activeThoughts: undefined,
-          hooksHeld: [],
-          hooksOnMe: [],
-          knownSecrets: [],
-          activeScheme: undefined,
-        };
-      }
       return {
             ...ch,
             personalityTraits: ch.personalityTraits?.length ? [...ch.personalityTraits] : [],
@@ -383,7 +270,7 @@ export function cloneWorldState(world: WorldState): WorldState {
         }))
       : [],
     recentBattles: world.recentBattles
-      ? (world.recentBattles.length > 60 ? world.recentBattles.slice(-60) : world.recentBattles).map((rb) => ({ ...rb }))
+      ? world.recentBattles.map((rb) => ({ ...rb }))
       : [],
     provinces: world.provinces
       ? world.provinces.map((p) => ({
@@ -435,7 +322,7 @@ export function cloneWorldState(world: WorldState): WorldState {
         }))
       : [],
     legislativeHistory: world.legislativeHistory?.length
-      ? world.legislativeHistory.slice(0, 120).map((b) => ({
+      ? world.legislativeHistory.map((b) => ({
           ...b,
           persuadedIds: [...b.persuadedIds],
           votes: b.votes.map((v) => ({ ...v })),
@@ -596,11 +483,7 @@ export function cloneWorldState(world: WorldState): WorldState {
                 Object.entries(world.techState.leakedSecretsByTech).map(([k, v]) => [k, [...v]])
               )
             : undefined,
-          discoveryLog: (
-            world.techState.discoveryLog && world.techState.discoveryLog.length > 100
-              ? world.techState.discoveryLog.slice(-100)
-              : world.techState.discoveryLog || []
-          ).map((d) => ({ ...d })),
+          discoveryLog: (world.techState.discoveryLog || []).map((d) => ({ ...d })),
         }
       : undefined,
     mesh,

@@ -19,6 +19,9 @@ import {
 import { cloneWorldState } from '../utils/cloneWorldState';
 import { buildWorldIndex } from '../utils/worldIndex';
 import { stepAIAutonomy } from './aiAutonomyEngine';
+import { stepAiDeliberationMonthly } from './ai/deliberationPlanner';
+import { CarryingCapacityEngine } from './carryingCapacityEngine';
+import { stepDelegatedCouncilPortfolios } from './control/delegationRunner';
 import {
   runAnnualCouncilAndAttributeEffects,
   runAnnualChildhoodGrowth,
@@ -44,6 +47,8 @@ import { getActiveOptionalPlugins } from './optionalModules/pluginHost';
 import { formatHouseDisplayName } from './namingEngine';
 import { getPrestigeRank } from './characterStandingEngine';
 import { stepEraModulator } from './eraModulatorEngine';
+import { appendToLedger, syncLedgerFromHistory } from './canonicalLedgerEngine';
+import { resolvePlayerCommandQueue, type CommandEnvelope } from './control/commandBus';
 
 function runAnnualWorldEvents(
   newState: WorldState,
@@ -1144,6 +1149,15 @@ function mergeAndPruneHistory(
   world?: WorldState
 ): HistoricalEvent[] {
   const combined = [...newEvents, ...(existingHistory || [])];
+  // T2 Archive-don't-prune: persist every event into append-only canonicalLedger BEFORE windowing world.history
+  if (world) {
+    world.history = combined;
+    try {
+      syncLedgerFromHistory(world);
+    } catch (err) {
+      console.error('Non-fatal canonicalLedger archive sync error:', err);
+    }
+  }
   return pruneHistoryWithLandmarks(combined, maxLen, world);
 }
 
@@ -1153,20 +1167,55 @@ function recordSimulationWarning(state: WorldState, message: string): void {
     next.push(message);
   }
   state.lastSimulationWarnings = next.slice(-20);
+  // T3 Fail-loud ledger scar so drift accounting & QA soaks always observe skipped steps
+  try {
+    appendToLedger(state, {
+      id: `hist_scar_${state.currentYear || 1042}_${state.month || 1}_${next.length}`,
+      year: state.currentYear || 1042,
+      month: state.month || 1,
+      category: 'Great Cataclysm',
+      title: `Temporal Scar: ${state.currentYear || 1042} AC (M${state.month || 1})`,
+      description: message,
+      sourceSystem: 'simulation_guard',
+      severity: 'major',
+      tags: ['temporal_scar', 'simulation_warning'],
+      mirrorToHistory: false,
+      evaluateCausation: false,
+    });
+  } catch {
+    // Preserve warning even if ledger append itself threw
+  }
 }
 
-export function advanceTimelineMonths(currentState: WorldState, monthsToAdvance: number): WorldState {
-  const newState: WorldState = ensureV17WorldInitialized(cloneWorldState(currentState));
+export function advanceTimelineMonths(
+  currentState: WorldState,
+  monthsToAdvance: number,
+  options?: { commandQueue?: CommandEnvelope[]; mutateInPlace?: boolean }
+): WorldState {
+  const newState: WorldState = ensureV17WorldInitialized(
+    options?.mutateInPlace ? currentState : cloneWorldState(currentState)
+  );
   const prng = new PRNG(`${newState.settings.seed}_m_${newState.currentYear}_${newState.month || 1}`);
   const newEvents: HistoricalEvent[] = [];
   let preRulers = new Map((newState.realms || []).map((r) => [r.id, r.rulerId]));
+  let pendingQueue = options?.commandQueue ? [...options.commandQueue] : undefined;
 
-  const safeMonths = Math.max(1, Math.min(24, Math.round(monthsToAdvance || 1)));
+  const safeMonths = Math.max(1, Math.min(600, Math.round(monthsToAdvance || 1)));
   newState.month = newState.month || 1;
   let consecutiveMonthErrors = 0;
   for (let i = 0; i < safeMonths; i++) {
     try {
       const prevMonth = ((newState.month || 1) - 1) % 12;
+      if (pendingQueue && pendingQueue.length > 0) {
+        const qRes = resolvePlayerCommandQueue(newState, pendingQueue);
+        pendingQueue = undefined;
+        if (qRes.lapsed.length > 0) {
+          recordSimulationWarning(
+            newState,
+            `Lapsed decree(s) in M${newState.month}/${newState.currentYear} AC: ${qRes.lapsed.map((l) => `${l.verb} (${l.reason})`).join('; ')}`
+          );
+        }
+      }
       advanceV17GrandStrategyStep(newState, {
         skipCaravanProgress: false,
         skipInit: true,
@@ -1176,6 +1225,8 @@ export function advanceTimelineMonths(currentState: WorldState, monthsToAdvance:
         skipEconomySettlement: true,
       });
       stepAIAutonomy(newState, { monthsDelta: 1 });
+      stepAiDeliberationMonthly(newState);
+      CarryingCapacityEngine.stepPopulationMigrationConservation(newState);
       const activePlugins = getActiveOptionalPlugins(newState);
       if (activePlugins.length > 0) {
         for (const plugin of activePlugins) {
@@ -1194,6 +1245,7 @@ export function advanceTimelineMonths(currentState: WorldState, monthsToAdvance:
         }
       }
       if ((newState.month || 1) % 3 === 1) {
+        stepDelegatedCouncilPortfolios(newState);
         const justiceIdx = buildWorldIndex(newState);
         stepAutonomousJustice(newState, { idx: justiceIdx, onKillCharacter: killCharacter });
       }
@@ -1232,6 +1284,8 @@ export function advanceTimelineMonths(currentState: WorldState, monthsToAdvance:
     recalculateCharacterRelationships(newState, endIdx);
     recalculateAllGravitas(newState, endIdx);
   } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    recordSimulationWarning(newState, `Post-month cleanup M${newState.month}/${newState.currentYear} AC: ${errMsg}`);
     console.error('Non-fatal post-month cleanup error:', err);
   }
   if (newEvents.length > 0) {
@@ -1285,6 +1339,7 @@ export function advanceTimeline(
     try {
       const isLastYear = y === targetYear;
       runAnnualLifeAndPolitics(newState, y, prng, newEvents, isLastYear);
+      stepDelegatedCouncilPortfolios(newState);
       // Settle final period of the year AFTER annual events (Tournaments, Trade Fairs, Knightings)
       processDebtLeverageAndDefaults(newState, monthsPerStep);
     } catch (err) {
@@ -1303,6 +1358,8 @@ export function advanceTimeline(
     recalculateCharacterRelationships(newState, endIdx);
     recalculateAllGravitas(newState, endIdx);
   } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    recordSimulationWarning(newState, `Post-year cleanup ${targetYear} AC: ${errMsg}`);
     console.error('Non-fatal post-year cleanup error:', err);
   }
 

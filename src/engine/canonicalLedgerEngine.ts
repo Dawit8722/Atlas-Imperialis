@@ -16,6 +16,7 @@ import {
   recordCausalEdge,
 } from './causalGraphEngine';
 import { nextDeterministicId } from './proceduralDepthCore';
+import { freezeIdentitySnapshot } from './identitySnapshot';
 
 const SEVERITY_ORDER: Record<LedgerSeverity, number> = {
   minor: 0,
@@ -523,7 +524,10 @@ export function appendToLedger(
     sourceSystem,
     severity,
     ...(input.warRecord ? { warRecord: input.warRecord } : {}),
-    ...(input.meta ? { meta: freezeMeta(input.meta) } : {}),
+    meta: freezeMeta({
+      ...freezeIdentitySnapshot(world, input.realmId, input.primaryActorId),
+      ...(input.meta || {}),
+    }),
     immutable: true as const,
   });
 

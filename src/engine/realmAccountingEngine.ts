@@ -9,6 +9,7 @@ import type {
 } from '../types/world';
 import type { BankInstitution, BankLoan, RealmCurrency, BurgMarket } from '../types/economy';
 import { getRealmGDP } from './economyEngine';
+import { emitRealmFiscalSnapshot, type RealmFiscalSnapshot } from './fiscalSnapshotEngine';
 
 export interface StatementLineItem {
   id: string;
@@ -42,6 +43,7 @@ export interface RealmFinancialStatements {
   coinPurityPct: number;
   inflationPct: number;
   hasSettledHistory: boolean;
+  fiscalSnapshot?: RealmFiscalSnapshot;
 
   // Balance Sheet (Sovereign Crown)
   balanceSheetLines: StatementLineItem[];
@@ -200,7 +202,7 @@ function estimateBaselineReportForNewWorld(
     religiousPatronage +
     loanInterest;
 
-  return {
+  const baseReport: RealmBudgetReport = {
     domainTax,
     vassalTax,
     scutageAndAidsIncome: 0,
@@ -217,7 +219,20 @@ function estimateBaselineReportForNewWorld(
     buildingSubsidies: 0,
     loanInterest,
     netBalance: round1(grossIn - totalOut),
+    provenance: 'estimated',
   };
+  const estSnap = emitRealmFiscalSnapshot(realm, world, 'estimated', baseReport);
+  baseReport.netBalance = estSnap.netMonthlyCu / 100;
+  baseReport.fiscalSnapshotCu = {
+    openingCashCu: estSnap.openingCashCu,
+    totalRevenueCu: estSnap.totalRevenueCu,
+    totalExpenseCu: estSnap.totalExpenseCu,
+    totalTransferCu: estSnap.totalTransferCu,
+    netMonthlyCu: estSnap.netMonthlyCu,
+    closingCashCu: estSnap.closingCashCu,
+    provenance: estSnap.provenance,
+  };
+  return baseReport;
 }
 
 function classifyAccountCategory(account: string): TrialBalanceAccount['category'] {
@@ -1191,6 +1206,14 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
       ? 'Fiscal Surplus'
       : `${Math.max(0, Math.round((crownCash / Math.max(0.1, Math.abs(netIncome))) * 10) / 10)} mo`;
 
+  const hasSettledHistory = recordedJournal.length > 0 || periodHistory.length > 0;
+  const fiscalSnapshot = emitRealmFiscalSnapshot(
+    realm,
+    world,
+    hasSettledHistory && hasSettledReport ? 'computed' : 'estimated',
+    report
+  );
+
   return {
     realm,
     asOfYear: year,
@@ -1199,7 +1222,8 @@ export function computeRealmFinancialStatements(realmId: string, world: WorldSta
     currencyStandard: currency?.standard || 'Gold',
     coinPurityPct: Math.round(coinPurity * 100),
     inflationPct: round1(currency?.inflationRate ?? 0),
-    hasSettledHistory: recordedJournal.length > 0 || periodHistory.length > 0,
+    hasSettledHistory,
+    fiscalSnapshot,
 
     balanceSheetLines,
     currentAssetsTotal,

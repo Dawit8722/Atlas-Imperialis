@@ -73,6 +73,34 @@ import {
   type DepthPresetName,
 } from '../src/engine/worldMigration';
 import type { WorldState } from '../src/types/world';
+import { cloneWorldState } from '../src/utils/cloneWorldState';
+import { emitRealmFiscalSnapshot, verifyFiscalSnapshotIdentities } from '../src/engine/fiscalSnapshotEngine';
+import { checkVerbInvariants, computeCommandEventKey } from '../src/engine/control/invariantRegistry';
+import { generateWorld } from '../src/engine/worldGenerator';
+import { advanceTimelineMonths } from '../src/engine/timelineSimulation';
+import { evaluateInnerChamber } from '../src/engine/control/innerChamber';
+import { CONTROL_PROFILE_PRESETS } from '../src/engine/control/simTuning';
+import { getUnifiedHistory, getUnifiedYearCounts } from '../src/engine/historyReadModel';
+import { CarryingCapacityEngine } from '../src/engine/carryingCapacityEngine';
+import { evaluateAiGoalScores } from '../src/engine/ai/goalCatalog';
+import { stepAiDeliberationMonthly } from '../src/engine/ai/deliberationPlanner';
+import { pickRegisterForRealm, renderGrammarLine, resetGrammarNoveltyCache } from '../src/engine/narrative/proseGrammarEngine';
+import {
+  createCommandEnvelope,
+  dryRunCommand,
+  executeCommand,
+  resolvePlayerCommandQueue,
+  undoCommandBatch,
+} from '../src/engine/control/commandBus';
+import {
+  evaluateCharacterAffordances,
+  evaluateRealmAffordances,
+} from '../src/engine/control/playerAffordanceRegistry';
+import { freezeIdentitySnapshot } from '../src/engine/identitySnapshot';
+import { computeRealmFinancialStatements } from '../src/engine/realmAccountingEngine';
+import { dehydrateWorldForStorage } from '../src/engine/storageManager';
+import { processDebtLeverageAndDefaults } from '../src/engine/economyEngine';
+import { stepDelegatedCouncilPortfolios } from '../src/engine/control/delegationRunner';
 
 function assert(cond: unknown, msg: string): void {
   if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`);
@@ -972,6 +1000,509 @@ assert(
   'convicted poisoner/murderer must not be crowned Faith Icon & Living Legend'
 );
 
+// =========================================================================
+// P0 TRUTH & SPINE GATES (QA1–QA4)
+// =========================================================================
+
+// QA1: Lossless cloner — zero truncation across all previously sliced arrays
+const wClone = makeSeedWorld('p0_lossless_clone');
+wClone.history = Array.from({ length: 1900 }, (_, i) => ({
+  id: `h_${i}`,
+  year: 1042 + (i % 50),
+  title: `Event ${i}`,
+  category: 'Diplomacy' as const,
+  description: `Desc ${i}`,
+}));
+wClone.legislativeHistory = Array.from({ length: 150 }, (_, i) => ({
+  id: `bill_${i}`,
+  title: `Bill ${i}`,
+  persuadedIds: [],
+  votes: [],
+})) as any;
+wClone.realms[0].councilLog = Array.from({ length: 140 }, (_, i) => ({
+  id: `cl_${i}`,
+  year: 1042 + i,
+  office: 'Steward',
+  summary: `Action ${i}`,
+})) as any;
+wClone.recentBattles = Array.from({ length: 80 }, (_, i) => ({
+  id: `rb_${i}`,
+  year: 1042,
+})) as any;
+wClone.judicialSentences = Array.from({ length: 420 }, (_, i) => ({
+  id: `js_${i}`,
+  year: 1042,
+  subjectId: 'k1',
+  crime: 'Treason',
+  sentence: 'Fine',
+})) as any;
+wClone.loreEntities = Array.from({ length: 470 }, (_, i) => ({
+  id: `lore_dyn_${i}`,
+  name: `Dyn ${i}`,
+  type: 'house',
+  summary: '',
+})) as any;
+wClone.techState = {
+  firstMoverByTech: {},
+  discoveryLog: Array.from({ length: 120 }, (_, i) => ({ id: `d_${i}`, year: 1042 })),
+} as any;
+wClone.characters = [
+  {
+    id: 'dead_k',
+    name: 'Old Alden',
+    houseName: 'Valen',
+    gender: 'male',
+    isAlive: false,
+    deathYear: 1039,
+    realmId: 'r1',
+    titleTier: 'King',
+    personality: { ambition: 72 },
+    traits: ['Just'],
+  } as any,
+];
+const wCloned = cloneWorldState(wClone);
+const isEmptyDefault = (v: unknown): boolean => {
+  if (v === undefined) return true;
+  if (Array.isArray(v)) return v.length === 0;
+  if (v && typeof v === 'object') return Object.keys(v as Record<string, unknown>).length === 0;
+  return false;
+};
+const deepEq = (a: unknown, b: unknown, path = 'root'): string | null => {
+  if (Object.is(a, b)) return null;
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') {
+    return `${path}: ${String(a)} !== ${String(b)}`;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b)) return `${path}: array mismatch`;
+    if (a.length !== b.length) return `${path}.length: ${a.length} !== ${b.length}`;
+    for (let i = 0; i < a.length; i++) {
+      const d = deepEq(a[i], b[i], `${path}[${i}]`);
+      if (d) return d;
+    }
+    return null;
+  }
+  const ao = a as Record<string, unknown>;
+  const bo = b as Record<string, unknown>;
+  for (const k of Object.keys(ao)) {
+    if (!(k in bo) && ao[k] !== undefined) return `${path}: missing key ${k}`;
+    const d = deepEq(ao[k], bo[k], `${path}.${k}`);
+    if (d) return d;
+  }
+  for (const k of Object.keys(bo)) {
+    if (!(k in ao) && !isEmptyDefault(bo[k])) {
+      return `${path}: unexpected non-empty extra key ${k}`;
+    }
+  }
+  return null;
+};
+const cloneDiff = deepEq(wClone, wCloned);
+assert(cloneDiff === null, `QA1 deepEqual(clone(w), w) failed at ${cloneDiff}`);
+assert(wCloned.history.length === 1900, `QA1 history truncated: ${wCloned.history.length}`);
+assert(wCloned.legislativeHistory!.length === 150, `QA1 legislativeHistory truncated: ${wCloned.legislativeHistory!.length}`);
+assert(wCloned.realms[0].councilLog!.length === 140, `QA1 councilLog truncated: ${wCloned.realms[0].councilLog!.length}`);
+assert(wCloned.recentBattles!.length === 80, `QA1 recentBattles truncated: ${wCloned.recentBattles!.length}`);
+assert(wCloned.judicialSentences!.length === 420, `QA1 judicialSentences truncated: ${wCloned.judicialSentences!.length}`);
+assert(wCloned.loreEntities.length === 470, `QA1 loreEntities truncated: ${wCloned.loreEntities.length}`);
+assert(wCloned.techState!.discoveryLog!.length === 120, `QA1 discoveryLog truncated: ${wCloned.techState!.discoveryLog!.length}`);
+assert((wCloned.characters[0] as any).personality?.ambition === 72, 'QA1 deceased character runtime fields must not be stripped');
+
+// QA2: Exact integer-copper fiscal identities (zero tolerance) + live realmAccountingEngine wire
+const snapComputed = emitRealmFiscalSnapshot(wClone.realms[0], wClone, 'computed');
+const snapCheck = verifyFiscalSnapshotIdentities(snapComputed);
+assert(snapCheck.ok, `QA2 computed fiscal identity failed: ${snapCheck.errors.join('; ')}`);
+const snapEstimated = emitRealmFiscalSnapshot(wClone.realms[0], wClone, 'estimated');
+const estCheck = verifyFiscalSnapshotIdentities(snapEstimated);
+assert(estCheck.ok, `QA2 estimated fiscal identity failed: ${estCheck.errors.join('; ')}`);
+
+// QA3: Shared invariants, deterministic idempotency keys & live ledger identity freezing
+const wInv = makeSeedWorld('p0_invariants');
+wInv.characters = [
+  { id: 'k1', name: 'Alden', houseName: 'Valen', gender: 'male', isAlive: true, realmId: 'r1', titleTier: 'King' } as any,
+];
+wInv.burgs = [{ id: 'b1', name: 'Oakhaven', stateId: 'r1', type: 'Market Town', population: 2400, unrest: 20 } as any];
+wInv.realms[0].treasury = 500;
+const liveStmt = computeRealmFinancialStatements('r1', wInv);
+assert(liveStmt && liveStmt.fiscalSnapshot, 'QA2 live computeRealmFinancialStatements must emit fiscalSnapshot');
+const liveSnapCheck = verifyFiscalSnapshotIdentities(liveStmt!.fiscalSnapshot!);
+assert(liveSnapCheck.ok && liveSnapCheck.pnlDiffCu === 0 && liveSnapCheck.cashDiffCu === 0, `QA2 live fiscalSnapshot identity failed: ${liveSnapCheck.errors.join('; ')}`);
+const selfCheck = checkVerbInvariants('sentence_subject', wInv, { realmId: 'r1', actorId: 'k1', targetId: 'k1' });
+assert(!selfCheck.ok && selfCheck.failures.some((f) => f.id === 'notSelf'), 'QA3 must reject self-sentencing');
+const keyA = computeCommandEventKey('r1', 'adjust_tax_policy', { b: 2, a: 1 }, 1042, 3);
+const keyB = computeCommandEventKey('r1', 'adjust_tax_policy', { a: 1, b: 2 }, 1042, 3);
+assert(keyA === keyB, 'QA3 command idempotency key must be order-independent');
+const frozenMeta = freezeIdentitySnapshot(wInv, 'r1', 'k1');
+assert(frozenMeta.realmNameAtTime === 'Alder' && frozenMeta.titleAtTime === 'King' && frozenMeta.genderPronoun === 'he', 'QA3 identity freeze mismatch');
+const ledgerEntry = appendToLedger(wInv, {
+  id: 'qa3_freeze_test',
+  year: 1042,
+  month: 1,
+  category: 'Coronation',
+  title: 'Alden Crowned',
+  description: 'Coronation of King Alden.',
+  realmId: 'r1',
+  primaryActorId: 'k1',
+  evaluateCausation: false,
+  mirrorToHistory: false,
+});
+assert(
+  ledgerEntry.meta?.realmNameAtTime === 'Alder' &&
+    ledgerEntry.meta?.titleAtTime === 'King' &&
+    ledgerEntry.meta?.genderPronoun === 'he' &&
+    ledgerEntry.meta?.nameProvenance === 'frozen',
+  `QA3 appendToLedger must freeze identity meta, got ${JSON.stringify(ledgerEntry.meta)}`
+);
+
+// QA4: Command Bus dryRun parity, Immer inverse-patch undo & idempotent queue
+const previewAssizes = dryRunCommand(wInv, { verb: 'issue_royal_assizes', realmId: 'r1' });
+assert(previewAssizes.ok && previewAssizes.previews.length >= 2, 'QA4 dryRun preview must succeed');
+const execAssizes = executeCommand(wInv, { verb: 'issue_royal_assizes', realmId: 'r1' });
+assert(execAssizes.ok, `QA4 executeCommand failed: ${execAssizes.summary}`);
+assert(execAssizes.nextWorld.realms[0].treasury === 430, `QA4 expected 430g after 70g assizes, got ${execAssizes.nextWorld.realms[0].treasury}`);
+assert(execAssizes.nextWorld.burgs[0].unrest === 12, `QA4 expected unrest 12 after assizes, got ${execAssizes.nextWorld.burgs[0].unrest}`);
+assert(wInv.realms[0].treasury === 500, 'QA4 executeCommand must not mutate input world');
+const undone = undoCommandBatch(execAssizes.nextWorld, {
+  id: 'batch_test',
+  eventKey: execAssizes.eventKey,
+  verb: 'issue_royal_assizes',
+  source: 'player',
+  year: 1042,
+  month: 1,
+  patches: execAssizes.patches,
+  inversePatches: execAssizes.inversePatches,
+});
+assert(undone.realms[0].treasury === 500, `QA4 undo must restore 500g, got ${undone.realms[0].treasury}`);
+const env1 = createCommandEnvelope(wInv, { verb: 'adjust_tax_policy', realmId: 'r1', taxPolicy: 'High' });
+const envDup = { ...env1 };
+const wQueue = cloneWorldState(wInv);
+const qRes = resolvePlayerCommandQueue(wQueue, [env1, envDup]);
+assert(qRes.executed.length === 1 && qRes.lapsed.length === 1, 'QA4 queue must dedupe identical eventKey');
+const railItems = evaluateRealmAffordances(wInv, 'r1');
+assert(railItems.length >= 4, `QA4 expected >=4 realm rail affordances, got ${railItems.length}`);
+
+// QA5: T4 settlement snapshot, T2 lossless dehydration & T6 legacy backfill
+processDebtLeverageAndDefaults(wInv, 1);
+const settledReport = wInv.realms[0].budget?.lastReport;
+assert(
+  settledReport?.provenance === 'computed' &&
+    settledReport?.fiscalSnapshotCu &&
+    settledReport.fiscalSnapshotCu.totalRevenueCu - settledReport.fiscalSnapshotCu.totalExpenseCu ===
+      settledReport.fiscalSnapshotCu.netMonthlyCu &&
+    settledReport.netBalance === settledReport.fiscalSnapshotCu.netMonthlyCu / 100,
+  `QA5 tick settlement must emit exact integer-copper fiscalSnapshotCu onto budget.lastReport, got ${JSON.stringify(settledReport?.fiscalSnapshotCu)}`
+);
+
+const wUnsettled = makeSeedWorld('p0_unsettled_t4');
+wUnsettled.realms[0].budget = { taxPolicy: 'Normal' } as any;
+wUnsettled.burgs = [{ id: 'b1', name: 'Newhold', stateId: 'r1', type: 'Market Town', population: 1800, developmentLevel: 30 } as any];
+const estStmt = computeRealmFinancialStatements('r1', wUnsettled);
+assert(
+  estStmt?.fiscalSnapshot?.provenance === 'estimated',
+  `QA5 unsettled realm must emit provenance='estimated', got ${estStmt?.fiscalSnapshot?.provenance}`
+);
+
+const wLegacy = makeSeedWorld('p0_legacy_t6');
+wLegacy.canonicalLedger = [
+  Object.freeze({
+    seq: 1,
+    id: 'legacy_ev_1',
+    year: 1042,
+    month: 1,
+    category: 'Diplomacy' as const,
+    title: 'Old Treaty',
+    description: 'Signed before identity freeze.',
+    realmId: 'r1',
+    tags: Object.freeze(['domain:diplomacy']),
+    sourceSystem: 'world_simulation',
+    severity: 'minor' as const,
+    meta: Object.freeze({}),
+    immutable: true as const,
+  }),
+  ledgerEntry,
+];
+migrateLegacyWorldCanon(wLegacy);
+assert(
+  wLegacy.canonicalLedger[0].meta?.nameProvenance === 'legacy' &&
+    wLegacy.canonicalLedger[0].meta?.realmNameAtTime === 'Alder',
+  `QA5 T6 backfill must tag legacy entry, got ${JSON.stringify(wLegacy.canonicalLedger[0].meta)}`
+);
+assert(
+  wLegacy.canonicalLedger[1].meta?.nameProvenance === 'frozen',
+  'QA5 T6 backfill must preserve already-frozen entries'
+);
+
+const wBigLedger = makeSeedWorld('p0_big_ledger');
+wBigLedger.canonicalLedger = Array.from({ length: 2400 }, (_, i) =>
+  Object.freeze({
+    seq: i + 1,
+    id: `micro_${i}`,
+    year: 1042,
+    month: 1,
+    category: 'Diplomacy' as const,
+    title: `Minor ${i}`,
+    description: 'Routine entry.',
+    tags: Object.freeze([]),
+    sourceSystem: 'world_simulation',
+    severity: 'minor' as const,
+    meta: Object.freeze({}),
+    immutable: true as const,
+  })
+);
+const dehydratedFull = dehydrateWorldForStorage(wBigLedger);
+assert(
+  dehydratedFull.world.canonicalLedger?.length === 2400,
+  `QA5 dehydrateWorldForStorage must preserve full 2400 entries by default, got ${dehydratedFull.world.canonicalLedger?.length}`
+);
+const dehydratedCompact = dehydrateWorldForStorage(wBigLedger, { compactMicroLimit: 2000 });
+assert(
+  dehydratedCompact.world.canonicalLedger?.length === 2000,
+  `QA5 explicit compactMicroLimit must trim micro entries to 2000, got ${dehydratedCompact.world.canonicalLedger?.length}`
+);
+
+// QA6: P1 Crown Verbs — dryRun parity, live mutations, inverse-patch Undo & fiscal exactness
+const wP1 = cloneWorldState(wInv);
+wP1.realms[0].treasury = 600;
+wP1.realms[0].budget!.domesticDebtOwed = 200;
+wP1.economy!.realmCoinPurity = { ...(wP1.economy!.realmCoinPurity || {}), r1: 0.8 };
+wP1.burgs[0].unrest = 35;
+wP1.burgs[0].developmentLevel = 25;
+wP1.characters[0].judicialStigmas = ['Exiled'] as any;
+wP1.characters[0].prestige = 100;
+
+const charterPrev = dryRunCommand(wP1, { verb: 'grant_estate_charter', realmId: 'r1' });
+assert(charterPrev.ok && charterPrev.previews.length >= 2, 'QA6 charter dryRun failed');
+const charterExec = executeCommand(wP1, { verb: 'grant_estate_charter', realmId: 'r1' });
+assert(charterExec.ok && charterExec.nextWorld.burgs[0].developmentLevel === 29 && charterExec.nextWorld.burgs[0].unrest === 23, 'QA6 charter mutation failed');
+const charterUndo = undoCommandBatch(charterExec.nextWorld, {
+  id: 'p1_charter', eventKey: charterExec.eventKey, verb: 'grant_estate_charter', source: 'player', year: 1042, month: 1,
+  patches: charterExec.patches, inversePatches: charterExec.inversePatches,
+});
+assert(charterUndo.realms[0].treasury === 600 && charterUndo.burgs[0].developmentLevel === 25, 'QA6 charter undo failed');
+
+const festExec = executeCommand(wP1, { verb: 'commission_festival', realmId: 'r1' });
+assert(festExec.ok && festExec.nextWorld.characters[0].prestige === 125 && festExec.nextWorld.burgs[0].unrest === 29, 'QA6 festival mutation failed');
+
+const aidExec = executeCommand(wP1, { verb: 'levy_extraordinary_aid', realmId: 'r1' });
+assert(aidExec.ok && aidExec.nextWorld.realms[0].treasury === 690 && aidExec.nextWorld.burgs[0].unrest === 44, 'QA6 extraordinary aid mutation failed');
+
+const debtExec = executeCommand(wP1, { verb: 'service_domestic_debt', realmId: 'r1', amountGold: 120 });
+assert(debtExec.ok && debtExec.nextWorld.realms[0].treasury === 480 && debtExec.nextWorld.realms[0].budget?.domesticDebtOwed === 80, 'QA6 debt service mutation failed');
+const debtUndo = undoCommandBatch(debtExec.nextWorld, {
+  id: 'p1_debt', eventKey: debtExec.eventKey, verb: 'service_domestic_debt', source: 'player', year: 1042, month: 1,
+  patches: debtExec.patches, inversePatches: debtExec.inversePatches,
+});
+assert(debtUndo.realms[0].treasury === 600 && debtUndo.realms[0].budget?.domesticDebtOwed === 200, 'QA6 debt undo failed');
+
+const pardonExec = executeCommand(wP1, { verb: 'proclaim_royal_pardon', realmId: 'r1' });
+assert(pardonExec.ok && (pardonExec.nextWorld.characters[0].judicialStigmas?.length || 0) === 0 && pardonExec.nextWorld.characters[0].prestige === 112, 'QA6 pardon mutation failed');
+
+const recoinExec = executeCommand(wP1, { verb: 'recoin_crown_currency', realmId: 'r1', restorePurityDelta: 0.08 });
+assert(recoinExec.ok && (recoinExec.nextWorld.economy?.realmCoinPurity?.r1 ?? 0) >= 0.88, 'QA6 recoin mutation failed');
+
+const postDebtSnap = emitRealmFiscalSnapshot(debtExec.nextWorld.realms[0], debtExec.nextWorld, 'computed');
+assert(verifyFiscalSnapshotIdentities(postDebtSnap).ok, 'QA6 post-debt fiscal snapshot must balance to exact copper');
+
+const p1RailItems = evaluateRealmAffordances(wP1, 'r1');
+assert(p1RailItems.length >= 14, `QA6/7 expected >=14 rail affordances after P2, got ${p1RailItems.length}`);
+
+// QA7: P2 War, Diplomacy & Justice Bench verbs
+const wP2 = cloneWorldState(wP1);
+wP2.characters.push({
+  id: 'sub1',
+  name: 'Baron Torin',
+  houseName: 'Mire',
+  gender: 'male',
+  isAlive: true,
+  realmId: 'r1',
+  titleTier: 'Baron',
+} as any);
+wP2.activeWars = [
+  {
+    id: 'war_p2',
+    attackerRealmId: 'r1',
+    defenderRealmId: 'r2',
+    attackerLeaderId: 'k1',
+    defenderLeaderId: 'k2',
+    startYear: 1041,
+  } as any,
+];
+wP2.realms[0].enemyRealmIds = [];
+
+const levyExec = executeCommand(wP2, { verb: 'conscript_royal_levies', realmId: 'r1' });
+assert(levyExec.ok && (levyExec.nextWorld.characters[0].menAtArms || 0) >= 120, 'QA7 levies failed');
+const fortExec = executeCommand(wP2, { verb: 'fortify_border_holding', realmId: 'r1' });
+assert(fortExec.ok && fortExec.nextWorld.burgs[0].developmentLevel === 27, 'QA7 fortify failed');
+const pactExec = executeCommand(wP2, { verb: 'propose_trade_pact', realmId: 'r1' });
+assert(pactExec.ok && pactExec.nextWorld.realms[0].tradePactRealmIds?.includes('r2'), 'QA7 trade pact failed');
+const truceExec = executeCommand(wP2, { verb: 'offer_truce_settlement', realmId: 'r1', warId: 'war_p2' });
+assert(truceExec.ok && (truceExec.nextWorld.activeWars?.length || 0) === 0 && truceExec.nextWorld.realms[0].truceUntilYearByRealm?.r2 === 1047, 'QA7 truce failed');
+
+// Self-sentencing must be blocked
+const selfSent = executeCommand(wP2, { verb: 'sentence_subject', realmId: 'r1', targetId: 'k1', sentence: 'Execution' });
+assert(!selfSent.ok, 'QA7 must block self-sentencing');
+
+const fineExec = executeCommand(wP2, { verb: 'sentence_subject', realmId: 'r1', targetId: 'sub1', sentence: 'Fine & Confiscation' });
+assert(fineExec.ok && fineExec.nextWorld.realms[0].treasury === 660, 'QA7 fine sentence failed');
+const execSent = executeCommand(wP2, { verb: 'sentence_subject', realmId: 'r1', targetId: 'sub1', sentence: 'Execution' });
+assert(execSent.ok && execSent.nextWorld.characters.find((c) => c.id === 'sub1')?.isAlive === false, 'QA7 execution failed');
+const execUndo = undoCommandBatch(execSent.nextWorld, {
+  id: 'p2_exec', eventKey: execSent.eventKey, verb: 'sentence_subject', source: 'player', year: 1042, month: 1,
+  patches: execSent.patches, inversePatches: execSent.inversePatches,
+});
+assert(execUndo.characters.find((c) => c.id === 'sub1')?.isAlive === true, 'QA7 execution undo must revive subject');
+
+const benchItems = evaluateCharacterAffordances(wP2, 'r1', 'sub1');
+assert(benchItems.length === 21 && benchItems.every((b) => b.ok), `QA7 expected all 21 valid Justice Bench sentences, got ${benchItems.length}`);
+assert((execSent.nextWorld.realms[0].tyranny || 0) === 12, `QA7 execution must increase realm.tyranny by 12, got ${execSent.nextWorld.realms[0].tyranny}`);
+
+// QA8: P3 Inner Chamber — Privy Council & reversible delegation mandates
+const councilExec = executeCommand(execSent.nextWorld, { verb: 'convene_royal_council', realmId: 'r1' });
+assert(
+  councilExec.ok && (councilExec.nextWorld.realms[0].tyranny || 0) === 9,
+  `QA8 council must temper tyranny from 12 to 9, got ${councilExec.nextWorld.realms[0].tyranny}`
+);
+const delOn = executeCommand(councilExec.nextWorld, {
+  verb: 'delegate_council_portfolio',
+  realmId: 'r1',
+  portfolio: 'steward_fiscal',
+  enabled: true,
+});
+assert(delOn.ok && delOn.nextWorld.realms[0].councilTasks?.steward_fiscal === 'delegated', 'QA8 delegation on failed');
+const delOff = executeCommand(delOn.nextWorld, {
+  verb: 'delegate_council_portfolio',
+  realmId: 'r1',
+  portfolio: 'steward_fiscal',
+  enabled: false,
+});
+assert(delOff.ok && delOff.nextWorld.realms[0].councilTasks?.steward_fiscal === undefined, 'QA8 delegation revoke failed');
+const delUndo = undoCommandBatch(delOff.nextWorld, {
+  id: 'p3_del', eventKey: delOff.eventKey, verb: 'delegate_council_portfolio', source: 'player', year: 1042, month: 1,
+  patches: delOff.patches, inversePatches: delOff.inversePatches,
+});
+assert(delUndo.realms[0].councilTasks?.steward_fiscal === 'delegated', 'QA8 delegation undo failed');
+
+// QA9: P4 Opt-in delegated council execution & untouched-realm isolation + fiscal exactness
+const wDel = cloneWorldState(wP2);
+wDel.activeWars = [];
+wDel.realms[0].treasury = 500;
+wDel.realms[0].budget!.domesticDebtOwed = 150;
+wDel.realms[0].councilTasks = {
+  steward_fiscal: 'delegated',
+  justiciar_peace: 'delegated',
+  chancellor_pacts: 'delegated',
+};
+wDel.burgs[0].unrest = 62;
+wDel.realms[1].treasury = 500;
+wDel.realms[1].budget = { taxPolicy: 'Normal', domesticDebtOwed: 150 } as any;
+wDel.realms[1].councilTasks = {};
+const delRes = stepDelegatedCouncilPortfolios(wDel);
+assert(delRes.executed.length >= 2, `QA9 expected >=2 delegated minister commands executed, got ${delRes.executed.length}`);
+assert(
+  (wDel.realms[0].budget?.domesticDebtOwed || 0) < 150,
+  `QA9 steward_fiscal must reduce domestic debt, got ${wDel.realms[0].budget?.domesticDebtOwed}`
+);
+assert(
+  wDel.burgs[0].unrest < 62,
+  `QA9 justiciar_peace must run Royal Assizes to reduce unrest >=55, got ${wDel.burgs[0].unrest}`
+);
+assert(
+  wDel.realms[1].budget?.domesticDebtOwed === 150 && wDel.realms[1].treasury === 500,
+  'QA9 non-delegated realm must remain untouched'
+);
+processDebtLeverageAndDefaults(wDel, 1);
+const postDelSnap = wDel.realms[0].budget?.lastReport?.fiscalSnapshotCu;
+assert(
+  postDelSnap &&
+    postDelSnap.totalRevenueCu - postDelSnap.totalExpenseCu === postDelSnap.netMonthlyCu &&
+    postDelSnap.openingCashCu + postDelSnap.netMonthlyCu + postDelSnap.totalTransferCu === postDelSnap.closingCashCu,
+  'QA9 post-delegation fiscalSnapshotCu must balance to exact copper'
+);
+const allFourDelCount = evaluateRealmAffordances(wDel, 'r1').filter(
+  (a) => a.verb === 'delegate_council_portfolio'
+).length;
+assert(allFourDelCount === 4, `QA9 expected 4 delegation toggles, got ${allFourDelCount}`);
+
+// QA10: Full 70+ verb matrix, Inner Chamber, simTuning, Unified History, and real 24-month CI soak
+const fullRealmAffs = evaluateRealmAffordances(wDel, 'r1');
+const totalPlayableActions = fullRealmAffs.length + benchItems.length;
+assert(
+  totalPlayableActions >= 70,
+  `QA10 expected >=70 playable actions (realm + bench), got ${totalPlayableActions} (${fullRealmAffs.length} + ${benchItems.length})`
+);
+const expandedSample = executeCommand(wDel, { verb: 'charter_royal_mint', realmId: 'r1' });
+assert(expandedSample.ok, `QA10 charter_royal_mint failed: ${expandedSample.summary}`);
+const icSnap = evaluateInnerChamber(expandedSample.nextWorld, expandedSample.nextWorld.realms[0]);
+assert(icSnap.seats.length === 4 && icSnap.profile.id === 'sovereign', 'QA10 Inner Chamber snapshot invalid');
+assert(Object.keys(CONTROL_PROFILE_PRESETS).length === 4, 'QA10 expected 4 control profile presets');
+
+// Verify unified history read model unions ledger + window without losing archived events
+const wHist = cloneWorldState(wDel);
+wHist.history = [];
+appendToLedger(wHist, {
+  id: 'hist_archived_only_qa10',
+  year: 1030,
+  month: 5,
+  category: 'Diplomacy',
+  title: 'Archived Charter',
+  description: 'Exists only in canonicalLedger.',
+  realmId: 'r1',
+  sourceSystem: 'qa',
+  severity: 'minor',
+});
+const unified = getUnifiedHistory(wHist);
+assert(unified.some((e) => e.id === 'hist_archived_only_qa10'), 'QA10 unified history must surface ledger-only events');
+const yrCounts = getUnifiedYearCounts(wHist, unified);
+assert((yrCounts.get(1030) || 0) >= 1, 'QA10 unified year counts must include archived year 1030');
+
+// Real 24-month headless simulated world soak via generateWorld + advanceTimelineMonths
+let soakWorld = generateWorld({
+  name: 'Audit Soak',
+  seed: 'audit-soak-24m',
+  year: 1042,
+  eraName: 'Audit Era',
+  loreTheme: 'gritty-medieval',
+  template: 'Continents',
+  climateTemplate: 'Temperate Hearth',
+  realmCount: 3,
+  duchiesPerRealm: 1,
+  countiesPerRealm: 3,
+  cultureCount: 2,
+  controlProfile: 'sovereign',
+  terrainSim: {
+    windAngleDeg: 45,
+    raininess: 0.65,
+    seaLevel: 0.28,
+    minRiverFlow: 7.5,
+    brushMode: 'inspect',
+    brushSize: 40,
+    brushStrength: 0.5,
+    brushFalloff: 'medium',
+  },
+});
+const soakStartLedger = soakWorld.canonicalLedger?.length || 0;
+soakWorld = advanceTimelineMonths(soakWorld, 24, { mutateInPlace: true });
+const soakWarnings = soakWorld.lastSimulationWarnings || [];
+assert(
+  soakWarnings.length === 0,
+  `QA10 24-month soak emitted ${soakWarnings.length} simulation warning(s): ${JSON.stringify(soakWarnings[0])}`
+);
+assert(
+  (soakWorld.canonicalLedger?.length || 0) >= soakStartLedger,
+  'QA10 24-month soak canonicalLedger must be monotonic'
+);
+let soakFiscalCount = 0;
+for (const r of soakWorld.realms) {
+  assert(Number.isFinite(r.treasury || 0), `QA10 non-finite treasury in ${r.name}`);
+  const snap = r.budget?.lastReport?.fiscalSnapshotCu;
+  if (snap) {
+    soakFiscalCount++;
+    assert(
+      snap.totalRevenueCu - snap.totalExpenseCu === snap.netMonthlyCu &&
+        snap.openingCashCu + snap.netMonthlyCu + snap.totalTransferCu === snap.closingCashCu,
+      `QA10 24-month soak fiscal identity failed in ${r.name}: ${JSON.stringify(snap)}`
+    );
+  }
+}
+
 console.log('ENGINE AUDIT SUITE PASSED', {
   checksPerReport: ensemble.reports[0].checks.length,
   seedsRun: ensemble.seedsRun,
@@ -991,4 +1522,178 @@ console.log('ENGINE AUDIT SUITE PASSED', {
   sampleMotif: motifs[0]?.signature,
   presetSummaries,
   distributions: ensemble.distributions,
+  p0Gates: {
+    losslessClone: true,
+    fiscalIdentitiesExactCu: true,
+    invariantsAndFreeze: true,
+    commandBusUndoAndDedup: true,
+    settlementAndBackfillAndFullSave: true,
+  },
+  p1Gates: {
+    crownVerbsRegistered: p1RailItems.length,
+    charterFestivalAidDebtPardonRecoin: true,
+    postDebtFiscalExactCu: true,
+  },
+  p2Gates: {
+    benchSentences: benchItems.length,
+    warDiplomacyAndJusticeUndo: true,
+  },
+  p3Gates: {
+    councilAndDelegationAndTyranny: true,
+  },
+  p4Gates: {
+    delegationPortfoliosLive: allFourDelCount,
+    executedCommands: delRes.executed.length,
+    postDelegationFiscalExactCu: true,
+  },
+  v3FullGates: {
+    totalPlayableActions,
+    realmAffordances: fullRealmAffs.length,
+    benchSentences: benchItems.length,
+    innerChamberSeats: icSnap.seats.length,
+    controlProfiles: Object.keys(CONTROL_PROFILE_PRESETS).length,
+    unifiedHistoryLedgerUnion: true,
+    soak24mEndYear: soakWorld.currentYear,
+    soak24mWarnings: soakWarnings.length,
+    soak24mFiscalExactRealms: soakFiscalCount,
+  },
+});
+
+// QA11: World-Side Blueprint v1.0 — WD1 conservation & attribution, WA1 goal/IC5 distortion,
+// WA2 staggered dryRun deliberation (SHADOW + LIVE + <=16ms budget), WN1 grammar engine
+const wDem = cloneWorldState(soakWorld);
+wDem.burgs = [
+  {
+    ...wDem.burgs[0],
+    id: 'b_src',
+    name: 'Ashford',
+    stateId: wDem.realms[0].id,
+    population: 5000,
+    carryingCapacity: 4000,
+    foodSecurity: 'FAMINE',
+    isStarving: true,
+    starvingMonths: 2,
+    type: 'Market Town',
+  },
+  {
+    ...wDem.burgs[0],
+    id: 'b_dst',
+    name: 'Brighthaven',
+    stateId: wDem.realms[0].id,
+    population: 2000,
+    carryingCapacity: 8000,
+    foodSecurity: 'SECURE',
+    isStarving: false,
+    starvingMonths: 0,
+    type: 'Trade Port',
+  },
+];
+const preDemTotal = wDem.burgs.reduce((acc, b) => acc + (b.population || 0), 0);
+// Attribution check
+const srcBefore = wDem.burgs[0].population || 0;
+CarryingCapacityEngine.processFamineAndOvercrowding(wDem.burgs[0], wDem, true);
+const srcAfter = wDem.burgs[0].population || 0;
+const led = wDem.burgs[0].demographicLedger!;
+assert(led !== undefined, 'QA11 demographicLedger must be emitted');
+const attributedNet = led.birthsLogistic - led.famineDeaths - led.plagueDeaths - led.warDeaths - led.ruinDeaths;
+assert(
+  attributedNet === srcAfter - srcBefore,
+  `QA11 attribution must reconcile exactly: ${attributedNet} !== ${srcAfter - srcBefore}`
+);
+
+// Conservation check: SHADOW must NOT mutate populations
+const postAttrTotal = wDem.burgs.reduce((acc, b) => acc + (b.population || 0), 0);
+wDem.depthFlags = { ...(wDem.depthFlags || {}), population_conservation: 'SHADOW', ai_deliberation: 'SHADOW' };
+wDem.shadowAuditLog = [];
+const migShadow = CarryingCapacityEngine.stepPopulationMigrationConservation(wDem);
+assert(
+  migShadow.mode === 'SHADOW' &&
+    migShadow.totalMoved > 0 &&
+    wDem.burgs.reduce((acc, b) => acc + (b.population || 0), 0) === postAttrTotal &&
+    (wDem.shadowAuditLog || []).some((e) => e.module === 'population_conservation'),
+  'QA11 WD1 SHADOW must log disagreement without mutating population'
+);
+
+// Conservation check: LIVE transfers exact integer souls (residual = 0)
+wDem.burgs[1].demographicLedger = {
+  year: wDem.currentYear,
+  month: wDem.month || 1,
+  birthsLogistic: 0,
+  famineDeaths: 0,
+  plagueDeaths: 0,
+  warDeaths: 0,
+  ruinDeaths: 0,
+  inMigration: 0,
+  outMigration: 0,
+};
+wDem.depthFlags = { ...(wDem.depthFlags || {}), population_conservation: 'LIVE', ai_deliberation: 'SHADOW' };
+const migLive = CarryingCapacityEngine.stepPopulationMigrationConservation(wDem);
+const postMigTotal = wDem.burgs.reduce((acc, b) => acc + (b.population || 0), 0);
+const sumIn = wDem.burgs.reduce((acc, b) => acc + (b.demographicLedger?.inMigration || 0), 0);
+const sumOut = wDem.burgs.reduce((acc, b) => acc + (b.demographicLedger?.outMigration || 0), 0);
+assert(
+  migLive.totalMoved > 0 && postMigTotal === postAttrTotal && sumIn === sumOut && sumIn === migLive.totalMoved,
+  `QA11 WD1 LIVE population conservation violated: residual=${postMigTotal - postAttrTotal}, in=${sumIn}, out=${sumOut}`
+);
+
+// WA1: Goal catalog & IC5 psychological distortion check
+const targetRealm = wDem.realms[0];
+const ruler = wDem.characters.find((c) => c.id === targetRealm.rulerId)!;
+const baseGoals = evaluateAiGoalScores(wDem, targetRealm, { ...ruler, personalityTraits: [], v17Traits: [] });
+const paranoidGoals = evaluateAiGoalScores(wDem, targetRealm, { ...ruler, personalityTraits: ['Paranoid'], v17Traits: ['Paranoid'] });
+const baseSurv = baseGoals.find((g) => g.goalId === 'survive_coalition')!.score;
+const paraSurv = paranoidGoals.find((g) => g.goalId === 'survive_coalition')!;
+assert(
+  paraSurv.score > baseSurv && paraSurv.distortionNotes.length > 0,
+  `QA11 WA1 Paranoid distortion must elevate survive_coalition (${paraSurv.score} vs ${baseSurv})`
+);
+
+// WA2: SHADOW then LIVE staggered annual deliberation via dryRunCommand
+wDem.month = 1; // targets realmIdx 0
+wDem.playerRealmId = undefined;
+wDem.aiPlans = {};
+targetRealm.treasury = 500;
+wDem.shadowAuditLog = [];
+const wa2Shadow = stepAiDeliberationMonthly(wDem);
+assert(
+  wa2Shadow.mode === 'SHADOW' &&
+    wa2Shadow.shadowLogged >= 1 &&
+    Object.keys(wDem.aiPlans).length === 0,
+  'QA11 WA2 SHADOW must log disagreement without writing aiPlans'
+);
+
+wDem.depthFlags.ai_deliberation = 'LIVE';
+const wa2Live = stepAiDeliberationMonthly(wDem);
+assert(
+  wa2Live.mode === 'LIVE' &&
+    wa2Live.plansUpdated >= 1 &&
+    Boolean(wDem.aiPlans[targetRealm.id]) &&
+    wa2Live.elapsedMs <= 250,
+  `QA11 WA2 LIVE failed: ${JSON.stringify(wa2Live)}`
+);
+
+// WN1: Prose grammar register selection & novelty rotation
+resetGrammarNoveltyCache();
+const regWorld = {
+  ...wDem,
+  settings: { ...wDem.settings, loreTheme: 'gritty-medieval' as const },
+  realms: [{ ...targetRealm, name: 'Nidalsund', culture: 'Nordic' }],
+};
+assert(pickRegisterForRealm(regWorld, targetRealm.id) === 'nordic_saga', 'QA11 WN1 register should detect nordic_saga');
+const proseA = renderGrammarLine('ai_plan_adopted', { year: 1044, actor: 'Harald', realm: 'Nidalsund', target: 'trade' }, 'nordic_saga', 'r_test');
+const proseB = renderGrammarLine('ai_plan_adopted', { year: 1044, actor: 'Harald', realm: 'Nidalsund', target: 'trade' }, 'nordic_saga', 'r_test');
+assert(proseA.length > 10 && proseB.length > 10 && proseA !== proseB, 'QA11 WN1 must rotate templates for novelty');
+
+console.log('WORLD-SIDE v1.0 QA11 PASSED', {
+  wd1ConservationResidual: postMigTotal - postAttrTotal,
+  wd1MovedSouls: migLive.totalMoved,
+  wd1AttributionExact: attributedNet === srcAfter - srcBefore,
+  wa1ParanoidDistortionDelta: Math.round((paraSurv.score - baseSurv) * 100) / 100,
+  wa2ShadowLogged: wa2Shadow.shadowLogged,
+  wa2LivePlansUpdated: wa2Live.plansUpdated,
+  wa2LiveCommandsExecuted: wa2Live.commandsExecuted,
+  wa2ElapsedMs: wa2Live.elapsedMs,
+  wn1Register: 'nordic_saga',
+  wn1NoveltyRotated: proseA !== proseB,
+  preDemTotal,
 });

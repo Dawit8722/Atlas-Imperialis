@@ -16,6 +16,7 @@ import {
   AllianceType,
 } from '../types/world';
 import { CouncilConsensusPanel } from './CouncilConsensusPanel';
+import { getUnifiedHistory } from '../engine/historyReadModel';
 import { HeraldryShield, ImpaledMarriageShield } from './HeraldryShield';
 import { computeRegionalPitchTint, computeWorldPan, playSfx } from '../utils/soundEngine';
 import {
@@ -4113,7 +4114,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                     casusBelli: w.casusBelli,
                   }))
                 );
-                const historicalRealmBattles = (world.history || [])
+                const historicalRealmBattles = getUnifiedHistory(world, { ledgerLimit: 10000 })
                   .filter(
                     (h) =>
                       h.category === 'War & Conquest' &&

@@ -1,5 +1,7 @@
 import { WorldState, Burg, BurgDemographics } from '../types/world';
-import { worldRand } from './proceduralDepthCore';
+import { getDepthFlag, recordShadowDisagreement, worldRand } from './proceduralDepthCore';
+import { appendToLedger } from './canonicalLedgerEngine';
+import { pickRegisterForRealm, renderGrammarLine } from './narrative/proseGrammarEngine';
 import { updateBurgFoodSecurity, isFamineGrainPrice } from './economyEngine';
 import { generateUniqueId } from './v17GrandStrategyEngine';
 import { ReligionEngine } from './religion/religionEngine';
@@ -397,15 +399,17 @@ export class CarryingCapacityEngine {
             monarch.homeBurgId = newCap.id;
           }
         }
-        if (!w.history) w.history = [];
-        w.history.push({
+        appendToLedger(w, {
           id: generateUniqueId('hist_cap_reloc'),
           year: w.currentYear,
+          month: w.month || 1,
           title: `Seat of ${realm.name} Relocated to ${newCap.name}`,
           category: 'Diplomacy',
           description: `With the old capital ${cap.name} hollowed to ${Math.round(cap.population || 0).toLocaleString()} souls, the Crown moved its royal chancery and seat of rule to the thriving city of ${newCap.name} (${Math.round(newCap.population || 0).toLocaleString()} citizens).`,
           realmId: realm.id,
           primaryActorId: realm.rulerId,
+          sourceSystem: 'carrying_capacity',
+          severity: 'major',
         });
       }
     }
@@ -446,15 +450,18 @@ export class CarryingCapacityEngine {
         const priorMonths = b.starvingMonths;
         b.starvingMonths = 0;
 
-        if (!w.history) w.history = [];
-        w.history.push({
+        appendToLedger(w, {
           id: generateUniqueId('hist_famine_riot'),
           year: w.currentYear,
+          month: w.month || 1,
           title: `Bread Riots in ${b.name}`,
           category: 'Great Cataclysm',
           description: `Desperate commoners in ${b.name} broke open municipal granaries after ${priorMonths} months of starvation${bGrain ? ` (Grain: ${bGrain.currentPrice.toFixed(1)}g)` : ''}. Banners were torn down and trade was paralyzed.`,
           primaryActorId: owner?.id,
           realmId: b.stateId,
+          rootCauseTag: 'scarcity',
+          sourceSystem: 'carrying_capacity',
+          severity: 'notable',
         });
       }
     } else if (b.starvingMonths && b.starvingMonths > 0) {
@@ -518,30 +525,39 @@ export class CarryingCapacityEngine {
     const seasonalFactor = (season === 'Winter' ? 0.72 : season === 'Autumn' ? 1.15 : 1.0) * Math.max(0.6, weatherMod);
 
     let monthlyDeltaRate = 0;
-
+    let growthRateComponent = 0;
+    let famineRateComponent = 0;
+    let ruinRateComponent = 0;
+    let plagueRateComponent = 0;
+    let warRateComponent = 0;
     if (b.foodSecurity === 'FAMINE' || b.isStarving) {
       // Acute starvation mortality (serious ~4%–10% annualized loss, not ~30% extinction)
       const severity = Math.min(3, Math.max(1, b.starvingMonths || 1));
-      monthlyDeltaRate = -(0.0025 + severity * 0.0018);
+      famineRateComponent = -(0.0025 + severity * 0.0018);
+      monthlyDeltaRate = famineRateComponent;
     } else if (b.foodSecurity === 'RATIONED') {
       // Food scarcity slows births and triggers modest urban emigration
-      monthlyDeltaRate = -0.0009 - Math.max(0, loadRatio - 0.92) * 0.0015;
+      famineRateComponent = -0.0009 - Math.max(0, loadRatio - 0.92) * 0.0015;
+      monthlyDeltaRate = famineRateComponent;
     } else if (b.foodSecurity === 'STRAINED') {
       // Strained grain supply dampens logistic growth
-      monthlyDeltaRate = devVitality * seasonalFactor * 0.45 * Math.max(-0.4, 0.96 - loadRatio);
+      growthRateComponent = devVitality * seasonalFactor * 0.45 * Math.max(-0.4, 0.96 - loadRatio);
+      monthlyDeltaRate = growthRateComponent;
     } else {
       // SECURE: Smooth S-curve logistic growth r * (1 - P / K) + modest post-war recovery bounce
       // Above carrying capacity (P > K), Malthusian crowding gradually pushes emigration
       const recoveryBoost = (b.postWarRecoveryYears || 0) > 0 && loadRatio < 0.85 ? 0.0004 : 0;
-      monthlyDeltaRate = devVitality * seasonalFactor * (1.0 - loadRatio) + recoveryBoost;
+      growthRateComponent = devVitality * seasonalFactor * (1.0 - loadRatio) + recoveryBoost;
       if (loadRatio > 1.0) {
-        monthlyDeltaRate = Math.max(-0.0025, monthlyDeltaRate * 1.6);
+        growthRateComponent = Math.max(-0.0025, growthRateComponent * 1.6);
       }
+      monthlyDeltaRate = growthRateComponent;
     }
 
     // Mega-city sanitation & overcrowding ceiling (> 165,000 souls)
     if (currentPop > 165000) {
       const megaDrag = Math.min(0.0035, ((currentPop - 165000) / 165000) * 0.002);
+      ruinRateComponent -= megaDrag;
       monthlyDeltaRate -= megaDrag;
     }
 
@@ -575,6 +591,7 @@ export class CarryingCapacityEngine {
           medMarket.stockpile = Math.max(0, Math.round((medStock - Math.min(medStock, medNeed * 0.25)) * 10) / 10);
         }
       }
+      plagueRateComponent -= plagueLoss;
       monthlyDeltaRate -= plagueLoss;
     }
 
@@ -583,13 +600,16 @@ export class CarryingCapacityEngine {
       (s) => s.holdingId === b.id || s.holdingName.includes(b.name)
     );
     if (underSiege) {
+      warRateComponent -= 0.0018;
       monthlyDeltaRate = Math.min(monthlyDeltaRate, 0) - 0.0018;
     }
 
     // E. War Devastation Emigration & Ruin Mortality
     const devPct = b.devastation || 0;
     if (devPct >= 25) {
-      monthlyDeltaRate -= ((devPct - 20) / 100) * 0.012;
+      const devDrag = ((devPct - 20) / 100) * 0.012;
+      ruinRateComponent -= devDrag;
+      monthlyDeltaRate -= devDrag;
     }
 
     // F. Plague Era Modulator Tide Mortality (when no discrete w.epidemics object is active)
@@ -601,14 +621,45 @@ export class CarryingCapacityEngine {
     ) {
       const crowdAmp = Math.max(0.85, Math.min(1.6, loadRatio));
       const lazMult = hasBurgTech(b, 'lazaretto_quarantines') ? 0.45 : 1.0;
-      monthlyDeltaRate -= 0.004 * crowdAmp * lazMult;
+      const tideLoss = 0.004 * crowdAmp * lazMult;
+      plagueRateComponent -= tideLoss;
+      monthlyDeltaRate -= tideLoss;
     }
 
     const annualGrowthRatePct = ((Math.pow(1 + monthlyDeltaRate, 12) - 1) * 100);
-
     if (applyDemographicTick) {
       const nextPop = Math.max(popFloor, Math.round(currentPop * (1.0 + monthlyDeltaRate)));
       const popChangeRatio = nextPop / currentPop;
+      const netDelta = nextPop - currentPop;
+      // WD1: Exact-integer cause attribution reconciling precisely to netDelta
+      const rawBirths = growthRateComponent > 0 ? Math.round(currentPop * growthRateComponent) : 0;
+      const rawFamine = famineRateComponent < 0 ? Math.round(currentPop * Math.abs(famineRateComponent)) : 0;
+      const rawPlague = plagueRateComponent < 0 ? Math.round(currentPop * Math.abs(plagueRateComponent)) : 0;
+      const rawWar = warRateComponent < 0 ? Math.round(currentPop * Math.abs(warRateComponent)) : 0;
+      const rawRuin = ruinRateComponent < 0 ? Math.round(currentPop * Math.abs(ruinRateComponent)) : 0;
+      const crowdingOut = growthRateComponent < 0 ? Math.round(currentPop * Math.abs(growthRateComponent)) : 0;
+      const attrDiff = (rawBirths - rawFamine - rawPlague - rawWar - rawRuin - crowdingOut) - netDelta;
+      const birthsLogistic = Math.max(0, rawBirths - (attrDiff > 0 ? 0 : attrDiff));
+      const ruinDeaths = Math.max(0, rawRuin + crowdingOut + (attrDiff > 0 ? attrDiff : 0));
+
+      const ledgerEntry = {
+        year: w.currentYear || 1042,
+        month: w.month || 1,
+        birthsLogistic,
+        famineDeaths: rawFamine,
+        plagueDeaths: rawPlague,
+        warDeaths: rawWar,
+        ruinDeaths,
+        inMigration: 0,
+        outMigration: 0,
+      };
+      b.demographicLedger = ledgerEntry;
+      if (!b.demographicLedgerHistory) b.demographicLedgerHistory = [];
+      b.demographicLedgerHistory.push(ledgerEntry);
+      if (b.demographicLedgerHistory.length > 12) {
+        b.demographicLedgerHistory.splice(0, b.demographicLedgerHistory.length - 12);
+      }
+
       b.population = nextPop;
       b.levyPool = Math.max(15, Math.round(nextPop * 0.042));
 
@@ -659,16 +710,18 @@ export class CarryingCapacityEngine {
             : petitionType === 'serf_emancipation'
             ? 'Charter of Manorial Emancipation'
             : 'Tax Relief Petition';
-        if (!w.history) w.history = [];
-        w.history.push({
+        appendToLedger(w, {
           id: generateUniqueId('hist_petition'),
           year: w.currentYear,
+          month: w.month || 1,
           title: `${petitionLabel} Demanded in ${b.name}`,
           category: 'Diplomacy',
           description: `Burghers and commons in ${b.name} (Unrest ${Math.round(b.unrest || 0)}%) delivered a formal ${petitionLabel.toLowerCase()} ultimatum to ${realm?.name || 'the Crown'}.`,
           realmId: b.stateId,
           primaryActorId: b.ownerId || realm?.rulerId,
-          rootCauseTag: 'popular_grievance',
+          rootCauseTag: 'scarcity',
+          sourceSystem: 'carrying_capacity',
+          severity: 'notable',
           meta: { burgId: b.id },
         });
       }
@@ -693,5 +746,130 @@ export class CarryingCapacityEngine {
     }
 
     return annualGrowthRatePct;
+  }
+
+  /**
+   * WD1: Exact-integer conservative population migration pass.
+   * Transfers famine/crowding/devastation migrants from stressed burgs to same-realm
+   * destinations with carryingCapacity headroom so ΣinMigration === ΣoutMigration (residual = 0).
+   * Respects Law-8 `population_conservation` DepthFlag (OFF | SHADOW | LIVE).
+   */
+  static stepPopulationMigrationConservation(w: WorldState): {
+    mode: 'OFF' | 'SHADOW' | 'LIVE';
+    totalMoved: number;
+    transfers: number;
+  } {
+    const mode = getDepthFlag(w, 'population_conservation');
+    if (mode === 'OFF') {
+      return { mode, totalMoved: 0, transfers: 0 };
+    }
+
+    const burgs = w.burgs || [];
+    const byRealm = new Map<string, Burg[]>();
+    for (const b of burgs) {
+      if (!b.stateId) continue;
+      let list = byRealm.get(b.stateId);
+      if (!list) {
+        list = [];
+        byRealm.set(b.stateId, list);
+      }
+      list.push(b);
+    }
+
+    let totalMoved = 0;
+    let transfers = 0;
+    const curYear = w.currentYear || 1042;
+    const curMonth = w.month || 1;
+
+    for (const [realmId, group] of byRealm.entries()) {
+      if (group.length < 2) continue;
+
+      const senders = group.filter((b) => {
+        const pop = b.population || 0;
+        const cap = Math.max(500, b.carryingCapacity || pop * 1.25);
+        return pop > 600 && (b.foodSecurity === 'FAMINE' || b.isStarving || pop > cap * 1.02);
+      });
+      const receivers = group
+        .filter((b) => {
+          const pop = b.population || 0;
+          const cap = Math.max(500, b.carryingCapacity || pop * 1.25);
+          return b.foodSecurity !== 'FAMINE' && !b.isStarving && cap - pop >= 50;
+        })
+        .sort((a, b) => {
+          const headA = Math.max(500, a.carryingCapacity || (a.population || 0) * 1.25) - (a.population || 0);
+          const headB = Math.max(500, b.carryingCapacity || (b.population || 0) * 1.25) - (b.population || 0);
+          return headB - headA;
+        });
+
+      if (senders.length === 0 || receivers.length === 0) continue;
+
+      for (const src of senders) {
+        const dst = receivers.find((r) => {
+          if (r.id === src.id) return false;
+          const cap = Math.max(500, r.carryingCapacity || (r.population || 0) * 1.25);
+          return cap - (r.population || 0) >= 10;
+        });
+        if (!dst) continue;
+
+        const srcPop = Math.round(src.population || 0);
+        const dstPop = Math.round(dst.population || 0);
+        const dstCap = Math.max(500, Math.round(dst.carryingCapacity || dstPop * 1.25));
+        const headroom = Math.max(0, dstCap - dstPop);
+        const popFloor = CarryingCapacityEngine.getUrbanPopulationFloor(src);
+        const rate = src.foodSecurity === 'FAMINE' || src.isStarving ? 0.008 : 0.004;
+        const desired = Math.max(0, Math.round(srcPop * rate));
+        const maxMovable = Math.max(0, srcPop - popFloor);
+        const moved = Math.min(desired, headroom, maxMovable);
+        if (moved <= 0) continue;
+
+        if (mode === 'SHADOW') {
+          recordShadowDisagreement(w, {
+            module: 'population_conservation',
+            tick: curYear * 12 + curMonth,
+            year: curYear,
+            entityId: src.id,
+            seam: `migration:${src.id}->${dst.id}`,
+            baseline: 0,
+            proposed: moved,
+            delta: moved,
+            note: `Would transfer ${moved} souls to ${dst.name} (conservative)`,
+          });
+          totalMoved += moved;
+          transfers++;
+          continue;
+        }
+
+        // Exact-integer conservative transfer
+        src.population = srcPop - moved;
+        dst.population = dstPop + moved;
+        if (src.demographicLedger) src.demographicLedger.outMigration += moved;
+        if (dst.demographicLedger) dst.demographicLedger.inMigration += moved;
+        totalMoved += moved;
+        transfers++;
+
+        if (moved >= 120) {
+          const register = pickRegisterForRealm(w, realmId);
+          appendToLedger(w, {
+            id: `hist_mig_${curYear}_${curMonth}_${src.id}_${dst.id}`,
+            year: curYear,
+            month: curMonth,
+            category: 'Diplomacy',
+            title: `Migrants Move from ${src.name} to ${dst.name}`,
+            description: renderGrammarLine(
+              'demographic_migration',
+              { year: curYear, count: moved.toLocaleString(), actor: src.name, target: dst.name },
+              register,
+              realmId
+            ),
+            realmId,
+            rootCauseTag: 'scarcity',
+            sourceSystem: 'population_conservation',
+            severity: 'minor',
+          });
+        }
+      }
+    }
+
+    return { mode, totalMoved, transfers };
   }
 }

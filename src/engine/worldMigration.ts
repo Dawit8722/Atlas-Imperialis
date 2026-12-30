@@ -2,6 +2,60 @@
 import type { Character, WorldState } from '../types/world';
 import type { DepthFlagMode, DepthModuleKey } from './proceduralDepthCore';
 import { syncLedgerFromHistory } from './canonicalLedgerEngine';
+import type { FrozenIdentityMeta } from './identitySnapshot';
+
+function backfillLegacyLedgerIdentityMeta(world: WorldState): number {
+  const ledger = world.canonicalLedger;
+  if (!Array.isArray(ledger) || ledger.length === 0) return 0;
+  const realmById = new Map((world.realms || []).map((r) => [r.id, r]));
+  const charById = new Map((world.characters || []).map((c) => [c.id, c]));
+  const chainIndex = world.ledgerChainIndex || {};
+  const idIndex = world.ledgerIdIndex || {};
+  let updated = 0;
+
+  for (let i = 0; i < ledger.length; i++) {
+    const entry = ledger[i];
+    const meta = (entry.meta || {}) as Record<string, unknown>;
+    if (meta.nameProvenance === 'frozen' || meta.nameProvenance === 'legacy') continue;
+
+    let resolvedRealmName: string | undefined;
+    if (entry.chainId && chainIndex[entry.chainId]) {
+      for (const relId of chainIndex[entry.chainId]) {
+        const relIdx = idIndex[relId];
+        const relEntry = relIdx !== undefined ? ledger[relIdx] : undefined;
+        const relName = relEntry?.meta?.realmNameAtTime;
+        if (typeof relName === 'string' && relName.length > 0) {
+          resolvedRealmName = relName;
+          break;
+        }
+      }
+    }
+    const actor = entry.primaryActorId ? charById.get(entry.primaryActorId) : undefined;
+    const realm = entry.realmId ? realmById.get(entry.realmId) : undefined;
+    const pronoun: FrozenIdentityMeta['genderPronoun'] =
+      actor?.gender === 'female' ? 'she' : actor?.gender === 'male' ? 'he' : 'they';
+
+    const nextMeta = Object.freeze({
+      ...meta,
+      ...(resolvedRealmName
+        ? { realmNameAtTime: resolvedRealmName }
+        : realm?.name
+        ? { realmNameAtTime: realm.name }
+        : {}),
+      ...(actor?.titleTier || actor?.title
+        ? { titleAtTime: actor.titleTier || actor.title }
+        : {}),
+      ...(actor ? { genderPronoun: pronoun } : {}),
+      nameProvenance: 'legacy' as const,
+    });
+    ledger[i] = Object.freeze({
+      ...entry,
+      meta: nextMeta,
+    });
+    updated++;
+  }
+  return updated;
+}
 
 export const CURRENT_WORLD_SCHEMA_VERSION = 9;
 
@@ -26,6 +80,8 @@ export const DEPTH_PRESETS: Record<DepthPresetName, Record<DepthModuleKey, Depth
     consequence_density: 'OFF',
     affordance_generator: 'OFF',
     narrative_editor: 'OFF',
+    population_conservation: 'OFF',
+    ai_deliberation: 'OFF',
   },
   shadowAll: {
     disposition_engine: 'SHADOW',
@@ -35,6 +91,8 @@ export const DEPTH_PRESETS: Record<DepthPresetName, Record<DepthModuleKey, Depth
     consequence_density: 'SHADOW',
     affordance_generator: 'SHADOW',
     narrative_editor: 'SHADOW',
+    population_conservation: 'SHADOW',
+    ai_deliberation: 'SHADOW',
   },
   liveWaveA: {
     disposition_engine: 'LIVE',
@@ -44,6 +102,8 @@ export const DEPTH_PRESETS: Record<DepthPresetName, Record<DepthModuleKey, Depth
     consequence_density: 'OFF',
     affordance_generator: 'OFF',
     narrative_editor: 'OFF',
+    population_conservation: 'SHADOW',
+    ai_deliberation: 'OFF',
   },
   liveWaveB: {
     disposition_engine: 'LIVE',
@@ -53,6 +113,8 @@ export const DEPTH_PRESETS: Record<DepthPresetName, Record<DepthModuleKey, Depth
     consequence_density: 'SHADOW',
     affordance_generator: 'SHADOW',
     narrative_editor: 'OFF',
+    population_conservation: 'LIVE',
+    ai_deliberation: 'SHADOW',
   },
   liveWaveC: {
     disposition_engine: 'LIVE',
@@ -62,6 +124,8 @@ export const DEPTH_PRESETS: Record<DepthPresetName, Record<DepthModuleKey, Depth
     consequence_density: 'LIVE',
     affordance_generator: 'LIVE',
     narrative_editor: 'SHADOW',
+    population_conservation: 'LIVE',
+    ai_deliberation: 'SHADOW',
   },
   liveAll: {
     disposition_engine: 'LIVE',
@@ -71,6 +135,8 @@ export const DEPTH_PRESETS: Record<DepthPresetName, Record<DepthModuleKey, Depth
     consequence_density: 'LIVE',
     affordance_generator: 'LIVE',
     narrative_editor: 'LIVE',
+    population_conservation: 'LIVE',
+    ai_deliberation: 'LIVE',
   },
 };
 
@@ -181,6 +247,11 @@ export function migrateLegacyWorldCanon(world: WorldState): WorldMigrationReport
   const ingestedLedger = syncLedgerFromHistory(world);
   if (ingestedLedger > 0) {
     changes.push(`synced ${ingestedLedger} legacy events into immutable canonical ledger`);
+  }
+
+  const backfilledIdentity = backfillLegacyLedgerIdentityMeta(world);
+  if (backfilledIdentity > 0) {
+    changes.push(`tagged ${backfilledIdentity} legacy ledger entries with nameProvenance='legacy'`);
   }
 
   if (fromVersion < CURRENT_WORLD_SCHEMA_VERSION) {

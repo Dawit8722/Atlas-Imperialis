@@ -14,10 +14,13 @@ import {
   ArrowRight,
   Shield,
   Coins,
+  Gavel,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
+import { evaluateRealmAffordances } from '../engine/control/playerAffordanceRegistry';
+import type { PlayerCommandAction } from '../engine/control/commandBus';
 
-export type CommandPaletteItemType = 'realm' | 'county' | 'burg' | 'character' | 'house' | 'army' | 'commodity' | 'siege' | 'lore';
+export type CommandPaletteItemType = 'realm' | 'county' | 'burg' | 'character' | 'house' | 'army' | 'commodity' | 'siege' | 'lore' | 'decree';
 
 export interface CommandPaletteItem {
   id: string;
@@ -43,6 +46,8 @@ interface CommandPaletteProps {
   onSelectCommodity?: (commodity: CommodityType, producerBurg?: Burg) => void;
   onOpenCompendiumForEntity: (entityId: string) => void;
   onSelectWarOrSiege?: (siegeHoldingId: string) => void;
+  activeRealmId?: string | null;
+  onExecuteDecree?: (action: PlayerCommandAction, label: string) => void;
 }
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
@@ -58,6 +63,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onSelectCommodity,
   onOpenCompendiumForEntity,
   onSelectWarOrSiege,
+  activeRealmId,
+  onExecuteDecree,
 }) => {
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -75,6 +82,26 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   // Aggregate searchable items from world state
   const allItems: CommandPaletteItem[] = useMemo(() => {
     const list: CommandPaletteItem[] = [];
+
+    // 0. Sovereign Decrees (for active or player realm)
+    const decreeRealmId = activeRealmId || world.playerRealmId;
+    if (decreeRealmId && onExecuteDecree) {
+      const realmName = world.realms.find((r) => r.id === decreeRealmId)?.name || 'Realm';
+      for (const aff of evaluateRealmAffordances(world, decreeRealmId)) {
+        list.push({
+          id: `decree_${aff.id}`,
+          type: 'decree',
+          title: aff.label,
+          subtitle: `${realmName} · ${aff.ok ? aff.previews.map((p) => `${p.label} ${p.deltaText}`).join(' · ') : aff.summary}`,
+          badge: aff.ok ? 'Decree' : 'Blocked',
+          badgeColor: aff.ok
+            ? 'bg-amber-950/90 text-amber-200 border-amber-500/50'
+            : 'bg-stone-900 text-stone-500 border-stone-700/50',
+          icon: <Gavel className={`w-4 h-4 ${aff.ok ? 'text-amber-400' : 'text-stone-500'}`} />,
+          data: aff,
+        });
+      }
+    }
 
     // 1. Realms
     for (const realm of world.realms) {
@@ -220,7 +247,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }
 
     return list;
-  }, [world]);
+  }, [world, activeRealmId, onExecuteDecree]);
 
   // Filter items based on query
   const filteredItems = useMemo(() => {
@@ -284,6 +311,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       }
     } else if (item.type === 'lore') {
       onOpenCompendiumForEntity(item.data.id);
+    } else if (item.type === 'decree') {
+      if (onExecuteDecree) onExecuteDecree(item.data.action, item.data.label);
     }
   };
 

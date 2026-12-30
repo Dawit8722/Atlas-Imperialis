@@ -10,7 +10,9 @@ export type DepthModuleKey =
   | 'institutional_memory'
   | 'consequence_density'
   | 'affordance_generator'
-  | 'narrative_editor';
+  | 'narrative_editor'
+  | 'population_conservation'
+  | 'ai_deliberation';
 
 export type DepthFlags = Partial<Record<DepthModuleKey, DepthFlagMode>>;
 

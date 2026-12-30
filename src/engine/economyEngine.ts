@@ -38,6 +38,7 @@ import { classifyClimateFlags } from './geographyExportsEngine';
 import { calculateBurgEconomicLedger } from './feudalEngine';
 import { ReligionEngine } from './religion/religionEngine';
 import { CultureEngine } from './culture/cultureEngine';
+import { emitRealmFiscalSnapshot } from './fiscalSnapshotEngine';
 import { counterUnit, worldRand } from './proceduralDepthCore';
 import {
   computeBurgBuildingMaintenance,
@@ -3224,7 +3225,7 @@ export function calculateStructuralSupplyAndDemand(
       elevation: cell?.elevation ?? 0.35,
       temperature: cell?.temperature,
       moisture: cell?.moisture,
-      isCoast: Boolean(cell?.isCoast || burg.type.includes('Port')),
+      isCoast: Boolean(cell?.isCoast || burg.type?.includes('Port')),
       isRiver: cell?.isRiver,
       reliefType: cell?.reliefType,
     });
@@ -5929,6 +5930,18 @@ export function processDebtLeverageAndDefaults(
           circuitMonths
       ),
       civilListRatePct: Math.round(civilListRate * 100),
+      provenance: 'computed',
+    };
+    const settledSnap = emitRealmFiscalSnapshot(realm, world, 'computed', budget.lastReport);
+    budget.lastReport.netBalance = settledSnap.netMonthlyCu / 100;
+    budget.lastReport.fiscalSnapshotCu = {
+      openingCashCu: settledSnap.openingCashCu,
+      totalRevenueCu: settledSnap.totalRevenueCu,
+      totalExpenseCu: settledSnap.totalExpenseCu,
+      totalTransferCu: settledSnap.totalTransferCu,
+      netMonthlyCu: settledSnap.netMonthlyCu,
+      closingCashCu: settledSnap.closingCashCu,
+      provenance: settledSnap.provenance,
     };
 
     budget.pendingCycleTotals = {};

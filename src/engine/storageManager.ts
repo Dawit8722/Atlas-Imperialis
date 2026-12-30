@@ -64,7 +64,10 @@ function buildSaveMeta(
  * Strips heavy reconstructible DualMesh, Simulation Float32Arrays, cell Voronoi polygons,
  * and typed grid density buffers while preserving all world history, dynasties, and sparse brush diffs.
  */
-export function dehydrateWorldForStorage(world: WorldState): DehydratedWorldPayload {
+export function dehydrateWorldForStorage(
+  world: WorldState,
+  options?: { compactMicroLimit?: number }
+): DehydratedWorldPayload {
   const {
     mesh: _mesh,
     sim: _sim,
@@ -90,6 +93,13 @@ export function dehydrateWorldForStorage(world: WorldState): DehydratedWorldPayl
       }
     : undefined;
 
+  const limit = options?.compactMicroLimit;
+  const persistedLedger = Array.isArray(canonicalLedger)
+    ? typeof limit === 'number' && limit > 0
+      ? compactCanonicalLedger(canonicalLedger, limit)
+      : canonicalLedger
+    : undefined;
+
   return {
     version: 2,
     generatorVersion: WORLD_GENERATOR_VERSION,
@@ -98,9 +108,7 @@ export function dehydrateWorldForStorage(world: WorldState): DehydratedWorldPayl
       ...restWorld,
       cells: strippedCells,
       tradeNetwork: strippedTrade,
-      ...(Array.isArray(canonicalLedger)
-        ? { canonicalLedger: compactCanonicalLedger(canonicalLedger, 2000) }
-        : {}),
+      ...(persistedLedger ? { canonicalLedger: persistedLedger } : {}),
     },
     brushDiffs,
   };
@@ -251,16 +259,33 @@ export function saveToSlot(
     }
 
     const payloadKey = `${STORAGE_PREFIX}${cleanSlotId}`;
+    let finalMeta = meta;
     try {
       localStorage.setItem(payloadKey, json);
     } catch {
       // Retry once after pruning cached Day-1 baselines if storage is tight
       pruneOldBaselines(1);
-      localStorage.setItem(payloadKey, json);
+      try {
+        localStorage.setItem(payloadKey, json);
+      } catch {
+        // Explicit last-resort fallback: compact routine micro entries while keeping all macro canon intact
+        const compactedPayload = dehydrateWorldForStorage(world, { compactMicroLimit: 2000 });
+        const compactedJson = JSON.stringify(compactedPayload);
+        localStorage.setItem(payloadKey, compactedJson);
+        finalMeta = buildSaveMeta(
+          cleanSlotId,
+          world,
+          compactedPayload.savedAt,
+          getUtf8ByteSize(compactedJson)
+        );
+        console.warn(
+          '[storageManager] localStorage quota exceeded; compacted micro ledger entries to 2000 while keeping full macro canon. Export .json for an uncompacted archive.'
+        );
+      }
     }
 
-    localStorage.setItem(STORAGE_INDEX_KEY, JSON.stringify(kept));
-    return { ok: true, meta };
+    localStorage.setItem(STORAGE_INDEX_KEY, JSON.stringify([finalMeta, ...kept.slice(1)]));
+    return { ok: true, meta: finalMeta };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Storage quota exceeded';
     return {

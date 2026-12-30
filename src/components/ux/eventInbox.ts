@@ -1,6 +1,7 @@
 import { WorldState, Army } from '../../types/world';
 import { SIEGE_GARRISON_MIN_RATIO } from '../../engine/warfareEngine';
 import { isPersonalOrCivicEvent, shouldReportScopedEvent } from '../../engine/eventScope';
+import { getUnifiedHistory } from '../../engine/historyReadModel';
 
 export type InboxPriority = 'urgent' | 'notable' | 'digest';
 export type InboxCategory =
@@ -214,7 +215,7 @@ export function buildInboxItems(
 
   // 6. Recent Chronicle Digest (last 2 years, capped; domestic/coming-of-age/construction scoped to player realm & royal/selected house)
   const charById = new Map((world.characters || []).map((c) => [c.id, c]));
-  const recent = (world.history || [])
+  const recent = getUnifiedHistory(world, { minYear: world.currentYear - 2, ledgerLimit: 1000 })
     .filter((ev) => {
       if (ev.year < world.currentYear - 2) return false;
       if (isPersonalOrCivicEvent(ev)) {

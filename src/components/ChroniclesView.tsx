@@ -6,6 +6,7 @@ import { isElectronDesktop } from '../utils/runtimeEnv';
 import { formatCharacterDisplayName } from '../engine/personalityEngine';
 import { formatHouseDisplayName, sanitizeHouseName } from '../engine/namingEngine';
 import { findBestCompendiumChapterForEvent } from '../engine/narrativeCompendiumEngine';
+import { getUnifiedHistory, getUnifiedYearCounts } from '../engine/historyReadModel';
 import { HeraldryShield } from './HeraldryShield';
 import { ReaderMeasure, ReaderFontSize } from '../utils/uxPreferences';
 import {
@@ -176,7 +177,10 @@ export const ChroniclesView: React.FC<ChroniclesViewProps> = ({
   }, [world.archivedHistoryCountsByYear]);
 
   const notableHistory = useMemo(() => {
-    return (world.history || []).filter((ev) => {
+    // T2 Archive-don't-prune: unified append-only canonicalLedger ∪ active world.history window
+    const combined: HistoricalEvent[] = getUnifiedHistory(world, { ledgerLimit: 15000 });
+
+    return combined.filter((ev) => {
       // Only document deaths of Counts, Dukes, Kings, Emperors (and landed County/Realm rulers)
       if (ev.category === 'Death' && ev.primaryActorId) {
         const deceased = charById.get(ev.primaryActorId);
@@ -223,15 +227,19 @@ export const ChroniclesView: React.FC<ChroniclesViewProps> = ({
       if (start > world.currentYear) break;
       buckets.push({ idx: i, start, end, count: 0, warCount: 0 });
     }
+    const yearCounts = getUnifiedYearCounts(world, notableHistory);
     for (const ev of notableHistory) {
       const b = buckets.find((x) => ev.year >= x.start && ev.year <= x.end);
-      if (b) {
-        b.count++;
-        if (ev.category === 'War & Conquest' || ev.category === 'Battle') b.warCount++;
+      if (b && (ev.category === 'War & Conquest' || ev.category === 'Battle')) {
+        b.warCount++;
       }
     }
+    for (const [yr, cnt] of yearCounts.entries()) {
+      const b = buckets.find((x) => yr >= x.start && yr <= x.end);
+      if (b) b.count += cnt;
+    }
     return buckets;
-  }, [notableHistory, foundingYear, world.currentYear, recordedSpan]);
+  }, [notableHistory, world, foundingYear, recordedSpan]);
 
   const maxBucketCount = useMemo(
     () => Math.max(1, ...eraBuckets.map((b) => b.count)),
