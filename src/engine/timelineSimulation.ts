@@ -1210,10 +1210,20 @@ export function advanceTimelineMonths(
         const qRes = resolvePlayerCommandQueue(newState, pendingQueue);
         pendingQueue = undefined;
         if (qRes.lapsed.length > 0) {
-          recordSimulationWarning(
-            newState,
-            `Lapsed decree(s) in M${newState.month}/${newState.currentYear} AC: ${qRes.lapsed.map((l) => `${l.verb} (${l.reason})`).join('; ')}`
-          );
+          // Player-facing chancery notice: minor ledger event, NOT a simulation
+          // warning / temporal scar. Keeps soak gates clean under command fuzzing.
+          appendToLedger(newState, {
+            id: `hist_lapsed_${newState.currentYear}_${newState.month || 1}_${qRes.lapsed.map((l) => l.id).join('_').slice(0, 64)}`,
+            year: newState.currentYear || 1042,
+            month: newState.month || 1,
+            category: 'Diplomacy',
+            title: 'Royal Decree(s) Lapsed',
+            description: `The chancery reports decree(s) that could no longer be executed: ${qRes.lapsed.map((l) => `${l.verb} (${l.reason})`).join('; ')}.`,
+            sourceSystem: 'command_bus',
+            severity: 'minor',
+            tags: ['decree_lapsed'],
+            evaluateCausation: false,
+          });
         }
       }
       advanceV17GrandStrategyStep(newState, {

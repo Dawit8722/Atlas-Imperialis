@@ -2,7 +2,7 @@
 // C-core: Immer-backed Command Bus with dryRun previews, inverse-patch undo,
 // shared invariant parity, idempotency keys, and two live P0 verbs.
 
-import { applyPatches, enablePatches, produceWithPatches, setAutoFreeze, type Patch } from 'immer';
+import { applyPatches, enablePatches, produce, produceWithPatches, setAutoFreeze, type Patch } from 'immer';
 import type {
   ExecutionMethod,
   JudicialSentenceType,
@@ -151,8 +151,9 @@ interface HandlerContext {
 }
 
 function makeCommandId(world: WorldState, action: PlayerCommandAction): string {
-  const nextCounter = (world.nextEntityIdCounter || 1) + 1;
-  world.nextEntityIdCounter = nextCounter;
+  // Pure read — never write world state outside an Immer producer. Uniqueness comes
+  // from the content-hash eventKey; identical replays are deduped by the queue.
+  const counter = world.nextEntityIdCounter || 1;
   const key = computeCommandEventKey(
     action.realmId,
     action.verb,
@@ -160,7 +161,7 @@ function makeCommandId(world: WorldState, action: PlayerCommandAction): string {
     world.currentYear || 1042,
     world.month || 1
   );
-  return `cmd_${nextCounter}_${key.slice(4)}`;
+  return `cmd_${counter}_${key.slice(4)}`;
 }
 
 function runAction(
@@ -905,6 +906,24 @@ function runAction(
 
     if (!ctx.dryRun) {
       world.activeWars = (world.activeWars || []).filter((w) => w.id !== activeWar.id);
+      // T5 hygiene: dissolve sieges besieged by this war's armies and stand the
+      // field armies down — no orphaned sieges bound to a dead warId.
+      const warArmyIds = new Set(
+        (world.armies || []).filter((a) => a.warId === activeWar.id).map((a) => a.id)
+      );
+      world.activeSieges = (world.activeSieges || []).filter(
+        (s) => !warArmyIds.has(s.besiegerArmyId)
+      );
+      for (const a of world.armies || []) {
+        if (a.warId === activeWar.id) {
+          a.warId = undefined;
+          if (!a.isGarrison) {
+            a.isReturning = true;
+            a.orderType = 'auto';
+            a.isEvading = false;
+          }
+        }
+      }
       const truceUntil = (world.currentYear || 1042) + 5;
       if (opponent) {
         realm.enemyRealmIds = (realm.enemyRealmIds || []).filter((id) => id !== opponent.id);
@@ -1288,11 +1307,22 @@ export function dryRunCommand(
     world.currentYear || 1042,
     world.month || 1
   );
-  const res = runAction(world, action, {
-    dryRun: true,
-    source,
-    emit: (d) => previews.push(d),
-    addGate: (g) => gates.push(g),
+  let res: { ok: boolean; summary: string; errors: string[]; costGold: number } = {
+    ok: false,
+    summary: '',
+    errors: [],
+    costGold: 0,
+  };
+  // Structural safety: run against a disposable Immer draft and discard it.
+  // With structural sharing + autoFreeze off this is ~free when handlers honor
+  // dryRun, and it quarantines any handler that forgets its `if (!ctx.dryRun)`.
+  produce(world, (draft) => {
+    res = runAction(draft, action, {
+      dryRun: true,
+      source,
+      emit: (d) => previews.push(d),
+      addGate: (g) => gates.push(g),
+    });
   });
   return {
     ok: res.ok,

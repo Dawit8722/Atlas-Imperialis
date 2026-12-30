@@ -6,6 +6,7 @@
 
 import { generateWorld } from '../src/engine/worldGenerator';
 import { advanceTimelineMonths } from '../src/engine/timelineSimulation';
+import { verifyFiscalSnapshotIdentities } from '../src/engine/fiscalSnapshotEngine';
 import type { WorldSettings } from '../src/types/world';
 
 const TOTAL_YEARS = Number(process.env.SOAK_YEARS || 100);
@@ -44,6 +45,9 @@ let warningCount = 0;
 let fiscalChecks = 0;
 let fiscalFailures = 0;
 let nanIssues = 0;
+let bridgeFailures = 0;
+let maxBridgeCu = 0;
+let orphanSiegeIssues = 0;
 
 for (let y = 1; y <= TOTAL_YEARS; y++) {
   world = advanceTimelineMonths(world, CHUNK_MONTHS, { mutateInPlace: true });
@@ -66,19 +70,32 @@ for (let y = 1; y <= TOTAL_YEARS; y++) {
     const snap = r.budget?.lastReport?.fiscalSnapshotCu;
     if (snap) {
       fiscalChecks++;
-      const ok =
-        snap.totalRevenueCu - snap.totalExpenseCu === snap.netMonthlyCu &&
-        snap.openingCashCu + snap.netMonthlyCu + snap.totalTransferCu === snap.closingCashCu;
-      if (!ok) {
+      const check = verifyFiscalSnapshotIdentities(snap);
+      if (!check.ok) {
         fiscalFailures++;
-        console.error(`[Year ${world.currentYear}] Fiscal identity mismatch in ${r.name}:`, snap);
+        console.error(`[Year ${world.currentYear}] Fiscal identity mismatch in ${r.name}:`, check.errors);
       }
+      if (!check.bridgeOk) {
+        bridgeFailures++;
+        console.error(
+          `[Year ${world.currentYear}] DRIFT GATE in ${r.name}: bridge ${check.bridgeCu}cu exceeds bound ${check.bridgeLimitCu}cu`
+        );
+      }
+      maxBridgeCu = Math.max(maxBridgeCu, Math.abs(check.bridgeCu));
     }
   }
   for (const b of world.burgs || []) {
     if (!Number.isFinite(b.population || 0) || (b.population || 0) < 0) {
       nanIssues++;
       console.error(`[Year ${world.currentYear}] Invalid population in ${b.name}: ${b.population}`);
+    }
+  }
+  for (const s of world.activeSieges || []) {
+    const besieger = (world.armies || []).find((a) => a.id === s.besiegerArmyId);
+    const warDead = besieger?.warId && !(world.activeWars || []).some((w) => w.id === besieger.warId);
+    if (!besieger || warDead) {
+      orphanSiegeIssues++;
+      console.error(`[Year ${world.currentYear}] Orphan siege at ${s.holdingName} (besieger ${s.besiegerArmyId})`);
     }
   }
 
@@ -104,11 +121,14 @@ const summary = {
   warningCount,
   fiscalChecks,
   fiscalFailures,
+  bridgeFailures,
+  maxBridgeCu,
+  orphanSiegeIssues,
   nanIssues,
 };
 
 console.log('SOAK COMPLETE', summary);
 
-if (warningCount > 0 || fiscalFailures > 0 || nanIssues > 0) {
+if (warningCount > 0 || fiscalFailures > 0 || bridgeFailures > 0 || orphanSiegeIssues > 0 || nanIssues > 0) {
   process.exit(1);
 }

@@ -29,14 +29,25 @@ export interface RealmFiscalSnapshot {
   totalTransferCu: number;
   netMonthlyCu: number;
   closingCashCu: number;
+  /** Raw reconciliation residual BEFORE the 8999 plug is applied. Optional for legacy-save compat. */
+  residualBridgeCu?: number;
 }
 
 export interface FiscalIdentityCheck {
+  /** Structural display identities (sums match totals). Tautological by construction. */
   ok: boolean;
+  /** REAL accounting gate: the 8999 reconciliation bridge is bounded. Fail = drift. */
+  bridgeOk: boolean;
   pnlDiffCu: number;
   cashDiffCu: number;
+  bridgeCu: number;
+  bridgeLimitCu: number;
   errors: string[];
 }
+
+/** Drift bound: max(50g absolute floor, 2% of monthly throughput). Tune HERE only. */
+export const FISCAL_BRIDGE_FLOOR_CU = 5000;
+export const FISCAL_BRIDGE_THROUGHPUT_PCT = 0.02;
 
 export function goldToCopper(gold: number | undefined): number {
   if (!Number.isFinite(gold)) return 0;
@@ -135,7 +146,9 @@ export function emitRealmFiscalSnapshot(
     ? goldToCopper(latest.openingCrownCash)
     : closingCashCu - netMonthlyCu - sumCu(transferLines);
 
-  // Explicit reconciliation plug line when comparing report-based net vs period closing delta
+  // Reconciliation plug (code 8999): keeps the DISPLAY identity exact, but the raw
+  // residual is preserved as `residualBridgeCu` so the drift gate can bound it.
+  // The plug is a disclosed bridge line, never a silent balancer.
   const baseTransfersCu = sumCu(transferLines);
   const residualCu = closingCashCu - (openingCashCu + netMonthlyCu + baseTransfersCu);
   if (residualCu !== 0) {
@@ -163,6 +176,7 @@ export function emitRealmFiscalSnapshot(
     totalTransferCu,
     netMonthlyCu,
     closingCashCu,
+    residualBridgeCu: residualCu,
   };
 }
 
@@ -196,10 +210,27 @@ export function verifyFiscalSnapshotIdentities(snap: RealmFiscalSnapshot): Fisca
     errors.push(`Cash roll-forward broken by ${cashDiffCu}cu`);
   }
 
+  // Drift gate: bound the reconciliation plug. Legacy snapshots derive it from the 8999 line.
+  const bridgeCu =
+    snap.residualBridgeCu ??
+    snap.transferLines.filter((l) => l.code === '8999').reduce((a, l) => a + l.amountCu, 0);
+  const throughputCu =
+    snap.totalRevenueCu +
+    snap.totalExpenseCu +
+    snap.transferLines.filter((l) => l.code !== '8999').reduce((a, l) => a + Math.abs(l.amountCu), 0);
+  const bridgeLimitCu = Math.max(
+    FISCAL_BRIDGE_FLOOR_CU,
+    Math.ceil(throughputCu * FISCAL_BRIDGE_THROUGHPUT_PCT)
+  );
+  const bridgeOk = Math.abs(bridgeCu) <= bridgeLimitCu;
+
   return {
     ok: errors.length === 0,
+    bridgeOk,
     pnlDiffCu,
     cashDiffCu,
+    bridgeCu,
+    bridgeLimitCu,
     errors,
   };
 }
