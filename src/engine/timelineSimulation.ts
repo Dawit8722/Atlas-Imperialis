@@ -22,6 +22,7 @@ import { stepAIAutonomy } from './aiAutonomyEngine';
 import { stepAiDeliberationMonthly } from './ai/deliberationPlanner';
 import { stepAiTheoryOfMindMonthly } from './ai/theoryOfMindEngine';
 import { CarryingCapacityEngine } from './carryingCapacityEngine';
+import { compactLongDead } from './v17/characterCompaction';
 import { stepEpidemicSirMonthly } from './dynamics/epidemicSirEngine';
 import {
   stepCultureEthnogenesisMonthly,
@@ -1296,6 +1297,8 @@ export function advanceTimelineMonths(
       if (nextMonth < prevMonth) {
         newState.currentYear += 1;
         runAnnualLifeAndPolitics(newState, newState.currentYear, prng, newEvents, true);
+        // PERF3: release runtime state of characters dead >= 25 years.
+        compactLongDead(newState);
       }
 
       // Settle Crown Fisc, General Ledger & Cash Flow LAST so all monthly/annual events reconcile cleanly
@@ -1335,9 +1338,11 @@ export function advanceTimelineMonths(
 export function advanceTimeline(
   currentState: WorldState,
   yearsToAdvance: number,
-  options?: { stepsPerYearOverride?: number }
+  options?: { stepsPerYearOverride?: number; mutateInPlace?: boolean }
 ): WorldState {
-  const newState: WorldState = ensureV17WorldInitialized(cloneWorldState(currentState));
+  const newState: WorldState = ensureV17WorldInitialized(
+    options?.mutateInPlace ? currentState : cloneWorldState(currentState)
+  );
   const safeYears = Math.max(1, Math.min(50, Math.round(yearsToAdvance || 1)));
   const prng = new PRNG(`${newState.settings.seed}_year_${newState.currentYear + safeYears}`);
 
@@ -1376,6 +1381,7 @@ export function advanceTimeline(
     try {
       const isLastYear = y === targetYear;
       runAnnualLifeAndPolitics(newState, y, prng, newEvents, isLastYear);
+      compactLongDead(newState);
       stepDelegatedCouncilPortfolios(newState);
       // Settle final period of the year AFTER annual events (Tournaments, Trade Fairs, Knightings)
       processDebtLeverageAndDefaults(newState, monthsPerStep);

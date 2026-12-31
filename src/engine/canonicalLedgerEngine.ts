@@ -8,6 +8,20 @@ import type {
   LedgerQueryFilter,
   LedgerSeverity,
 } from '../types/depth';
+
+// PERF4: intern low-cardinality ledger strings (category, sourceSystem, severity,
+// tags, realmId, rootCauseTag). 100k+ entries otherwise each hold fresh copies of
+// the same handful of strings. Value-identical: JSON, deepEqual and determinism
+// are unchanged. Pool is capped so exotic modded tags can't grow it unbounded.
+const LEDGER_STRING_POOL = new Map<string, string>();
+const LEDGER_POOL_MAX = 4096;
+function internLedgerString<T extends string>(s: T): T {
+  const hit = LEDGER_STRING_POOL.get(s);
+  if (hit !== undefined) return hit as T;
+  if (LEDGER_STRING_POOL.size >= LEDGER_POOL_MAX) return s;
+  LEDGER_STRING_POOL.set(s, s);
+  return s;
+}
 import type { HistoricalEvent, WorldState } from '../types/world';
 import {
   getCausalAncestry,
@@ -511,18 +525,18 @@ export function appendToLedger(
     id: resolvedId,
     year,
     month,
-    category: input.category,
+    category: internLedgerString(input.category),
     title: input.title,
     description: input.description,
     ...(input.primaryActorId ? { primaryActorId: input.primaryActorId } : {}),
     ...(input.secondaryActorId ? { secondaryActorId: input.secondaryActorId } : {}),
-    ...(input.realmId ? { realmId: input.realmId } : {}),
-    tags,
+    ...(input.realmId ? { realmId: internLedgerString(input.realmId) } : {}),
+    tags: Object.freeze(tags.map(internLedgerString)),
     ...(chainId ? { chainId } : {}),
     ...(causeEventId ? { causeEventId } : {}),
-    ...(rootCauseTag ? { rootCauseTag } : {}),
-    sourceSystem,
-    severity,
+    ...(rootCauseTag ? { rootCauseTag: internLedgerString(rootCauseTag) } : {}),
+    sourceSystem: internLedgerString(sourceSystem),
+    severity: internLedgerString(severity),
     ...(input.warRecord ? { warRecord: input.warRecord } : {}),
     meta: freezeMeta({
       ...freezeIdentitySnapshot(world, input.realmId, input.primaryActorId),

@@ -5617,7 +5617,7 @@ export function processDebtLeverageAndDefaults(
     const adminBaseFloor = realmBurgs.length <= 1 ? 0.25 : realmBurgs.length === 2 ? 0.45 : 0.75;
     const adminPerBurg = realmBurgs.length <= 1 ? 0.14 : 0.22;
     const adminPerCounty = realmBurgs.length <= 1 ? 0.10 : 0.18;
-    const administrationAndJustice = r1(
+    let administrationAndJustice = r1(
       (adminBaseFloor + realmBurgs.length * adminPerBurg + realmCountiesCount * adminPerCounty) *
         (1.1 - chanceryInfo.paperCoverage * 0.18) *
         austerityScale *
@@ -5680,7 +5680,7 @@ export function processDebtLeverageAndDefaults(
     const domesticLoanInterest = r1(budget.domesticDebtOwed * 0.006 * circuitMonths);
     const loanInterest = r1(domesticLoanInterest + externalBankInterest);
 
-    const recurringStateExpenses =
+    let recurringStateExpenses =
       civilListStipend +
       armyMaintenance +
       castleAndGarrisonUpkeep +
@@ -5895,6 +5895,27 @@ export function processDebtLeverageAndDefaults(
       }
     }
 
+    // B2 idle-vault carrying cost, folded INTO the cycle: reduces nextCrown and
+    // raises the admin expense accumulator so lastReport, periodEntry.closingCrownCash
+    // and fiscalSnapshotCu all reflect it in the SAME period.
+    const idleMonthlyOut = Math.max(60, armyMaintenance + castleAndGarrisonUpkeep + civilListStipend);
+    const idleCeiling = idleMonthlyOut * 12;
+    if (nextCrown > idleCeiling) {
+      const idleDecay = r1((nextCrown - idleCeiling) * 0.004);
+      if (idleDecay >= 0.1) {
+        nextCrown = r1(nextCrown - idleDecay);
+        administrationAndJustice = r1(administrationAndJustice + idleDecay);
+        recurringStateExpenses = r1(recurringStateExpenses + idleDecay);
+        recordRealmJournalEntry(realm, world, {
+          statementScope: 'Operating',
+          debitAccount: 'Idle Bullion Custody & Attrition Expense',
+          creditAccount: 'Crown Fisc Cash Vault',
+          amount: idleDecay,
+          memo: 'Carrying cost on idle vault reserves above 12 months of state outlays',
+          counterparty: 'Royal Treasury',
+        });
+      }
+    }
     realm.treasury = Math.max(0, r1(nextCrown));
     if (scholarAnnual > 0 && ((world.month || 1) === 1 || circuitMonths >= 12)) {
       const scholarPaid = !isBankrupt && budget.bankruptcyUntilYear <= world.currentYear && realm.treasury >= 5;
@@ -6262,30 +6283,6 @@ export function processDebtLeverageAndDefaults(
       const purity = economy.realmCoinPurity?.[realm.id] ?? 1.0;
 
       const hoardingDrag = Math.max(0, vault - 7500) * 0.65;
-      // Idle-vault carrying cost (B2): bullion above 12 months of expenses decays
-      // ~0.4%/mo (theft, corrosion, idle-capital opportunity cost). Real sink.
-      const monthlyOut = Math.max(
-        60,
-        (realm.budget?.lastReport?.armyMaintenance || 0) +
-          (realm.budget?.lastReport?.castleAndGarrisonUpkeep || 0) +
-          (realm.budget?.lastReport?.civilListStipend || 0)
-      );
-      const idleCeiling = monthlyOut * 12;
-      if (vault > idleCeiling) {
-        const decay = r1((vault - idleCeiling) * 0.004);
-        if (decay >= 0.1) {
-          realm.treasury = r1(Math.max(0, (realm.treasury || 0) - decay));
-          recordRealmBudgetExtra(realm, world, 'administrationAndJustice', decay);
-          recordRealmJournalEntry(realm, world, {
-            statementScope: 'Operating',
-            debitAccount: 'Idle Bullion Custody & Attrition Expense',
-            creditAccount: 'Crown Fisc Cash Vault',
-            amount: decay,
-            memo: 'Carrying cost on idle vault reserves above 12 months of state outlays',
-            counterparty: 'Royal Treasury',
-          });
-        }
-      }
       const circulating = Math.max(3500, Math.round(realmUrbanPop * 0.055 + totalCoffers * 3.0 - hoardingDrag));
       currency.vaultReserves = vault;
       currency.circulatingSupply = circulating;

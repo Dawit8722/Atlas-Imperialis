@@ -433,6 +433,8 @@ export interface Character {
   isOnPilgrimage?: boolean;
   pilgrimageReturnYear?: number;
   famineReliefActions?: number;
+  /** Perf: year this deceased character's runtime state was compacted. Genealogy, traits & heraldry survive. */
+  compactedAtYear?: number;
 }
 
 export type SkillPassionKey =
