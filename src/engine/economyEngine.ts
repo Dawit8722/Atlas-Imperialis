@@ -4485,7 +4485,10 @@ export function processDebtLeverageAndDefaults(
       market.lastMonthPrice = market.currentPrice;
 
       market.currentPrice = calculateMarketPrice(market, inflationFactor, 0.22);
-      monthlyTurnover += Math.min(market.monthlyProduction, market.monthlyConsumption) * market.currentPrice;
+      // Real (base-price) output volume for the GDP proxy. Cash still settles at
+      // currentPrice elsewhere; only the volume statistic is deflated so famine
+      // price spikes can't masquerade as growth.
+      monthlyTurnover += Math.min(market.monthlyProduction, market.monthlyConsumption) * (market.basePrice || market.currentPrice);
     }
 
     // REGIONAL TRADE HUB TRICKLE-RESTOCK:
