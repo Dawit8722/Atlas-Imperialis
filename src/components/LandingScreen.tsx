@@ -168,7 +168,7 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Atlas Imperialis Main Menu"
+      aria-label="RealmSmith Main Menu"
       className="fixed inset-0 z-[60] flex flex-col justify-between overflow-y-auto bg-[#090807] text-stone-100 select-none"
     >
       {/* Atmospheric Full-Bleed Backdrop with Pixel-Locked Live Candlelight Loop */}
@@ -212,8 +212,8 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
         <div className="flex items-center justify-between gap-4">
           <div className="flex items-center gap-3">
             <img
-              src="/atlas-imperialis-logo.png"
-              alt="Atlas Imperialis"
+              src="/realmsmith-logo.png?v=2"
+              alt="RealmSmith"
               decoding="async"
               referrerPolicy="no-referrer"
               className="h-9 w-9 sm:h-11 sm:w-11 object-contain drop-shadow-[0_6px_18px_rgba(0,0,0,0.85)]"
@@ -234,13 +234,13 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
           </button>
         </div>
 
-        {/* Center / Lower Split: Left CK3 Menu Stack · Right Prepared World Card */}
+        {/* Center / Lower Split: Left Chronicle Menu Stack · Right Prepared World Card */}
         <div className="my-auto flex flex-col gap-10 py-8 lg:flex-row lg:items-end lg:justify-between">
           {/* Left Navigation Column */}
           <div className="w-full max-w-[340px] space-y-6">
             <div className="space-y-3">
               <h1 className="font-cinzel text-4xl sm:text-5xl font-bold leading-[1.06] tracking-[0.04em] text-amber-100 drop-shadow-[0_8px_28px_rgba(0,0,0,0.9)]">
-                Atlas Imperialis
+                RealmSmith
               </h1>
               <div className="h-px w-28 bg-gradient-to-r from-amber-500/70 via-amber-400/30 to-transparent" />
             </div>

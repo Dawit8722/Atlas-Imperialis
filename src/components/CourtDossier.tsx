@@ -4,6 +4,7 @@ import { cloneWorldState } from '../utils/cloneWorldState';
 import { HeraldryShield } from './HeraldryShield';
 import { RoyalCouncilAdvisor } from './RoyalCouncilAdvisor';
 import { isCouncilOffice } from '../engine/childhoodAndCouncilEngine';
+import { STAT_LABELS, traitLabel } from '../utils/labels';
 import {
   BookOpen,
   Feather,
@@ -1411,23 +1412,23 @@ const CharacterDetailCard: React.FC<{
       {/* 5 Core Attributes */}
       <div className="grid grid-cols-5 divide-x divide-white/[0.07] border border-white/[0.07] rounded-md bg-stone-950/50 text-center font-mono tabular-nums text-[10px]">
         <div className="py-1.5">
-          <div className="text-stone-400">DIP</div>
+          <div className="text-stone-400">{STAT_LABELS.diplomacy}</div>
           <div className="font-bold text-stone-200 text-xs">{stats.diplomacy}</div>
         </div>
         <div className="py-1.5">
-          <div className="text-stone-400">MAR</div>
+          <div className="text-stone-400">{STAT_LABELS.martial}</div>
           <div className="font-bold text-stone-200 text-xs">{stats.martial}</div>
         </div>
         <div className="py-1.5">
-          <div className="text-stone-400">STE</div>
+          <div className="text-stone-400">{STAT_LABELS.stewardship}</div>
           <div className="font-bold text-stone-200 text-xs">{stats.stewardship}</div>
         </div>
         <div className="py-1.5">
-          <div className="text-stone-400">INT</div>
+          <div className="text-stone-400">{STAT_LABELS.intrigue}</div>
           <div className="font-bold text-stone-200 text-xs">{stats.intrigue}</div>
         </div>
         <div className="py-1.5">
-          <div className="text-stone-400">LRN</div>
+          <div className="text-stone-400">{STAT_LABELS.learning}</div>
           <div className="font-bold text-stone-200 text-xs">{stats.learning}</div>
         </div>
       </div>
@@ -1550,7 +1551,7 @@ const CharacterDetailCard: React.FC<{
                     (t) => t.id === tId || t.name.toLowerCase() === tId.toLowerCase()
                   );
                   const v17Def = getV17Trait(tId);
-                  const label = (def?.name || v17Def?.name || tId).replace(/_/g, ' ');
+                  const label = v17Def?.displayName || traitLabel(def?.name || tId);
                   return (
                     <span
                       key={`${tId}_${idx}`}

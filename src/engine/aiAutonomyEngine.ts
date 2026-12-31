@@ -121,6 +121,8 @@ import {
   recordBehaviorChannel,
   selectRegulationStrategy,
 } from './dispositionEngine';
+import { buildAiUtilityContext, type UtilityContext } from './ai/goalCatalog';
+import { getConsentScore } from './ai/theoryOfMindEngine';
 
 export interface AITickContext {
   idx: WorldTickIndex;
@@ -134,6 +136,8 @@ export interface AITickContext {
   countiesByRealm: Map<string, County[]>;
   borderRivalsByRealm: Map<string, Set<string>>;
   loansByRealm: Map<string, Array<{ bank: BankInstitution; loan: BankLoan }>>;
+  /** WA1: Shared unified UtilityContext per realm consumed across all ~12 reactive scorers. */
+  utilityByRealm: Map<string, UtilityContext>;
 }
 
 export function isPlayerControlledRealm(world: WorldState, realm: Realm): boolean {
@@ -273,6 +277,21 @@ export function buildAITickContext(w: WorldState, existingIdx?: WorldTickIndex):
     }
   }
 
+  const utilityByRealm = new Map<string, UtilityContext>();
+  for (const r of w.realms || []) {
+    const realmBurgs = idx.burgsByRealm.get(r.id) || [];
+    const monarch = r.rulerId ? idx.charById.get(r.rulerId) : undefined;
+    const isAtWar = (warsByRealm.get(r.id)?.length || 0) > 0;
+    utilityByRealm.set(
+      r.id,
+      buildAiUtilityContext(w, r, {
+        realmBurgs,
+        monarch: monarch && monarch.isAlive !== false ? monarch : undefined,
+        isAtWar,
+      })
+    );
+  }
+
   return {
     idx,
     marketsByBurg,
@@ -285,6 +304,7 @@ export function buildAITickContext(w: WorldState, existingIdx?: WorldTickIndex):
     countiesByRealm,
     borderRivalsByRealm,
     loansByRealm,
+    utilityByRealm,
   };
 }
 
@@ -308,19 +328,20 @@ export function stepAIBudgetAndDebt(realm: Realm, w: WorldState, ctx: AITickCont
   const budget = ensureRealmBudget(realm, w);
   const monarch = getLivingMonarch(realm, ctx);
   const isAtWar = isRealmAtWar(realm.id, ctx);
-  const minReserve = getScaledMinReserve(realm, isAtWar);
+  const uCtx = ctx.utilityByRealm?.get(realm.id);
+  const minReserve = Math.round(getScaledMinReserve(realm, isAtWar) * (uCtx?.needsCash ? 1.15 : 1.0));
   const burgs = ctx.idx.burgsByRealm.get(realm.id) || [];
   const factions = ctx.factionsByRealm.get(realm.id) || [];
 
-  let hasFamine = false;
-  let maxUnrest = 0;
+  let hasFamine = Boolean(uCtx?.hasFamine);
+  let maxUnrest = uCtx?.maxUnrest ?? 0;
   for (const b of burgs) {
     if (b.foodSecurity === 'FAMINE' || b.isStarving) hasFamine = true;
     if ((b.unrest || 0) > maxUnrest) maxUnrest = b.unrest || 0;
   }
 
   let hasActiveFactionThreat = false;
-  let threatScore = isAtWar ? 1.0 : 0.0;
+  let threatScore = isAtWar ? 1.0 : uCtx?.needsDefense ? 0.72 : 0.0;
   for (const f of factions) {
     if (f.ultimatumIssued || f.members.length >= 2) {
       hasActiveFactionThreat = true;
@@ -344,8 +365,9 @@ export function stepAIBudgetAndDebt(realm: Realm, w: WorldState, ctx: AITickCont
   // 1. Army Maintenance Mothballing & Deficit Troop Retrenchment
   budget.armyMaintenanceRate = isAtWar || hasActiveFactionThreat || threatScore > 0.7 ? 1.0 : 0.55;
   const netBalance = budget.lastReport?.netBalance || 0;
+  const fiscalWeight = uCtx?.roiWeights.fiscal ?? 1.0;
   const sustainableMaAFloor = Math.max(200, burgs.length * 95);
-  const fiscalCap = monarch ? computeFiscalMenAtArmsCap(realm, monarch, w) : sustainableMaAFloor;
+  const fiscalCap = monarch ? Math.round(computeFiscalMenAtArmsCap(realm, monarch, w) * (uCtx?.needsDefense ? 1.1 : fiscalWeight > 1.25 ? 0.92 : 1.0)) : sustainableMaAFloor;
   const targetCeiling = Math.max(sustainableMaAFloor, fiscalCap);
 
   if (monarch && (monarch.menAtArms || 0) > targetCeiling) {
@@ -719,7 +741,9 @@ function pickBestUpgradeSlotForBurg(
     if (totalCost > availableGold) continue;
 
     const netTaxRoi = (nextLvl.taxBonus || 0) - (nextLvl.monthlyGoldUpkeep || 0) * 0.65;
-    let score = 10 + netTaxRoi * 1.8 + (nextLvl.devGrowthYr || 0) * 36;
+    const uCtx = burg.stateId ? ctx.utilityByRealm?.get(burg.stateId) : undefined;
+    const rw = uCtx?.roiWeights;
+    let score = 10 + netTaxRoi * 1.8 * (rw?.fiscal ?? 1.0) + (nextLvl.devGrowthYr || 0) * 36 * (rw?.civic ?? 1.0);
     if ((nextLvl.carryingCapBonus || 0) > 0 && nearCap) {
       score += Math.min(24, (nextLvl.carryingCapBonus || 0) / 250);
     }
@@ -728,15 +752,17 @@ function pickBestUpgradeSlotForBurg(
       score -= 14;
     }
     const isBeaconOnly = slotDef.id === 'fp_beacon' || slotDef.id === 'bf_beacons' || slotDef.id === 'mh_watchtower';
-    if (needsFood && FOOD_SLOT_IDS.has(slotDef.id)) score += 25;
-    if (hasMilitaryThreat && !isBeaconOnly && (MILITARY_SLOT_IDS.has(slotDef.id) || slotDef.category === 'military')) {
-      score += 22;
+    if ((needsFood || uCtx?.hasFamine) && FOOD_SLOT_IDS.has(slotDef.id)) {
+      score += Math.round(25 * (rw?.food ?? 1.0));
+    }
+    if ((hasMilitaryThreat || uCtx?.needsDefense) && !isBeaconOnly && (MILITARY_SLOT_IDS.has(slotDef.id) || slotDef.category === 'military')) {
+      score += Math.round(22 * (rw?.military ?? 1.0));
     } else if (hasMilitaryThreat && isBeaconOnly && cur.level === 0) {
       score += 6;
     }
     if (isTradeHub && (TRADE_MARITIME_SLOT_IDS.has(slotDef.id) || slotDef.category === 'maritime')) {
       const harborLvlPenalty = slotDef.id === 'tp_harbor' && cur.level >= 2 ? 16 : 0;
-      score += 18 + Math.round((econProfile.tradeVolumeMult - 1) * 10) - harborLvlPenalty;
+      score += Math.round((18 + Math.round((econProfile.tradeVolumeMult - 1) * 10) - harborLvlPenalty) * (rw?.trade ?? 1.0));
     }
     if (needsToolsOrPaper && INDUSTRY_CIVIC_SLOT_IDS.has(slotDef.id)) score += 15;
     // Boost slots that relieve critically depleted raw-material bottlenecks (<= 0.1 stockpile)
@@ -791,6 +817,7 @@ export function stepAISettlementDevelopment(realm: Realm, w: WorldState, ctx: AI
   if (realmBurgs.length === 0) return;
 
   const isAtWar = isRealmAtWar(realm.id, ctx);
+  const uCtx = ctx.utilityByRealm?.get(realm.id);
   const minReserve = getScaledMinReserve(realm, isAtWar);
   const monarch = getLivingMonarch(realm, ctx);
   const crownArch = getArchetypeBehavioralProfile(monarch?.aiArchetype);
@@ -814,9 +841,13 @@ export function stepAISettlementDevelopment(realm: Realm, w: WorldState, ctx: AI
 
     // Hard Deficit Guardrail: realms bleeding >50g/month halt Crown construction & multi-hundred-gold rebuilds
     const blockHeavyCrownCapex = netBalance < -50;
-    const deficitSpendMultiplier = netBalance < 0 ? Math.max(0.25, 1 + netBalance / 65) : 1.0;
+    const deficitSpendMultiplier =
+      (netBalance < 0 ? Math.max(0.25, 1 + netBalance / 65) : 1.0) *
+      (uCtx?.needsRecovery ? 0.9 : uCtx && uCtx.roiWeights.fiscal > 1.25 ? 0.95 : 1.0);
     const effectiveMinReserve =
-      netBalance < 0 ? Math.max(minReserve, Math.round(Math.abs(netBalance) * 10)) : minReserve;
+      netBalance < 0
+        ? Math.max(minReserve, Math.round(Math.abs(netBalance) * 10))
+        : Math.round(minReserve * (uCtx?.needsCash ? 1.15 : 1.0));
     const maxSingleProjectSpend =
       netBalance < 0
         ? Math.max(180, Math.round(grossRev * 5 * deficitSpendMultiplier))
@@ -1108,9 +1139,10 @@ export function stepAIMilitaryAndMercenaries(realm: Realm, w: WorldState, ctx: A
   }
 
   const wars = ctx.warsByRealm.get(realm.id) || [];
+  const uCtx = ctx.utilityByRealm?.get(realm.id);
   const activeFieldArmies = realmArmies.filter((a) => !a.isReturning && !a.isGarrison);
   const primaryArmy = activeFieldArmies.sort((a, b) => b.strength - a.strength)[0];
-  const minReserve = getScaledMinReserve(realm, true);
+  const minReserve = Math.round(getScaledMinReserve(realm, true) * (uCtx?.needsDefense ? 0.85 : 1.0));
 
   // Check if enemy holds any Tier 2+ fortified burgs
   let enemyHasFortress = false;
@@ -1152,7 +1184,8 @@ export function stepAIMilitaryAndMercenaries(realm: Realm, w: WorldState, ctx: A
   const siegeCount = regs.filter((r) => r.category === 'Siege').reduce((s, r) => s + r.count, 0);
   const treasury = realm.treasury || 0;
   const netBalance = realm.budget?.lastReport?.netBalance ?? 0;
-  const fiscalCap = computeFiscalMenAtArmsCap(realm, monarch, w);
+  const militaryWeight = uCtx?.roiWeights.military ?? 1.0;
+  const fiscalCap = Math.round(computeFiscalMenAtArmsCap(realm, monarch, w) * Math.max(0.85, Math.min(1.2, militaryWeight)));
   const currentMaA = monarch.menAtArms || 0;
 
   if (netBalance >= -50 && currentMaA < fiscalCap && treasury > 220 && primaryArmy) {
@@ -1162,7 +1195,8 @@ export function stepAIMilitaryAndMercenaries(realm: Realm, w: WorldState, ctx: A
     } else {
       const counts: Record<string, number> = {};
       for (const r of regs) counts[r.category] = (counts[r.category] || 0) + r.count;
-      if ((counts.Infantry || 0) < 100 && hasSteelArms && treasury - 40 >= minReserve) desiredCat = 'Infantry';
+      const desiredInfFloor = uCtx?.needsDefense ? 120 : 100;
+      if ((counts.Infantry || 0) < desiredInfFloor && hasSteelArms && treasury - 40 >= minReserve) desiredCat = 'Infantry';
       else if ((counts.Ranged || 0) < 100 && hasCrossbowBolts && treasury - 30 >= minReserve) desiredCat = 'Ranged';
       else if ((counts.Cavalry || 0) < 100 && hasWarhorses && treasury - 75 >= minReserve) desiredCat = 'Cavalry';
       else if ((counts.CulturalSpecial || 0) < 100 && hasSteelArms && treasury - 85 >= minReserve) desiredCat = 'CulturalSpecial';
@@ -1381,11 +1415,14 @@ export function stepAITradeAndEmbargoes(realm: Realm, w: WorldState, ctx: AITick
   const currentEmbargoes = new Set<string>(realm.embargoedRealmIds || []);
   let embargoChanged = false;
 
+  const uCtx = ctx.utilityByRealm?.get(realm.id);
+  const embargoRelThreshold = uCtx && uCtx.roiWeights.trade >= 1.2 ? -72 : -65;
+
   for (const other of w.realms || []) {
     if (other.id === realm.id) continue;
     const rel = RealmDiplomacyEngine.getRealmRelation(realm.id, other.id, w);
     const isEnemy = warEnemies.has(other.id) || (realm.enemyRealmIds || []).includes(other.id);
-    if (isEnemy || rel <= -65) {
+    if (isEnemy || rel <= embargoRelThreshold) {
       if (!currentEmbargoes.has(other.id)) {
         currentEmbargoes.add(other.id);
         embargoChanged = true;
@@ -1414,22 +1451,24 @@ export function stepAIEstatesManagement(realm: Realm, w: WorldState, ctx: AITick
   if (!rs) return;
 
   const isAtWar = isRealmAtWar(realm.id, ctx);
+  const uCtx = ctx.utilityByRealm?.get(realm.id);
   const monarch = getLivingMonarch(realm, ctx);
   const traits = new Set(monarch ? collectAllCharacterTraits(monarch) : []);
   const isZealous = traits.has('Zealous') || traits.has('Religious Zealot');
+  const appeasementThreshold = uCtx?.needsLegitimacy ? 36 : 32;
 
   // 1. Crisis Appeasement
   const kinds: Array<'Nobility' | 'Clergy' | 'Burghers'> = ['Nobility', 'Clergy', 'Burghers'];
   for (const kind of kinds) {
     const estate = rs.estates[kind];
-    if (estate.loyalty < 32 && estate.grantedPrivilegeIds.length < 3 && rs.crownLand >= 5) {
+    if (estate.loyalty < appeasementThreshold && estate.grantedPrivilegeIds.length < 3 && rs.crownLand >= 5) {
       const preferredOrder: string[] =
         kind === 'Nobility'
           ? isAtWar
             ? ['nobility_levy_rights', 'nobility_primacy']
             : ['nobility_primacy', 'nobility_levy_rights']
           : kind === 'Burghers'
-          ? (realm.treasury || 0) < 150
+          ? uCtx?.needsCash || (realm.treasury || 0) < 150
             ? ['burghers_indebted', 'burghers_free_enterprise']
             : ['burghers_free_enterprise', 'burghers_indebted']
           : isZealous || (monarch?.piety || 0) < 20
@@ -1535,6 +1574,13 @@ export function stepAILifestylePerks(realm: Realm, w: WorldState, ctx: AITickCon
         (hasCoalitionRisk ? 7 : 0),
     };
     scores[arch.preferredLifestyle] += 7;
+    const uCtx = ctx.utilityByRealm?.get(realm.id);
+    if (uCtx) {
+      scores.Martial += Math.round((uCtx.roiWeights.military - 1) * 4);
+      scores.Stewardship += Math.round((uCtx.roiWeights.fiscal - 1) * 4);
+      scores.Diplomacy += Math.round((uCtx.roiWeights.diplomacy - 1) * 4);
+      scores.Learning += Math.round((uCtx.roiWeights.civic - 1) * 3);
+    }
     const cultProfile = CultureEngine.getCompiledCulture(w, monarch.cultureId || realm.cultureId || realm.culture);
     if (cultProfile?.preferredLifestyleDomain) {
       scores[cultProfile.preferredLifestyleDomain] += 6;
@@ -1713,19 +1759,20 @@ export function stepAICouncilTasks(realm: Realm, w: WorldState, ctx: AITickConte
   }
 
   const arch = getArchetypeBehavioralProfile(monarch?.aiArchetype);
+  const uCtx = ctx.utilityByRealm?.get(realm.id);
 
   // Core 5 seats
   realm.councilTasks.Marshal =
     maxUnrest >= 38
       ? 'suppress_unrest'
-      : isAtWar || hasBorderThreat || arch.warDesireMult >= 1.25
+      : isAtWar || hasBorderThreat || uCtx?.needsDefense || arch.warDesireMult >= 1.25
       ? 'train_levies'
       : 'patrol_roads';
 
   realm.councilTasks.Steward =
     mintPurity < 98
       ? 'stabilize_coinage'
-      : (realm.treasury || 0) < 160 || hasLoans || arch.preferredTaxMaxIdx >= 3
+      : (realm.treasury || 0) < 160 || hasLoans || uCtx?.needsCash || arch.preferredTaxMaxIdx >= 3
       ? 'collect_taxes'
       : 'promote_development';
 
@@ -1739,11 +1786,11 @@ export function stepAICouncilTasks(realm: Realm, w: WorldState, ctx: AITickConte
   realm.councilTasks.Chancellor =
     maxAE >= 30 || (realm.tradePactRealmIds || []).length === 0
       ? 'foreign_affairs'
-      : hasDisgruntledVassal || hasFactionTension
+      : hasDisgruntledVassal || hasFactionTension || uCtx?.needsLegitimacy
       ? 'domestic_harmony'
       : 'crown_prestige';
 
-  realm.councilTasks['Court Chaplain'] = lowFood
+  realm.councilTasks['Court Chaplain'] = lowFood || uCtx?.needsRecovery
     ? 'bless_harvests'
     : hasNobleYouth
     ? 'tutor_youths'
@@ -1882,7 +1929,8 @@ export function stepAICouncilBills(realm: Realm, w: WorldState, ctx: AITickConte
         }
       | undefined;
 
-    if (crownLand < 30 || (arch.reformBias === 'appease' && crownLand < 42)) {
+    const uCtx = ctx.utilityByRealm?.get(realm.id);
+    if (crownLand < (uCtx?.needsLegitimacy ? 36 : 30) || (arch.reformBias === 'appease' && crownLand < 42)) {
       const leadingDuke = (ctx.idx.livingByRealm.get(realm.id) || [])
         .filter((c) => c.id !== monarch.id && (c.titleTier === 'Duke' || c.role === 'Vassal Duke'))
         .sort((a, b) => (b.prestige || 0) - (a.prestige || 0))[0];
@@ -2062,7 +2110,10 @@ export function stepAIDynasticStatecraft(realm: Realm, w: WorldState, ctx: AITic
   const monarch = getLivingMonarch(realm, ctx);
   const realmChars = ctx.idx.livingByRealm.get(realm.id) || [];
   const isAtWar = isRealmAtWar(realm.id, ctx);
-  const minReserve = getScaledMinReserve(realm, isAtWar);
+  const uCtx = ctx.utilityByRealm?.get(realm.id);
+  const minReserve = Math.round(
+    getScaledMinReserve(realm, isAtWar) * (uCtx?.needsLegitimacy ? 0.9 : uCtx?.needsCash ? 1.15 : 1.0)
+  );
 
   // 1. Cashing In hooksHeld against Monarch / Liege
   for (const ch of realmChars) {
@@ -2317,9 +2368,10 @@ export function stepAIDiplomacyAndGrandStrategy(realm: Realm, w: WorldState, ctx
 
   RealmDiplomacyEngine.ensureRealmDiplomacy(w);
   const isAtWar = isRealmAtWar(realm.id, ctx);
-  const minReserve = getScaledMinReserve(realm, isAtWar);
+  const uCtx = ctx.utilityByRealm?.get(realm.id);
+  const minReserve = Math.round(getScaledMinReserve(realm, isAtWar) * (uCtx?.needsCash ? 1.1 : 1.0));
   const arch = getArchetypeBehavioralProfile(monarch.aiArchetype);
-  const aggressionBias = evaluateDispositionBias(monarch, 'war_utility', w, arch.warDesireMult);
+  const aggressionBias = evaluateDispositionBias(monarch, 'war_utility', w, arch.warDesireMult * (uCtx?.riskAppetite ?? 1.0));
   const memory = getOrCreateRealmMemory(realm, w);
   const maxAllies = RealmDiplomacyEngine.getMaxAlliancesForRealm(realm.id, w);
   const currentAllies = (realm.alliedRealmIds || []).length;
@@ -2354,13 +2406,16 @@ export function stepAIDiplomacyAndGrandStrategy(realm: Realm, w: WorldState, ctx
       }));
     const capRatio = Math.max(0.25, myBurgs.length / Math.max(1, otherBurgs.length));
     const grudge = harms.length > 0 ? computeDecayedGrudgeScore(harms, capRatio) : 0;
+    // WA3 Theory-of-Mind: ledger-derived trust & oathbreaker/trucebreaker reputation gates diplomatic consent
+    const consentToUs = getConsentScore(w, realm.id, other.id);
 
     // (a) Forge Alliance with friendly peers when below alliance cap (especially if threatened or AE is high)
     if (
       !isAllied &&
       !isRival &&
       currentAllies < maxAllies &&
-      rel >= 38 &&
+      rel >= (uCtx?.needsDefense ? 30 : 38) &&
+      consentToUs >= 30 &&
       grudge < 0.25 &&
       checkVerbInvariants('propose_defensive_alliance', w, { realmId: realm.id, actorId: monarch.id }).ok
     ) {
@@ -2388,8 +2443,9 @@ export function stepAIDiplomacyAndGrandStrategy(realm: Realm, w: WorldState, ctx
     if (
       !isRival &&
       !(realm.tradePactRealmIds || []).includes(other.id) &&
-      rel >= 12 &&
-      (memory.persona.mercantile >= 0.4 || (realm.treasury || 0) < 220) &&
+      rel >= (uCtx && uCtx.roiWeights.trade >= 1.2 ? 8 : 12) &&
+      consentToUs >= 22 &&
+      (memory.persona.mercantile >= 0.4 || uCtx?.needsCash || (realm.treasury || 0) < 220) &&
       checkVerbInvariants('propose_trade_pact', w, { realmId: realm.id, actorId: monarch.id }).ok
     ) {
       const res = RealmDiplomacyEngine.signTradePact(realm.id, other.id, w, false);
@@ -2798,6 +2854,8 @@ export function stepFaithTradeAndTabooFriction(realm: Realm, w: WorldState, ctx:
   const forbidden = (bs?.material?.forbiddenGoods || []).map((g) => String(g).toLowerCase()).filter(Boolean);
   if (forbidden.length === 0) return;
 
+  const uCtx = ctx.utilityByRealm?.get(realm.id);
+  const seizureChance = uCtx?.needsLegitimacy ? 0.13 : 0.10;
   const realmBurgs = ctx.idx.burgsByRealm.get(realm.id) || [];
   for (const b of realmBurgs) {
     const mkt = ctx.marketsByBurg.get(b.id);
@@ -2808,7 +2866,7 @@ export function stepFaithTradeAndTabooFriction(realm: Realm, w: WorldState, ctx:
       if ((cm.stockpile || 0) <= 0.5) continue;
       // Religious prohibition raises contraband friction & price premium while throttling throughput
       cm.currentPrice = Math.round(Math.min(cm.basePrice * 2.4, cm.currentPrice * 1.06) * 100) / 100;
-      if (worldRand(w, 'faith_taboo', b.id, goodName) < 0.10) {
+      if (worldRand(w, 'faith_taboo', b.id, goodName) < seizureChance) {
         // Real Contraband Seizure: deduct actual supply & spike black-market premium (+15% to +35%)
         const seizedUnits = Math.max(0.5, Math.round((cm.stockpile || 0) * 0.28 * 10) / 10);
         cm.stockpile = Math.max(0, Math.round(((cm.stockpile || 0) - seizedUnits) * 10) / 10);
@@ -2869,17 +2927,19 @@ export function stepAINavalStrategy(realm: Realm, w: WorldState, ctx: AITickCont
   if (ports.length === 0) return;
 
   const isAtWar = isRealmAtWar(realm.id, ctx);
+  const uCtx = ctx.utilityByRealm?.get(realm.id);
   const minReserve = getScaledMinReserve(realm, isAtWar);
   const treasury = realm.treasury || 0;
   if (treasury < minReserve + 120) return;
 
   const realmFleets = (w.fleets || []).filter((f) => f.realmId === realm.id);
   const totalShips = realmFleets.reduce((sum, f) => sum + countTotalShips(f.ships), 0);
-  const targetShips = Math.min(20, Math.max(3, ports.length * 2 + (isAtWar ? 4 : 0)));
+  const fleetWeightBonus = uCtx && uCtx.roiWeights.trade >= 1.25 ? 2 : uCtx?.needsDefense ? 2 : 0;
+  const targetShips = Math.min(20, Math.max(3, ports.length * 2 + (isAtWar ? 4 : 0) + fleetWeightBonus));
   if (totalShips >= targetShips) return;
 
   const bestPort = ports[0];
-  const shipClass = isAtWar ? 'carrack' : totalShips < 2 ? 'cog' : 'galley';
+  const shipClass = isAtWar || uCtx?.needsDefense ? 'carrack' : totalShips < 2 ? 'cog' : 'galley';
   const res = commissionShipsAtPort(w, realm.id, bestPort.id, shipClass, 1);
   if (res.success) {
     appendToLedger(w, {

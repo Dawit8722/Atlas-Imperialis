@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "./canonicalLedgerEngine";
 import type {
   Burg,
   BurgBuildingSlotState,
@@ -3340,7 +3341,7 @@ export function constructOrUpgradeBespokeSlot(
     })
   ) {
     if (!world.history) world.history = [];
-    world.history.push({
+    pushHistoricalEvent(world, {
       id: nextDeterministicId(world, `hist_build_start_${burg.id}_${slotId}`),
       year: curYear,
       title: isWonder
@@ -3411,7 +3412,7 @@ function finalizeBuildingProject(burg: Burg, proj: ConstructionProject, world: W
   ) {
     const elapsedYears = Math.max(0.5, (world.currentYear || proj.startedYear) - proj.startedYear);
     if (!world.history) world.history = [];
-    world.history.push({
+    pushHistoricalEvent(world, {
       id: nextDeterministicId(world, `hist_build_done_${burg.id}_${proj.slotId}`),
       year: world.currentYear || 1000,
       title: proj.isWonder
@@ -3449,7 +3450,7 @@ export function stepConstructionQueues(world: WorldState, monthsDelta: number = 
         const newRealm = (world.realms || []).find((r) => r.id === burg.stateId);
         if (proj.kind === 'ship') {
           if (!world.history) world.history = [];
-          world.history.push({
+          pushHistoricalEvent(world, {
             id: nextDeterministicId(world, `hist_ship_scuttled_${burg.id}`),
             year: world.currentYear || 1042,
             title: `Hull Scuttled at ${burg.name}`,
@@ -3470,7 +3471,7 @@ export function stepConstructionQueues(world: WorldState, monthsDelta: number = 
         proj.pausedReason = 'Stalled (Change of Rule)';
         if (proj.isWonder || proj.kind === 'grand_project') {
           if (!world.history) world.history = [];
-          world.history.push({
+          pushHistoricalEvent(world, {
             id: nextDeterministicId(world, `hist_wonder_transfer_${burg.id}`),
             year: world.currentYear || 1042,
             title: `Grand Project Seized: ${proj.name}`,
@@ -3531,7 +3532,7 @@ export function stepConstructionQueues(world: WorldState, monthsDelta: number = 
           })
         ) {
           if (!world.history) world.history = [];
-          world.history.push({
+          pushHistoricalEvent(world, {
             id: nextDeterministicId(world, `hist_ship_launch_${burg.id}`),
             year: world.currentYear || 1042,
             title: `Warship Launched: ${proj.name} at ${burg.name}`,
@@ -3618,7 +3619,7 @@ export function applyWarDevastationToBurg(
       refugeeNote = ` Approximately ${displaced.toLocaleString()} displaced refugees fled toward ${destBurg.name}.`;
     }
     if (!world.history) world.history = [];
-    world.history.push({
+    pushHistoricalEvent(world, {
       id: nextDeterministicId(world, 'hist_dev_evt'),
       year: world.currentYear || 1042,
       title: `Severe Ruin at ${burg.name}`,
@@ -4196,6 +4197,6 @@ export function advanceSettlementDevelopmentYear(world: WorldState, yearsDelta: 
 
   const miningEvents = advanceMiningEconomyYear(world, dt);
   if (miningEvents.length > 0 && world.history) {
-    world.history.push(...miningEvents);
+    pushHistoricalEvent(world, ...miningEvents);
   }
 }

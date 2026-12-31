@@ -69,7 +69,7 @@ const LoadingEmblemVisual: React.FC<{ variant: LoadingEmblemId }> = ({ variant }
           <svg
             aria-hidden="true"
             viewBox="0 0 240 240"
-            className="atlas-compass-seek pointer-events-none absolute inset-0 w-full h-full"
+            className="realmsmith-compass-seek pointer-events-none absolute inset-0 w-full h-full"
           >
             <polygon
               points="120,16 126,34 120,30 114,34"
@@ -143,7 +143,7 @@ const LoadingEmblemVisual: React.FC<{ variant: LoadingEmblemId }> = ({ variant }
           <svg
             aria-hidden="true"
             viewBox="0 0 240 240"
-            className="atlas-sweep-slow pointer-events-none absolute inset-0 w-full h-full"
+            className="realmsmith-sweep-slow pointer-events-none absolute inset-0 w-full h-full"
           >
             <circle
               cx="120"
@@ -160,7 +160,7 @@ const LoadingEmblemVisual: React.FC<{ variant: LoadingEmblemId }> = ({ variant }
           <svg
             aria-hidden="true"
             viewBox="0 0 240 240"
-            className="atlas-sweep-mid pointer-events-none absolute inset-0 w-full h-full"
+            className="realmsmith-sweep-mid pointer-events-none absolute inset-0 w-full h-full"
           >
             <circle
               cx="120"
@@ -176,7 +176,7 @@ const LoadingEmblemVisual: React.FC<{ variant: LoadingEmblemId }> = ({ variant }
           <svg
             aria-hidden="true"
             viewBox="0 0 240 240"
-            className="atlas-sweep-fast pointer-events-none absolute inset-0 w-full h-full"
+            className="realmsmith-sweep-fast pointer-events-none absolute inset-0 w-full h-full"
           >
             <circle cx="120" cy="44" r="2.1" fill="rgba(254, 243, 199, 0.85)" />
             <circle cx="120" cy="196" r="1.6" fill="rgba(251, 191, 36, 0.65)" />
@@ -190,15 +190,15 @@ const LoadingEmblemVisual: React.FC<{ variant: LoadingEmblemId }> = ({ variant }
           {/* Expanding concentric brass chart ripples */}
           <div
             aria-hidden="true"
-            className="atlas-ripple-a pointer-events-none absolute inset-1 rounded-full border border-amber-400/40"
+            className="realmsmith-ripple-a pointer-events-none absolute inset-1 rounded-full border border-amber-400/40"
           />
           <div
             aria-hidden="true"
-            className="atlas-ripple-b pointer-events-none absolute inset-1 rounded-full border border-amber-300/35"
+            className="realmsmith-ripple-b pointer-events-none absolute inset-1 rounded-full border border-amber-300/35"
           />
           <div
             aria-hidden="true"
-            className="atlas-ripple-c pointer-events-none absolute inset-1 rounded-full border border-amber-500/30"
+            className="realmsmith-ripple-c pointer-events-none absolute inset-1 rounded-full border border-amber-500/30"
           />
 
           {/* Subtle meridian frame + rotating sextant arc */}
@@ -247,7 +247,7 @@ const LoadingEmblemVisual: React.FC<{ variant: LoadingEmblemId }> = ({ variant }
           <svg
             aria-hidden="true"
             viewBox="0 0 240 240"
-            className="atlas-sweep-mid pointer-events-none absolute inset-0 w-full h-full"
+            className="realmsmith-sweep-mid pointer-events-none absolute inset-0 w-full h-full"
           >
             <circle
               cx="120"
@@ -271,7 +271,7 @@ const LoadingEmblemVisual: React.FC<{ variant: LoadingEmblemId }> = ({ variant }
           <svg
             aria-hidden="true"
             viewBox="0 0 240 240"
-            className="atlas-ring-spin pointer-events-none absolute inset-0 w-full h-full"
+            className="realmsmith-ring-spin pointer-events-none absolute inset-0 w-full h-full"
           >
             <circle
               cx="120"
@@ -323,7 +323,7 @@ const LoadingEmblemVisual: React.FC<{ variant: LoadingEmblemId }> = ({ variant }
           <svg
             aria-hidden="true"
             viewBox="0 0 240 240"
-            className="atlas-ring-spin-reverse pointer-events-none absolute inset-0 w-full h-full"
+            className="realmsmith-ring-spin-reverse pointer-events-none absolute inset-0 w-full h-full"
           >
             <circle
               cx="120"
@@ -363,7 +363,7 @@ export interface AtlasLoadingOverlayProps {
 export const AtlasLoadingOverlay: React.FC<AtlasLoadingOverlayProps> = ({
   visible,
   fading = false,
-  title = 'Forging Atlas Imperialis',
+  title = 'Forging RealmSmith',
   subtitle = 'Simulating pre-history before the chronicle opens',
   percent = 0,
   currentYear,
@@ -416,7 +416,7 @@ export const AtlasLoadingOverlay: React.FC<AtlasLoadingOverlayProps> = ({
         {/* Soft Pulsing Radial Halo */}
         <div
           aria-hidden="true"
-          className="atlas-glow-pulse pointer-events-none absolute inset-6 rounded-full"
+          className="realmsmith-glow-pulse pointer-events-none absolute inset-6 rounded-full"
           style={{
             background:
               'radial-gradient(circle, rgba(245, 178, 72, 0.32) 0%, rgba(217, 119, 6, 0.08) 55%, rgba(0,0,0,0) 75%)',
@@ -427,25 +427,25 @@ export const AtlasLoadingOverlay: React.FC<AtlasLoadingOverlayProps> = ({
 
         {/* Animated Crest Logo */}
         <img
-          src="/atlas-imperialis-logo.png"
-          alt="Atlas Imperialis"
+          src="/realmsmith-logo.png?v=2"
+          alt="RealmSmith"
           draggable={false}
-          className="atlas-logo-breathe relative z-10 w-36 h-36 sm:w-40 sm:h-40 object-contain drop-shadow-[0_12px_32px_rgba(0,0,0,0.85)]"
+          className="realmsmith-logo-breathe relative z-10 w-36 h-36 sm:w-40 sm:h-40 object-contain drop-shadow-[0_12px_32px_rgba(0,0,0,0.85)]"
         />
       </div>
 
       {/* Title & Status Copy */}
       <div className="mt-4 flex flex-col items-center text-center px-6 max-w-md">
         <p className="font-cinzel text-lg sm:text-xl font-bold tracking-[0.16em] uppercase text-amber-200">
-          Atlas Imperialis
+          RealmSmith
         </p>
 
         <div className="mt-2.5 flex items-center gap-1.5 text-xs sm:text-sm font-medium tracking-wide text-stone-200">
           <span>{title}</span>
           <span className="inline-flex items-center gap-0.5 ml-0.5" aria-hidden="true">
-            <span className="atlas-dot-1 w-1 h-1 rounded-full bg-amber-400 inline-block" />
-            <span className="atlas-dot-2 w-1 h-1 rounded-full bg-amber-400 inline-block" />
-            <span className="atlas-dot-3 w-1 h-1 rounded-full bg-amber-400 inline-block" />
+            <span className="realmsmith-dot-1 w-1 h-1 rounded-full bg-amber-400 inline-block" />
+            <span className="realmsmith-dot-2 w-1 h-1 rounded-full bg-amber-400 inline-block" />
+            <span className="realmsmith-dot-3 w-1 h-1 rounded-full bg-amber-400 inline-block" />
           </span>
         </div>
 
@@ -458,7 +458,7 @@ export const AtlasLoadingOverlay: React.FC<AtlasLoadingOverlayProps> = ({
           <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-stone-800/90 border border-amber-500/20">
             {indeterminate ? (
               <div
-                className="atlas-progress-shimmer absolute inset-y-0 left-0 w-2/5 rounded-full"
+                className="realmsmith-progress-shimmer absolute inset-y-0 left-0 w-2/5 rounded-full"
                 style={{
                   background:
                     'linear-gradient(90deg, rgba(217,119,6,0) 0%, rgba(245,158,11,0.9) 50%, rgba(253,230,138,0) 100%)',
@@ -474,7 +474,7 @@ export const AtlasLoadingOverlay: React.FC<AtlasLoadingOverlayProps> = ({
                 }}
               >
                 <div
-                  className="atlas-progress-shimmer absolute inset-y-0 left-0 w-1/2"
+                  className="realmsmith-progress-shimmer absolute inset-y-0 left-0 w-1/2"
                   style={{
                     background:
                       'linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.45) 50%, rgba(255,255,255,0) 100%)',

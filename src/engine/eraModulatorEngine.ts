@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "./canonicalLedgerEngine";
 import type { ActiveWar, Character, HistoricalEvent, Realm, WorldState } from '../types/world';
 
 type EraModulatorId = NonNullable<WorldState['activeEraModulator']>['id'];
@@ -130,7 +131,7 @@ export function stepEraModulator(
     if (outEvents) outEvents.push(ev);
     else {
       if (!world.history) world.history = [];
-      world.history.push(ev);
+      pushHistoricalEvent(world, ev);
     }
   }
 

@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "./canonicalLedgerEngine";
 import { counterUnit } from './proceduralDepthCore';
 import {
   WorldState,
@@ -632,7 +633,7 @@ export class EstatesEngine {
     });
 
     if (!w.history) w.history = [];
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: nextId('hist_estate_rebel'),
       year: w.currentYear,
       title: `${estate} Uprising Against Crown Land Seizure`,
@@ -912,7 +913,7 @@ export class AggressiveExpansionEngine {
 
         if (!existing) {
           if (!w.history) w.history = [];
-          w.history.push({
+          pushHistoricalEvent(w, {
             id: nextId('hist_coalition'),
             year: w.currentYear,
             title: `Defensive Coalition Formed Against ${targetRealm.name}`,

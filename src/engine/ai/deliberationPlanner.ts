@@ -14,7 +14,7 @@ import {
 } from '../control/commandBus';
 import { getDepthFlag, recordShadowDisagreement } from '../proceduralDepthCore';
 import { pickRegisterForRealm, renderGrammarLine } from '../narrative/proseGrammarEngine';
-import { AI_GOAL_CATALOG, evaluateAiGoalScores, type AiGoalId } from './goalCatalog';
+import { AI_GOAL_CATALOG, buildAiUtilityContext, evaluateAiGoalScores, type AiGoalId } from './goalCatalog';
 
 export interface AiPlanStep {
   cmd: PlayerCommandAction;
@@ -59,10 +59,15 @@ function shouldReplan(plan: AiPlan | undefined, world: WorldState, realm: Realm)
   return false;
 }
 
-function buildCandidatesForGoal(realm: Realm, goalId: AiGoalId): PlayerCommandAction[] {
+function buildCandidatesForGoal(world: WorldState, realm: Realm, goalId: AiGoalId): PlayerCommandAction[] {
   const spec = AI_GOAL_CATALOG[goalId];
-  const verbs = spec.preferredVerbs.slice(0, MAX_CANDIDATES_K);
-  return verbs.map((verb) => ({ verb, realmId: realm.id }) as PlayerCommandAction);
+  const verbs = [...spec.preferredVerbs];
+  const relId = realm.religionId || realm.religion;
+  const strain = relId ? world.schismStrainByReligion?.[relId] || 0 : 0;
+  if (strain >= 55 && !verbs.includes('call_synod')) {
+    verbs.unshift('call_synod');
+  }
+  return verbs.slice(0, MAX_CANDIDATES_K).map((verb) => ({ verb, realmId: realm.id }) as PlayerCommandAction);
 }
 
 /**
@@ -75,12 +80,13 @@ export function deliberateRealmPlan(world: WorldState, realm: Realm): {
   topAction?: PlayerCommandAction;
 } {
   const monarch = world.characters?.find((c) => c.id === realm.rulerId && c.isAlive !== false);
+  const utilCtx = buildAiUtilityContext(world, realm, { monarch });
   const rankedGoals = evaluateAiGoalScores(world, realm, monarch);
   const topGoal = rankedGoals[0];
   const spec = AI_GOAL_CATALOG[topGoal.goalId];
   const curYear = world.currentYear || 1042;
 
-  const candidates = buildCandidatesForGoal(realm, topGoal.goalId);
+  const candidates = buildCandidatesForGoal(world, realm, topGoal.goalId);
   const scored: Array<{ cmd: PlayerCommandAction; score: number }> = [];
 
   for (const cmd of candidates) {
@@ -91,7 +97,7 @@ export function deliberateRealmPlan(world: WorldState, realm: Realm): {
       if (p.tone === 'positive') util += 0.6;
       else if (p.tone === 'negative') util -= 0.25;
     }
-    scored.push({ cmd, score: Math.round(util * 100) / 100 });
+    scored.push({ cmd, score: Math.round(util * utilCtx.utilityConfidence * 100) / 100 });
   }
 
   scored.sort((a, b) => b.score - a.score);
@@ -104,7 +110,7 @@ export function deliberateRealmPlan(world: WorldState, realm: Realm): {
   const plan: AiPlan = {
     realmId: realm.id,
     goalId: topGoal.goalId,
-    horizonYears: spec.defaultHorizonYears,
+    horizonYears: Math.max(2, spec.defaultHorizonYears + utilCtx.horizonBonusYears),
     steps,
     replanTriggers: ['ruler_death', 'war_declared_on_me', 'treasury_runway<6', 'goal_complete'],
     distortionNotes: topGoal.distortionNotes.length > 0 ? topGoal.distortionNotes : undefined,

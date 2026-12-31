@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "./canonicalLedgerEngine";
 import {
   WorldState,
   Character,
@@ -847,7 +848,7 @@ export function stepMercenaryCompaniesMonthly(w: WorldState, monthsDelta: number
           mercArmy.isDefender = activeEmployerWar?.defenderRealmId === enemyRealm.id;
           mercArmy.isMutinous = false;
           if (!w.history) w.history = [];
-          w.history.push({
+          pushHistoricalEvent(w, {
             id: generateUniqueId('hist_merc_flip'),
             year: w.currentYear || 1042,
             title: `Mercenary Treachery: ${mc.name} Turned Coats`,
@@ -871,7 +872,7 @@ export function stepMercenaryCompaniesMonthly(w: WorldState, monthsDelta: number
             targetBurg.unrest = Math.min(100, (targetBurg.unrest || 0) + 25);
             if (mercArmy) mercArmy.isMutinous = true;
             if (!w.history) w.history = [];
-            w.history.push({
+            pushHistoricalEvent(w, {
               id: generateUniqueId('hist_merc_mutiny'),
               year: w.currentYear || 1042,
               title: `Mercenary Mutiny: ${mc.name} Seized ${targetBurg.name}`,
@@ -1033,7 +1034,7 @@ export function hireMercenaryCompany(
   }
 
   if (!world.history) world.history = [];
-  world.history.push({
+  pushHistoricalEvent(world, {
     id: generateUniqueId('hist_merc'),
     year: world.currentYear,
     title: `Mercenaries Hired: ${companyName}`,
@@ -1695,7 +1696,7 @@ export function resolveTacticalFieldBattle(
 
   const battleCivLosses = atkProfile.triggersThreeDaysPlunder ? Math.round(plunderedGold * 1.4) : 0;
   if (!world.history) world.history = [];
-  world.history.push({
+  pushHistoricalEvent(world, {
     id: generateUniqueId('hist_battle'),
     year: world.currentYear,
     title: `Battle of ${targetHolding.name}: ${attackerWon ? 'Attacker Victory' : 'Defender Repulse'}`,
@@ -2036,7 +2037,7 @@ export class SiegeAndPeaceEngine {
       burg.monthsOfFoodReserves = siege.provisionsMonths;
     }
 
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: generateUniqueId('hist_siege_start'),
       year: w.currentYear,
       title: `Siege Laid: ${holding.name}`,
@@ -2090,7 +2091,7 @@ export class SiegeAndPeaceEngine {
         if (besiegerArmy.isSiegeDetachment) {
           besiegerArmy.isSiegeDetachment = false;
         }
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_siege_lifted'),
           year: w.currentYear,
           title: `Siege Lifted: ${holding.name}`,
@@ -2373,7 +2374,7 @@ export class SiegeAndPeaceEngine {
           if (!vt.includes('Oathbreaker_of_Arms')) vt.push('Oathbreaker_of_Arms');
           attacker.v17Traits = vt;
         }
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_sanctuary_breach'),
           year: w.currentYear,
           title: `Sanctuary Breach at ${matchingBurg.name}`,
@@ -2457,7 +2458,7 @@ export class SiegeAndPeaceEngine {
     const siegeFallSummary = `After ${siege.monthsActive} months of circumvallation, counter-mines, and starved sorties, ${attacker?.name || 'the besieging host'} carried the breached ramparts of ${holding.name} against ${defender?.name || 'its steadfast defenders'} (${siegeAtkLosses} besiegers and ${siegeDefLosses} garrison defenders fallen).${conductText}`;
 
     const siegeFallEventId = generateUniqueId('hist_siege_fall');
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: siegeFallEventId,
       year: w.currentYear,
       title: siegeFallTitle,
@@ -2806,7 +2807,7 @@ export class SiegeAndPeaceEngine {
           bObj.pacifiedUntilYear = treatyYear + 10;
           bObj.devastation = Math.min(100, (bObj.devastation || 0) + 30);
           if (!w.history) w.history = [];
-          w.history.push({
+          pushHistoricalEvent(w, {
             id: nextDeterministicId(w, 'hist_dev_occ'),
             year: treatyYear,
             title: `Harrying & Unrest at ${bObj.name}`,
@@ -2855,7 +2856,7 @@ export class SiegeAndPeaceEngine {
 
       if (!w.history) w.history = [];
       const annexedNoun = illegitimateAnnexationCount === 1 ? 'holding' : 'holdings';
-      w.history.push({
+      pushHistoricalEvent(w, {
         id: generateUniqueId('hist_unjust_annex'),
         year: treatyYear,
         title: `Outrage at Illegitimate Conquest: ${resolvedVictor.name}`,
@@ -3124,7 +3125,7 @@ export class SiegeAndPeaceEngine {
         warChronicleEv.description = `${peaceSummary} (${rec.startYear}–${w.currentYear} AC · ${rec.battlesFought} ${battleWord}).`;
       }
     }
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: generateUniqueId('hist_peace'),
       year: w.currentYear,
       title: `Peace Accord: The Treaty of ${contestedHolding.name}`,

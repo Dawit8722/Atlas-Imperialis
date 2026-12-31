@@ -4,6 +4,7 @@
  * disposition multipliers, conflict/replacement rules, and full AI strategy weights.
  */
 import { Character } from '../types/world';
+import { traitLabel } from '../utils/labels';
 export type V17Stat = 'MARTIAL' | 'DIPLOMACY' | 'STEWARDSHIP' | 'INTRIGUE' | 'LEARNING';
 import { globalModRegistry } from './modSystem/registryManager';
 
@@ -27,6 +28,8 @@ export interface V17DispositionMods {
 
 export interface V17TraitDef {
   name: string;
+  /** Original IP player-facing label (internal ID remains `name` for save safety). */
+  displayName: string;
   category: V17TraitCategory;
   rarity: V17TraitRarity;
   source: V17TraitSource;
@@ -54,6 +57,7 @@ function register(
 ): void {
   TRAIT_REGISTRY[def.name] = {
     name: def.name,
+    displayName: def.displayName || traitLabel(def.name),
     category: def.category,
     rarity: def.rarity || 'COMMON',
     source: def.source || 'GENETIC',
@@ -2969,6 +2973,13 @@ export function getAllV17Traits(): V17TraitDef[] {
     return reg.getAll();
   }
   return Object.values(TRAIT_REGISTRY);
+}
+
+/** Returns the original player-facing label for a trait ID/name while keeping save IDs immutable. */
+export function getTraitDisplayName(name: string): string {
+  const def = getV17Trait(name);
+  if (def?.displayName) return def.displayName;
+  return traitLabel(name);
 }
 
 export function getHookMultiplier(traits: string[], hook: V17SystemHook): number {

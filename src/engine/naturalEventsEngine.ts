@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "./canonicalLedgerEngine";
 import {
   ActiveDisaster,
   Burg,
@@ -1031,7 +1032,7 @@ export function resolveWorldEventChoice(
   const summary = `${actorName} chose "${choice.label}" (${roll.tierLabel}) — ${outcomeDetail}`;
 
   if (!world.history) world.history = [];
-  world.history.push({
+  pushHistoricalEvent(world, {
     id: nextDeterministicId(world, 'hist_nat'),
     year: world.currentYear || event.year,
     title: `${event.realmName}: ${event.title}`,
@@ -1192,7 +1193,7 @@ export function stepClimateEpochAndCataclysms(world: WorldState, monthsDelta: nu
       };
       if (nextType !== 'Temperate Equilibrium') {
         if (!world.history) world.history = [];
-        world.history.push({
+        pushHistoricalEvent(world, {
           id: nextDeterministicId(world, 'hist_climate'),
           year: curYear,
           title: `Climate Shift: ${nextType}`,
@@ -1443,7 +1444,7 @@ export function stepClimateEpochAndCataclysms(world: WorldState, monthsDelta: nu
     blockedRouteIds.length > 0 ? ` ${blockedRouteIds.length} overland trade road${blockedRouteIds.length === 1 ? '' : 's'} closed temporarily.` : '';
 
   if (!world.history) world.history = [];
-  world.history.push({
+  pushHistoricalEvent(world, {
     id: histId,
     year: curYear,
     title: `${picked.type} Strikes ${epicenter.name}`,

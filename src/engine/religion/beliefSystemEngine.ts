@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "../canonicalLedgerEngine";
 import type {
   AffectiveEmotion,
   BeliefGenomeVector,
@@ -716,7 +717,7 @@ export function ensureBeliefSystemsInitialized(world: WorldState): void {
       hostBurg.minoritySystemCounts[civicRel.beliefSystem.id] = 0.28;
     }
     if (!world.history) world.history = [];
-    world.history.push({
+    pushHistoricalEvent(world, {
       id: `hist_civic_bs_${curYear}_${civicId}`,
       year: curYear,
       title: `Civic Ethic Codified: ${civicName}`,
@@ -1097,7 +1098,7 @@ export function spawnGeneDiffSchism(
   burg.religiousUnrest = Math.min(100, (burg.religiousUnrest || 0) + 12);
 
   if (!world.history) world.history = [];
-  world.history.push({
+  pushHistoricalEvent(world, {
     id: `hist_gdiff_${curYear}_${newId}`,
     year: curYear,
     title: `Doctrinal Schism in ${burg.name}: ${mutantName}`,
@@ -1180,7 +1181,7 @@ export function stepCalendarAndEconomyCouplings(world: WorldState): void {
               mb.minorityReligionId = undefined;
               mb.religiousUnrest = Math.max(20, (mb.religiousUnrest || 0) - 25);
               if (!world.history) world.history = [];
-              world.history.push({
+              pushHistoricalEvent(world, {
                 id: `hist_fconv_${curYear}_${mb.id}`,
                 year: curYear,
                 title: `Forced Conversion in ${mb.name}`,
@@ -1209,7 +1210,7 @@ export function stepCalendarAndEconomyCouplings(world: WorldState): void {
               tolerantDest.population = (tolerantDest.population || 1000) + expelledPop;
               tolerantDest.minorityReligionId = tolerantDest.minorityReligionId || mb.minorityReligionId;
               if (!world.history) world.history = [];
-              world.history.push({
+              pushHistoricalEvent(world, {
                 id: `hist_expel_${curYear}_${mb.id}`,
                 year: curYear,
                 title: `Minority Flight: ${mb.name} to ${tolerantDest.name}`,
@@ -1444,7 +1445,7 @@ export function evaluateCanonizationSweep(world: WorldState): void {
     });
 
     if (!world.history) world.history = [];
-    world.history.push({
+    pushHistoricalEvent(world, {
       id: `hist_canon_${curYear}_${actor.id}`,
       year: curYear,
       title: `Venerated Figure Recognized: ${actor.name}`,
@@ -1619,7 +1620,7 @@ export function stepInstitutionalPoliticsAndSynods(world: WorldState): void {
           rival.treasury = (rival.treasury || 0) + splitGold;
         }
         if (!world.history) world.history = [];
-        world.history.push({
+        pushHistoricalEvent(world, {
           id: `hist_antihead_${curYear}_${rel.id}`,
           year: curYear,
           title: `Rival Hierarch Installed in ${defiantRealm.name} (${rel.name})`,
@@ -1686,7 +1687,7 @@ export function stepInstitutionalPoliticsAndSynods(world: WorldState): void {
         if (disaffected) {
           bs.institutional.rivalApexActorId = disaffected.id;
           if (!world.history) world.history = [];
-          world.history.push({
+          pushHistoricalEvent(world, {
             id: `hist_synod_antihead_${curYear}_${rel.id}`,
             year: curYear,
             title: `Reformist Anti-Head Declared (${rel.name})`,
@@ -1719,7 +1720,7 @@ export function stepInstitutionalPoliticsAndSynods(world: WorldState): void {
       if (world.ecumenicalSynods.length > 24) world.ecumenicalSynods.shift();
 
       if (!world.history) world.history = [];
-      world.history.push({
+      pushHistoricalEvent(world, {
         id: `hist_synod_${curYear}_${bs.id}`,
         year: curYear,
         title: `Ecumenical Synod of ${seatBurg?.name || rel.name}: ${axisProposed}`,
@@ -1751,7 +1752,7 @@ export function stepInstitutionalPoliticsAndSynods(world: WorldState): void {
       comp.upkeepPerMonth = Math.round(comp.upkeepPerMonth * 0.5); // Half retainer defense rally
       const defRealm = (world.realms || []).find((r) => r.id === defensiveWar.defenderRealmId);
       if (!world.history) world.history = [];
-      world.history.push({
+      pushHistoricalEvent(world, {
         id: `hist_order_rally_${curYear}_${order.id}`,
         year: curYear,
         title: `${order.name} Rallies to Defend ${defRealm?.name || 'the Faith'}`,

@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "../canonicalLedgerEngine";
 import type { CommodityType } from '../../types/economy';
 import { nextDeterministicId } from '../proceduralDepthCore';
 import type {
@@ -532,7 +533,7 @@ export function captureRelicOnSiege(
     }
 
     if (!world.history) world.history = [];
-    world.history.push({
+    pushHistoricalEvent(world, {
       id: `hist_relic_capture_${curYear}_${relic.id}`,
       year: curYear,
       title: `Sacred Relic Seized: ${relic.name}`,
@@ -780,7 +781,7 @@ export function stepReligionDynamicsQuarterly(
             rb.heresySpreadPressure = 0;
           }
           if (!world.history) world.history = [];
-          world.history.push({
+          pushHistoricalEvent(world, {
             id: `hist_schism_formal_${curYear}_${realm.id}`,
             year: curYear,
             title: `Autocephalous Church Proclaimed: ${schismRel.name}`,
@@ -815,7 +816,7 @@ export function stepReligionDynamicsQuarterly(
           realm.religionId = targetRel.id;
           realm.religion = targetRel.name;
           if (!world.history) world.history = [];
-          world.history.push({
+          pushHistoricalEvent(world, {
             id: `hist_realm_conv_${curYear}_${realm.id}`,
             year: curYear,
             title: `${realm.name} Embraces ${targetRel.name}`,
@@ -865,7 +866,7 @@ export function stepReligionDynamicsQuarterly(
           realm.clericalDossier.missionaryTargetBurgId = undefined;
         }
         if (!world.history) world.history = [];
-        world.history.push({
+        pushHistoricalEvent(world, {
           id: `hist_conv_${curYear}_${burg.id}`,
           year: curYear,
           title: `Missionaries Convert ${burg.name} to ${realmRel.name}`,
@@ -927,7 +928,7 @@ export function stepReligionDynamicsQuarterly(
               }
             }
             if (!world.history) world.history = [];
-            world.history.push({
+            pushHistoricalEvent(world, {
               id: `hist_reformation_${curYear}_${reformedRel.id}`,
               year: curYear,
               title: `Reformation Schism: The ${reformedRel.name} Proclaimed in ${burg.name}`,
@@ -1038,7 +1039,7 @@ export function stepReligionDynamicsQuarterly(
               `${rel.name} Faithful Stir Over Occupied ${shrineName}`,
             ];
         if (!world.history) world.history = [];
-        world.history.push({
+        pushHistoricalEvent(world, {
           id: `hist_holysite_occ_${curYear}_${rel.id}_${isHigh ? 'hi' : 'mid'}`,
           year: curYear,
           title: titles[variant],
@@ -1114,7 +1115,7 @@ export function stepReligionDynamicsQuarterly(
       const minName = relById.get(burg.minorityReligionId)?.name || 'the Old Faith';
       burg.syncreticFolkwayNoted = true;
       if (!world.history) world.history = [];
-      world.history.push({
+      pushHistoricalEvent(world, {
         id: `hist_syncret_${curYear}_${burg.id}`,
         year: curYear,
         title: `Frontier Syncretism in ${burg.name}`,
@@ -1175,7 +1176,7 @@ export function stepReligionDynamicsQuarterly(
         reconciledThisYear.add(r.id);
         reconciledThisYear.add(parentRealm.id);
         if (!world.history) world.history = [];
-        world.history.push({
+        pushHistoricalEvent(world, {
           id: `hist_ecum_${curYear}_${r.id}`,
           year: curYear,
           title: fullCommunion

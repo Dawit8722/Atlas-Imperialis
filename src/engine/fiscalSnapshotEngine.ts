@@ -185,23 +185,37 @@ export function emitRealmFiscalSnapshot(
  *   totalRevenueCu - totalExpenseCu === netMonthlyCu
  *   openingCashCu + netMonthlyCu + totalTransferCu === closingCashCu
  */
-export function verifyFiscalSnapshotIdentities(snap: RealmFiscalSnapshot): FiscalIdentityCheck {
+export function verifyFiscalSnapshotIdentities(
+  snap:
+    | RealmFiscalSnapshot
+    | {
+        openingCashCu: number;
+        totalRevenueCu: number;
+        totalExpenseCu: number;
+        totalTransferCu: number;
+        netMonthlyCu: number;
+        closingCashCu: number;
+        residualBridgeCu?: number;
+      }
+): FiscalIdentityCheck {
   const errors: string[] = [];
-  const revSum = sumCu(snap.revenueLines);
-  const expSum = sumCu(snap.expenseLines);
-  const xferSum = sumCu(snap.transferLines);
-
+  const hasLines = 'revenueLines' in snap && Array.isArray(snap.revenueLines);
+  const revSum = hasLines ? sumCu(snap.revenueLines) : snap.totalRevenueCu;
+  const expSum = hasLines ? sumCu(snap.expenseLines) : snap.totalExpenseCu;
+  const xferSum = hasLines ? sumCu(snap.transferLines) : snap.totalTransferCu;
   const pnlDiffCu = revSum - expSum - snap.netMonthlyCu;
   const cashDiffCu = snap.openingCashCu + snap.netMonthlyCu + xferSum - snap.closingCashCu;
 
-  if (revSum !== snap.totalRevenueCu) {
-    errors.push(`revenueLines sum (${revSum}) !== totalRevenueCu (${snap.totalRevenueCu})`);
-  }
-  if (expSum !== snap.totalExpenseCu) {
-    errors.push(`expenseLines sum (${expSum}) !== totalExpenseCu (${snap.totalExpenseCu})`);
-  }
-  if (xferSum !== snap.totalTransferCu) {
-    errors.push(`transferLines sum (${xferSum}) !== totalTransferCu (${snap.totalTransferCu})`);
+  if (hasLines) {
+    if (revSum !== snap.totalRevenueCu) {
+      errors.push(`revenueLines sum (${revSum}) !== totalRevenueCu (${snap.totalRevenueCu})`);
+    }
+    if (expSum !== snap.totalExpenseCu) {
+      errors.push(`expenseLines sum (${expSum}) !== totalExpenseCu (${snap.totalExpenseCu})`);
+    }
+    if (xferSum !== snap.totalTransferCu) {
+      errors.push(`transferLines sum (${xferSum}) !== totalTransferCu (${snap.totalTransferCu})`);
+    }
   }
   if (pnlDiffCu !== 0) {
     errors.push(`P&L identity broken by ${pnlDiffCu}cu`);
@@ -213,11 +227,13 @@ export function verifyFiscalSnapshotIdentities(snap: RealmFiscalSnapshot): Fisca
   // Drift gate: bound the reconciliation plug. Legacy snapshots derive it from the 8999 line.
   const bridgeCu =
     snap.residualBridgeCu ??
-    snap.transferLines.filter((l) => l.code === '8999').reduce((a, l) => a + l.amountCu, 0);
-  const throughputCu =
-    snap.totalRevenueCu +
-    snap.totalExpenseCu +
-    snap.transferLines.filter((l) => l.code !== '8999').reduce((a, l) => a + Math.abs(l.amountCu), 0);
+    (hasLines
+      ? snap.transferLines.filter((l) => l.code === '8999').reduce((a, l) => a + l.amountCu, 0)
+      : 0);
+  const nonPlugTransfers = hasLines
+    ? snap.transferLines.filter((l) => l.code !== '8999').reduce((a, l) => a + Math.abs(l.amountCu), 0)
+    : Math.abs(snap.totalTransferCu - bridgeCu);
+  const throughputCu = snap.totalRevenueCu + snap.totalExpenseCu + nonPlugTransfers;
   const bridgeLimitCu = Math.max(
     FISCAL_BRIDGE_FLOOR_CU,
     Math.ceil(throughputCu * FISCAL_BRIDGE_THROUGHPUT_PCT)

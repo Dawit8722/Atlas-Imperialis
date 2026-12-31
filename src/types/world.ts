@@ -392,6 +392,15 @@ export interface Character {
 
   // Narrative Personality, Moods, Memories, Skill Passions & Epithets
   epithet?: string;
+  obituaryFacts?: {
+    year: number;
+    causeOfDeath: string;
+    reignYears: number;
+    warsFought: number;
+    battlesWon: number;
+    majorDeeds: string[];
+    summary: string;
+  };
   activeThoughts?: MoodThought[];
   memories?: CharacterMemory[];
   skillPassions?: Partial<Record<SkillPassionKey, SkillPassionTier>>;
@@ -526,6 +535,13 @@ export interface TavernVenue {
   specialtyDrink: 'Ale & Beer' | 'Wine' | 'Distilled Spirits';
   monthlyRevenue: number;
   rumorTags: string[];
+  structuredRumors?: Array<{
+    text: string;
+    truthValue: number;
+    distortionLevel: 'verified' | 'embellished' | 'garbled' | 'fabricated';
+    sourceEventId?: string;
+    tag?: string;
+  }>;
   pinX?: number;
   pinY?: number;
 }
@@ -931,6 +947,7 @@ export interface RealmBudgetReport {
     netMonthlyCu: number;
     closingCashCu: number;
     provenance: 'computed' | 'estimated';
+    residualBridgeCu?: number;
   };
 }
 
@@ -1534,7 +1551,7 @@ export interface WorldSettings {
   enabledOptionalPlugins?: Record<string, boolean>;
   /** Sovereign's Hand control profile preset (defaults to 'sovereign'). */
   controlProfile?: 'absolutist' | 'sovereign' | 'constitutional' | 'observer';
-  /** Save-visible balance tuning knobs (B1–B6). */
+  /** Save-visible balance tuning knobs (B1–B6) & AI profile (WA4). */
   simTuning?: {
     decreeCostMult?: number;
     unrestPressureMult?: number;
@@ -1542,7 +1559,10 @@ export interface WorldSettings {
     ministerReserveMult?: number;
     allowDelegationOnJump?: boolean;
     tyrannyMult?: number;
+    aiProfile?: 'chronicler' | 'sovereign' | 'nemesis';
   };
+  /** WG3: World generation quality tier. */
+  qualityTier?: 'draft' | 'standard' | 'lush';
 }
 
 export type Season = 'Spring' | 'Summer' | 'Autumn' | 'Winter';
@@ -2302,6 +2322,35 @@ export interface WorldState {
   veneratedFigures?: VeneratedFigure[];
   ecumenicalSynods?: EcumenicalSynodRecord[];
   numinousEvents?: NuminousEventRecord[];
+  /** WA3: Ledger-derived reputation and spy-gated rival mind models. */
+  reputationAndMindModels?: Record<string, {
+    realmId: string;
+    trustScore: number;
+    oathbreakerPenalty: number;
+    trucebreakerPenalty: number;
+    justiceLegalityScore: number;
+    perceivedThreats: Record<string, { targetRealmId: string; confidence: number; assessedThreat: number; spyGated: boolean }>;
+    lastUpdatedYear: number;
+  }>;
+  /** WD2: Per-burg S/I/R-lite epidemic compartments (S + I + R === pop). */
+  epidemicCompartments?: Record<string, {
+    burgId: string;
+    susceptible: number;
+    infected: number;
+    recovered: number;
+    cumulativeDeaths: number;
+    lastUpdatedTick: number;
+  }>;
+  /** WD3: Formal culture-field exposure scores (burgId -> cultureId -> 0..100). */
+  cultureExposure?: Record<string, Record<string, number>>;
+  /** WD4: Religion schism strain tracker (religionId -> 0..100). */
+  schismStrainByReligion?: Record<string, number>;
+  /** WD5: Logistic tech diffusion curves (burgId -> techId -> 0..1). */
+  techDiffusionCurves?: Record<string, Record<string, number>>;
+  /** WG3: Collision-resolved map label placements. */
+  labelPlacements?: Array<{ id: string; text: string; x: number; y: number; width: number; height: number; priority: number; visible: boolean }>;
+  /** WG3: Active quality tier used during generation. */
+  qualityTier?: 'draft' | 'standard' | 'lush';
 }
 
 export type LifestyleDomain = 'Martial' | 'Stewardship' | 'Intrigue' | 'Diplomacy' | 'Learning';

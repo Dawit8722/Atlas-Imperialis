@@ -178,6 +178,7 @@ import {
 export { reconcileFeudalHierarchy };
 import { OceanCurrentsEngine } from './oceanCurrentsEngine';
 import { CarryingCapacityEngine } from './carryingCapacityEngine';
+import { applyWorldGenEnhancements } from './worldGenEnhancements';
 import { isTraitCompatibleWith, syncCharacterTraits } from './v17TraitDB';
 import { buildWorldIndex } from '../utils/worldIndex';
 import {
@@ -6565,6 +6566,7 @@ ${b.lore} The stone ramparts command the surrounding terrain with imposing majes
       warmed.settings = { ...warmed.settings, year: targetStartYear };
       warmed.preHistoryWarmupComplete = true;
       ensureAllMonarchPersonalities(warmed);
+      applyWorldGenEnhancements(warmed);
       // Leave sagas purely emergent from simulation history so recycled Year-1042 opening tropes never appear.
       return warmed;
     } catch (err) {
@@ -6577,6 +6579,7 @@ ${b.lore} The stone ramparts command the surrounding terrain with imposing majes
   } else {
     stepEraModulator(worldState, worldState.currentYear);
   }
+  applyWorldGenEnhancements(worldState);
   return worldState;
 }
 

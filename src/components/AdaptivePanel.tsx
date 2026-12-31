@@ -16,7 +16,13 @@ import {
   AllianceType,
 } from '../types/world';
 import { CouncilConsensusPanel } from './CouncilConsensusPanel';
+import {
+  CausalChainPanel,
+  DispositionProfilePanel,
+  PsychophysiologyPanel,
+} from './IdentityPanels';
 import { getUnifiedHistory } from '../engine/historyReadModel';
+import { CURRENCY_LABELS, STAT_LABELS, traitLabel } from '../utils/labels';
 import { HeraldryShield, ImpaledMarriageShield } from './HeraldryShield';
 import { computeRegionalPitchTint, computeWorldPan, playSfx } from '../utils/soundEngine';
 import {
@@ -2488,7 +2494,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                             const rhp = computeHouseProfile(ruler.houseName, world);
                             return (
                               <div className="text-[11px] text-stone-400 mt-1 tabular-nums">
-                                <span className="text-amber-300 font-semibold">{rhp.powerTier}</span> · Prestige{' '}
+                                <span className="text-amber-300 font-semibold">{rhp.powerTier}</span> · {CURRENCY_LABELS.prestige}{' '}
                                 {rhp.totalPrestige.toLocaleString()} · Negotiation{' '}
                                 {rhp.negotiatingPower >= 0 ? '+' : ''}
                                 {rhp.negotiatingPower}
@@ -2838,6 +2844,50 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                         <div className="text-rose-300 font-semibold">{realmDemographics.soldiery.toLocaleString()}</div>
                       </div>
                     </div>
+                    {(() => {
+                      const realmBurgs = (world.burgs || []).filter((b) => b.stateId === realm.id && b.demographicLedger);
+                      if (realmBurgs.length === 0) return null;
+                      const agg = realmBurgs.reduce(
+                        (acc, b) => {
+                          const d = b.demographicLedger!;
+                          return {
+                            births: acc.births + d.birthsLogistic,
+                            famine: acc.famine + d.famineDeaths,
+                            plague: acc.plague + d.plagueDeaths,
+                            war: acc.war + d.warDeaths,
+                            inMig: acc.inMig + d.inMigration,
+                            outMig: acc.outMig + d.outMigration,
+                          };
+                        },
+                        { births: 0, famine: 0, plague: 0, war: 0, inMig: 0, outMig: 0 }
+                      );
+                      return (
+                        <div className="pt-1.5 border-t border-white/[0.06] grid grid-cols-5 gap-1 text-center font-mono tabular-nums text-[10px]">
+                          <div>
+                            <div className="text-stone-400 uppercase">Births</div>
+                            <div className="text-emerald-300 font-semibold">+{agg.births.toLocaleString()}</div>
+                          </div>
+                          <div>
+                            <div className="text-stone-400 uppercase">Famine</div>
+                            <div className="text-amber-300 font-semibold">-{agg.famine.toLocaleString()}</div>
+                          </div>
+                          <div>
+                            <div className="text-stone-400 uppercase">Plague</div>
+                            <div className="text-rose-300 font-semibold">-{agg.plague.toLocaleString()}</div>
+                          </div>
+                          <div>
+                            <div className="text-stone-400 uppercase">War</div>
+                            <div className="text-red-300 font-semibold">-{agg.war.toLocaleString()}</div>
+                          </div>
+                          <div>
+                            <div className="text-stone-400 uppercase">Net Mig</div>
+                            <div className={agg.inMig - agg.outMig >= 0 ? 'text-sky-300 font-semibold' : 'text-orange-300 font-semibold'}>
+                              {agg.inMig - agg.outMig >= 0 ? '+' : ''}{(agg.inMig - agg.outMig).toLocaleString()}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {/* High Privy Council Seats — Culture- & Religion-Adapted Offices, Effectiveness & Active Tasks */}
@@ -3932,7 +3982,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                                   : isAtWar
                                   ? 'Press War Goal'
                                   : hasTruce
-                                  ? 'Trucebreak War (-50 Prestige)'
+                                  ? `Trucebreak War (-50 ${CURRENCY_LABELS.prestige})`
                                   : 'Declare War';
                               } else if (selectedDipAction === 'embargo') {
                                 actionVerb = isEmbargoed
@@ -3997,7 +4047,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                                   onClick={executeForTarget}
                                   title={
                                     selectedDipAction === 'war' && hasTruce
-                                      ? 'Declaring war under an active truce brands your ruler Trucebreaker (-50 Prestige, -20 Global Relations)'
+                                      ? `Declaring war under an active truce brands your ruler Trucebreaker (-50 ${CURRENCY_LABELS.prestige}, -20 Global Relations)`
                                       : consentEval
                                       ? consentEval.reasons.join(' · ')
                                       : undefined
@@ -4633,7 +4683,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                                 peaceGrace
                                   ? 'Year 1 Peace Accord: Wait one full year before declaring war'
                                   : targetUnderTruce
-                                  ? 'Declaring war under truce inflicts Trucebreaker penalties (-50 Prestige, -20 Global Relations)'
+                                  ? `Declaring war under truce inflicts Trucebreaker penalties (-50 ${CURRENCY_LABELS.prestige}, -20 Global Relations)`
                                   : undefined
                               }
                               className="px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-600 disabled:opacity-45 disabled:cursor-not-allowed text-white font-semibold text-xs flex items-center gap-1 cursor-pointer shrink-0 shadow-sm"
@@ -6810,6 +6860,39 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                       </div>
                     </div>
                   )}
+                  {burg.demographicLedger && (
+                    <div className="pt-2 border-t border-white/[0.07] space-y-1">
+                      <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-stone-400 uppercase">
+                        <span>Monthly Demographic Ledger</span>
+                        <span>Y{burg.demographicLedger.year} M{burg.demographicLedger.month}</span>
+                      </div>
+                      <div className="grid grid-cols-5 gap-1 rounded-md border border-white/[0.07] bg-stone-950/45 py-1.5 px-1 text-center font-mono tabular-nums text-[10px]">
+                        <div>
+                          <div className="text-stone-400">BIRTHS</div>
+                          <div className="text-emerald-300 font-semibold">+{burg.demographicLedger.birthsLogistic}</div>
+                        </div>
+                        <div>
+                          <div className="text-stone-400">FAMINE</div>
+                          <div className="text-amber-300 font-semibold">-{burg.demographicLedger.famineDeaths}</div>
+                        </div>
+                        <div>
+                          <div className="text-stone-400">PLAGUE</div>
+                          <div className="text-rose-300 font-semibold">-{burg.demographicLedger.plagueDeaths}</div>
+                        </div>
+                        <div>
+                          <div className="text-stone-400">WAR</div>
+                          <div className="text-red-300 font-semibold">-{burg.demographicLedger.warDeaths}</div>
+                        </div>
+                        <div>
+                          <div className="text-stone-400">MIG NET</div>
+                          <div className={burg.demographicLedger.inMigration - burg.demographicLedger.outMigration >= 0 ? 'text-sky-300 font-semibold' : 'text-orange-300 font-semibold'}>
+                            {burg.demographicLedger.inMigration - burg.demographicLedger.outMigration >= 0 ? '+' : ''}
+                            {burg.demographicLedger.inMigration - burg.demographicLedger.outMigration}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
 
                   {burg.isStarving && (
                     <div className="p-2 rounded-lg bg-red-950/60 border border-red-700/60 text-[11px] text-red-200 flex items-center gap-2">
@@ -7631,7 +7714,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                     >
                       <span className="text-[10px] text-sky-300 font-semibold flex items-center gap-1 font-sans">
                         <Award className="w-3 h-3 text-sky-300" />
-                        <span>Prestige</span>
+                        <span>{CURRENCY_LABELS.prestige}</span>
                       </span>
                       <span className="text-sm font-bold text-sky-100 mt-0.5 font-mono tabular-nums">
                         {Math.round(activeChar.prestige ?? 0)}
@@ -7643,23 +7726,23 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                   );
                 })()}
 
-                {/* 5. Piety */}
+                {/* 5. Devotion (internal: piety) */}
                 <div className="p-2.5 flex flex-col items-center justify-center text-center">
                   <span className="text-[10px] text-purple-400 font-semibold flex items-center gap-1 font-sans">
                     <Sparkles className="w-3 h-3 text-purple-400" />
-                    <span>Piety</span>
+                    <span>{CURRENCY_LABELS.piety}</span>
                   </span>
                   <span className="text-sm font-bold text-purple-100 mt-0.5">
                     {Math.round(activeChar.piety ?? 0)}
                   </span>
-                  <span className="text-[10px] text-stone-400">Devotion</span>
+                  <span className="text-[10px] text-stone-400">Faith</span>
                 </div>
 
-                {/* 6. Dread / Stress */}
+                {/* 6. Awe / Stress (internal: dread) */}
                 <div className="p-2.5 flex flex-col items-center justify-center text-center">
                   <span className="text-[10px] text-rose-400 font-semibold flex items-center gap-1 font-sans">
                     <Skull className="w-3 h-3 text-rose-400" />
-                    <span>Dread</span>
+                    <span>{CURRENCY_LABELS.dread}</span>
                   </span>
                   <span className="text-sm font-bold text-rose-300 mt-0.5">
                     {activeChar.dread ?? 15}
@@ -7730,7 +7813,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
                           <span className="text-[10px] uppercase tracking-wider font-semibold text-sky-300/90">
-                            Prestige Standing
+                            {CURRENCY_LABELS.prestige} Standing
                           </span>
                           <span className={`px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/[0.08] font-mono text-[10px] font-semibold ${pRank.tierAccentClass}`}>
                             {pRank.rank}
@@ -9405,27 +9488,27 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                 )}
                 <div className="grid grid-cols-6 divide-x divide-white/[0.07] border border-white/[0.07] rounded-md bg-stone-950/50 text-center font-mono tabular-nums">
                   <div className="py-2">
-                    <div className="text-[10px] text-stone-400">DIP</div>
+                    <div className="text-[10px] text-stone-400 truncate px-0.5" title="Diplomacy">{STAT_LABELS.diplomacy}</div>
                     <div className="text-sm font-bold text-sky-400">{stats.diplomacy}</div>
                   </div>
                   <div className="py-2">
-                    <div className="text-[10px] text-stone-400">MAR</div>
+                    <div className="text-[10px] text-stone-400 truncate px-0.5" title="Martial">{STAT_LABELS.martial}</div>
                     <div className="text-sm font-bold text-red-400">{stats.martial}</div>
                   </div>
                   <div className="py-2">
-                    <div className="text-[10px] text-stone-400">STE</div>
+                    <div className="text-[10px] text-stone-400 truncate px-0.5" title="Stewardship">{STAT_LABELS.stewardship}</div>
                     <div className="text-sm font-bold text-amber-400">{stats.stewardship}</div>
                   </div>
                   <div className="py-2">
-                    <div className="text-[10px] text-stone-400">INT</div>
+                    <div className="text-[10px] text-stone-400 truncate px-0.5" title="Intrigue">{STAT_LABELS.intrigue}</div>
                     <div className="text-sm font-bold text-purple-400">{stats.intrigue}</div>
                   </div>
                   <div className="py-2">
-                    <div className="text-[10px] text-stone-400">LRN</div>
+                    <div className="text-[10px] text-stone-400 truncate px-0.5" title="Learning">{STAT_LABELS.learning}</div>
                     <div className="text-sm font-bold text-emerald-400">{stats.learning}</div>
                   </div>
                   <div className="py-2">
-                    <div className="text-[10px] text-stone-400">PRW</div>
+                    <div className="text-[10px] text-stone-400 truncate px-0.5" title="Prowess">{STAT_LABELS.prowess}</div>
                     <div className="text-sm font-bold text-orange-400">{stats.prowess}</div>
                   </div>
                 </div>
@@ -9861,7 +9944,7 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                     const displayName =
                       isPregnantTrait && pregMonths !== undefined && pregMonths >= 0
                         ? `Pregnant (${Math.min(9, pregMonths)}/9 mo)`
-                        : (traitDef?.name || v17Def?.name || traitId).replace(/_/g, ' ');
+                        : traitLabel(traitDef?.id || v17Def?.name || traitId);
                     const tooltipDesc = traitDef?.description || v17Def?.description || 'Feudal trait modifier';
 
                     return (
@@ -9902,6 +9985,13 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                     );
                   })}
                 </div>
+              </div>
+
+              {/* Phase 2 Signature Differentiators: Disposition, Psychophysiology & Causal Chains */}
+              <div className="space-y-2 pt-2 border-t border-white/10">
+                <DispositionProfilePanel character={activeChar} world={world} />
+                <PsychophysiologyPanel character={activeChar} world={world} />
+                <CausalChainPanel character={activeChar} world={world} />
               </div>
 
               {/* Living Character Memories */}
@@ -10005,8 +10095,8 @@ export const AdaptivePanel: React.FC<AdaptivePanelProps> = React.memo(({
                         </div>
                         <div className="text-stone-300 font-medium mt-0.5">
                           {activeChar.isAlive
-                            ? `Reigning at court. Dread: ${activeChar.dread || 10} / 100`
-                            : `Passed into eternity at age ${activeChar.age}. Dread: ${activeChar.dread || 10} / 100`}
+                            ? `Reigning at court. ${CURRENCY_LABELS.dread}: ${activeChar.dread || 10} / 100`
+                            : `Passed into eternity at age ${activeChar.age}. ${CURRENCY_LABELS.dread}: ${activeChar.dread || 10} / 100`}
                         </div>
                       </div>
                     </div>

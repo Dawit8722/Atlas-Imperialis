@@ -1,3 +1,5 @@
+import { pushHistoricalEvent } from "./canonicalLedgerEngine";
+import { generateObituaryAndEpithet } from './narrative/sagaAndObituaryEngine';
 import {
   AllianceType,
   TitleTier,
@@ -689,6 +691,7 @@ export function killCharacter(
   if (victim.deathYear === undefined) victim.deathYear = w.currentYear;
   victim.causeOfDeath = cause;
   victim.deathCategory = category || inferDeathCategory(cause);
+  generateObituaryAndEpithet(w, victim, cause);
   // Infants and children younger than 16 must never carry adult professional/career backgrounds into death records
   if ((victim.age ?? 0) < 16) {
     victim.educationTrait = undefined;
@@ -752,7 +755,7 @@ export function killCharacter(
     const descHasRank = Boolean(escapedRank && new RegExp(`^${escapedRank}\\b`, 'i').test(safeName.trim()));
     const descLabel = descHasRank || !rankLabel ? safeName : `${rankLabel} ${safeName}`;
     const deathHistId = generateUniqueId('hist_death');
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: deathHistId,
       year: w.currentYear,
       title: `Passing of ${titleLabel}`,
@@ -815,7 +818,7 @@ export function killCharacter(
   if (holdsTitles || isMonarch || hasOffice || (victim.vassalIds && victim.vassalIds.length > 0)) {
     const res = SuccessionEngine.resolveSuccession(victim, w);
     if (res.events.length > 0) {
-      w.history.push(...res.events);
+      pushHistoricalEvent(w, ...res.events);
     }
   }
   distributeInheritanceTreasury(victim, w);
@@ -851,7 +854,7 @@ export function cleanupDeceasedAndEnsureSuccessors(w: WorldState): void {
         const res = SuccessionEngine.resolveSuccession(dead, w);
         if (res.events.length > 0) {
           if (!w.history) w.history = [];
-          w.history.push(...res.events);
+          pushHistoricalEvent(w, ...res.events);
         }
       }
     }
@@ -1053,7 +1056,7 @@ export function cleanupDeceasedAndEnsureSuccessors(w: WorldState): void {
           );
           if (!alreadyLogged) {
             const prevChar = prevRealmRulerId ? preCharById.get(prevRealmRulerId) : undefined;
-            w.history.push({
+            pushHistoricalEvent(w, {
               id: generateUniqueId('hist_coron'),
               year: curY,
               title: isContestedGravitasFallback
@@ -1694,7 +1697,7 @@ export class LustAndDynastyEngine {
           }
 
           const relLabel = cRel?.name || cCult?.name || 'court custom';
-          w.history.push({
+          pushHistoricalEvent(w, {
             id: generateUniqueId('hist_adultery_disc'),
             year: w.currentYear,
             title: isSameSex ? `Scandal: Prohibited Liaison Exposed` : `Scandal: Adultery Discovered!`,
@@ -1727,7 +1730,7 @@ export class LustAndDynastyEngine {
           c.darkSecretRevealed = true;
           lover.darkSecretRevealed = true;
           applyPeerScandal(35, 50, -14, -28);
-          w.history.push({
+          pushHistoricalEvent(w, {
             id: generateUniqueId('hist_comp_disc'),
             year: w.currentYear,
             title: `Court Whisper: ${c.name} Censured for Liaison`,
@@ -1884,7 +1887,7 @@ export class LustAndDynastyEngine {
       if (isMonarchOrHeirSpouse && (!hasHeir || motherDied || (mother.consecutivePregnancyLosses || 0) >= 2)) {
         const capLabel = capBurg?.name || realm?.name || 'the Royal Court';
         if ((mother.consecutivePregnancyLosses || 0) >= 2 && !hasHeir) {
-          w.history.push({
+          pushHistoricalEvent(w, {
             id: generateUniqueId('hist_silent_nursery'),
             year: w.currentYear,
             title: `Silent Nursery in ${capLabel}`,
@@ -1903,7 +1906,7 @@ export class LustAndDynastyEngine {
             secondaryActorId: father?.id,
           })
         ) {
-          w.history.push({
+          pushHistoricalEvent(w, {
             id: generateUniqueId('hist_stillbirth'),
             year: w.currentYear,
             title: `Royal Stillbirth at ${capLabel}`,
@@ -1918,7 +1921,7 @@ export class LustAndDynastyEngine {
 
       if (motherDied) {
         if (isMonarchOrHeirSpouse) {
-          w.history.push({
+          pushHistoricalEvent(w, {
             id: generateUniqueId('hist_mat_death'),
             year: w.currentYear,
             title: `Tragedy in Childbed: ${mother.name}`,
@@ -1948,7 +1951,7 @@ export class LustAndDynastyEngine {
     const feverRisk = 0.05 * medicalReliefMult;
     if (worldRand(w, 'birth_outcome', mother.id, 'fever') < feverRisk) {
       if (isMonarchOrHeirSpouse) {
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_mat_fever'),
           year: w.currentYear,
           title: `Death in Childbirth: ${mother.name}`,
@@ -2213,7 +2216,7 @@ export class LustAndDynastyEngine {
       })
     ) {
       const twinTag = opts?.twinIndex === 2 ? ' (Twin)' : '';
-      w.history.push({
+      pushHistoricalEvent(w, {
         id: generateUniqueId('hist_birth'),
         year: w.currentYear,
         title: `Birth in House ${dynName}: ${chosenName}${twinTag}`,
@@ -2252,7 +2255,7 @@ export class GeographyAndTravelEngine {
     c.travelMonthsLeft = travelTime;
     c.travelPurpose = purpose;
 
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: generateUniqueId('hist_travel'),
       year: w.currentYear,
       title: `Noble Journey: ${c.name}`,
@@ -2308,7 +2311,7 @@ export class GeographyAndTravelEngine {
             detail: `Broke a lance in an impromptu bridge joust en route to the ${c.travelPurpose}.`,
           });
           if (reportRoadEvent) {
-            w.history.push({
+            pushHistoricalEvent(w, {
               id: generateUniqueId('hist_road_joust'),
               year: w.currentYear,
               title: `Bridge Joust on the High Road`,
@@ -2322,7 +2325,7 @@ export class GeographyAndTravelEngine {
           c.stress = Math.max(0, (c.stress || 0) - 18);
           c.prestige = (c.prestige || 100) + 15;
           if (reportRoadEvent) {
-            w.history.push({
+            pushHistoricalEvent(w, {
               id: generateUniqueId('hist_road_inn'),
               year: w.currentYear,
               title: `Roadside Revelry: ${c.name}`,
@@ -2337,7 +2340,7 @@ export class GeographyAndTravelEngine {
           c.treasury = Math.max(0, (c.treasury || 0) - loss);
           c.stress = Math.min(300, (c.stress || 0) + 14);
           if (reportRoadEvent) {
-            w.history.push({
+            pushHistoricalEvent(w, {
               id: generateUniqueId('hist_road_hedge'),
               year: w.currentYear,
               title: `Hedge Knights on the March`,
@@ -2362,7 +2365,7 @@ export class GeographyAndTravelEngine {
           maybeAwardEpithet(c, 'scarred', w);
         }
 
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_hazard'),
           year: w.currentYear,
           title: `Travel Peril: ${c.name}`,
@@ -2397,7 +2400,7 @@ export class GeographyAndTravelEngine {
           c.homeProvinceId = undefined;
         }
 
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_arrival'),
           year: w.currentYear,
           title: `Arrival at ${dest?.name || 'Destination'}`,
@@ -2847,7 +2850,7 @@ function triggerExclaveRebellion(rebelLeader: Character, exclaveProv: Province, 
   reconcileFeudalHierarchy(w);
 
   if (!w.history) w.history = [];
-  w.history.push({
+  pushHistoricalEvent(w, {
     id: generateUniqueId('hist_exclave_rebel'),
     year: w.currentYear,
     title: `Exclave Secession: ${realmTitle}`,
@@ -2903,7 +2906,7 @@ export class PlagueEngine {
 
         const prov = w.provinces.find((p) => p.id === epicenter.provinceId);
         const plagueEventId = generateUniqueId('hist_plague');
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: plagueEventId,
           year: w.currentYear,
           title: `Pestilence Erupts: ${chosenName}`,
@@ -2935,7 +2938,7 @@ export class PlagueEngine {
       ep.monthsRemaining -= Math.max(1, monthsDelta);
       if (ep.monthsRemaining <= 0) {
         w.lastPlagueYear = w.currentYear;
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_remission'),
           year: w.currentYear,
           title: `Remission: ${ep.name}`,
@@ -2960,7 +2963,7 @@ export class PlagueEngine {
             if (worldRand(w, 'epidemic_spread', ep.id, `${pid}:${neighborId}`) < 0.14) {
               newlyInfected.add(neighborId);
               const nProv = w.provinces.find((p) => p.id === neighborId);
-              w.history.push({
+              pushHistoricalEvent(w, {
                 id: generateUniqueId('hist_plague_spread'),
                 year: w.currentYear,
                 title: `Plague Frontier: ${ep.name}`,
@@ -3012,7 +3015,7 @@ export class PlagueEngine {
       }
       if (waveDeaths >= 300) {
         if (!w.history) w.history = [];
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_plague_census'),
           year: w.currentYear,
           title: `Pestilence Toll: ${ep.name} at ${worstBurgName}`,
@@ -3068,7 +3071,7 @@ export class PlagueEngine {
     if (idx >= 0) {
       w.lockedDownProvinces.splice(idx, 1);
       prov.isQuarantined = false;
-      w.history.push({
+      pushHistoricalEvent(w, {
         id: generateUniqueId('hist_quarantine_lifted'),
         year: w.currentYear,
         title: `Quarantine Lifted: ${prov.name}`,
@@ -3080,7 +3083,7 @@ export class PlagueEngine {
     } else {
       w.lockedDownProvinces.push(provId);
       prov.isQuarantined = true;
-      w.history.push({
+      pushHistoricalEvent(w, {
         id: generateUniqueId('hist_quarantine_enforced'),
         year: w.currentYear,
         title: `Quarantine Enforced: ${prov.name}`,
@@ -3764,7 +3767,7 @@ export function stepSecededRealmAmbition(w: WorldState, sharedIdx?: WorldTickInd
             grantedYear: curYear,
           });
           if (!w.history) w.history = [];
-          w.history.push({
+          pushHistoricalEvent(w, {
             id: generateUniqueId('hist_dejure_strive'),
             year: curYear,
             title: `De Jure Ambition: ${realm.name} Claims ${pickedHolding.name}`,
@@ -3930,7 +3933,7 @@ export function stepSecededRealmAmbition(w: WorldState, sharedIdx?: WorldTickInd
         const failPrestigeLoss = isDuchyPet ? 60 : 140;
         ruler.prestige = Math.max(0, (ruler.prestige || 0) - failPrestigeLoss);
         if (!w.history) w.history = [];
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_elev_fail'),
           year: curYear,
           title: `Elevation Petition Collapsed: ${realm.name}`,
@@ -3995,7 +3998,7 @@ export function stepSecededRealmAmbition(w: WorldState, sharedIdx?: WorldTickInd
       delete realm.elevationPetition;
 
       if (!w.history) w.history = [];
-      w.history.push({
+      pushHistoricalEvent(w, {
         id: generateUniqueId('hist_elev'),
         year: curYear,
         title: `${newRank.rankTitle} Proclaimed: ${realm.name}`,
@@ -4070,7 +4073,7 @@ export function stepSecededRealmAmbition(w: WorldState, sharedIdx?: WorldTickInd
         };
         triggerDeJureBacklash('Duke', targetDuchy.countyIds, targetDuchy.name, true);
         if (!w.history) w.history = [];
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_elev_pet'),
           year: curYear,
           title: `De Jure Petition Opened: ${proposedRealmName}`,
@@ -4110,7 +4113,7 @@ export function stepSecededRealmAmbition(w: WorldState, sharedIdx?: WorldTickInd
         };
         triggerDeJureBacklash('King', targetAk.countyIds, targetAk.name, true);
         if (!w.history) w.history = [];
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_elev_pet'),
           year: curYear,
           title: `Royal Petition Opened: ${proposedRealmName}`,
@@ -4361,7 +4364,7 @@ export class RealmDiplomacyEngine {
         : 'a Full Military Alliance pledging offensive banners, mutual defense, and free trade';
 
     if (!w.history) w.history = [];
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: generateUniqueId('hist_ally'),
       year: w.currentYear,
       title: `${allianceType}: ${ra.name} & ${rb.name}`,
@@ -4438,7 +4441,7 @@ export class RealmDiplomacyEngine {
     }
 
     if (!w.history) w.history = [];
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: generateUniqueId('hist_oathbreak'),
       year: curYear,
       title: `Oathbreaker: ${ra.name} Breaks ${priorType} with ${rb.name}`,
@@ -4479,7 +4482,7 @@ export class RealmDiplomacyEngine {
     }
 
     if (!w.history) w.history = [];
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: generateUniqueId('hist_enemy'),
       year: w.currentYear,
       title: `State Enmity Proclaimed: ${ra.name} vs ${rb.name}`,
@@ -4515,7 +4518,7 @@ export class RealmDiplomacyEngine {
     rb.enemyRealmIds = (rb.enemyRealmIds || []).filter((id) => id !== realmAId);
     RealmDiplomacyEngine.adjustRealmRelation(realmAId, realmBId, 25, w);
     if (!w.history) w.history = [];
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: generateUniqueId('hist_detente'),
       year: w.currentYear,
       title: `Détente Accord: ${ra.name} & ${rb.name}`,
@@ -4609,7 +4612,7 @@ export class RealmDiplomacyEngine {
     }
 
     if (!w.history) w.history = [];
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: generateUniqueId('hist_subsidy'),
       year: w.currentYear,
       title: `Foreign Subsidy: ${ra.name} → ${rb.name}`,
@@ -4663,7 +4666,7 @@ export class RealmDiplomacyEngine {
     if (kb) kb.treasury = (kb.treasury ?? 0) + 15;
 
     if (!w.history) w.history = [];
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: generateUniqueId('hist_trade_pact'),
       year: w.currentYear,
       title: `Commercial Charter: ${ra.name} & ${rb.name}`,
@@ -4709,7 +4712,7 @@ export class RealmDiplomacyEngine {
     RealmDiplomacyEngine.setRealmTruce(realmAId, realmBId, 10, w);
     RealmDiplomacyEngine.adjustRealmRelation(realmAId, realmBId, 14, w);
     if (!w.history) w.history = [];
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: generateUniqueId('hist_nap'),
       year: w.currentYear,
       title: `Non-Aggression Pact: ${ra.name} & ${rb.name}`,
@@ -4744,7 +4747,7 @@ export class RealmDiplomacyEngine {
     const ka = w.characters.find((c) => c.id === ra.rulerId);
     const kb = w.characters.find((c) => c.id === rb.rulerId);
     if (!w.history) w.history = [];
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: generateUniqueId('hist_embargo'),
       year: w.currentYear,
       title: `Trade Embargo: ${ra.name} Closes Ports to ${rb.name}`,
@@ -4806,7 +4809,7 @@ export class RealmDiplomacyEngine {
       kb.opinions[ka.id] = Math.max(-100, (kb.opinions[ka.id] ?? 0) - 35);
     }
     if (!w.history) w.history = [];
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: generateUniqueId('hist_insult'),
       year: w.currentYear,
       title: `Diplomatic Scorn: ${ra.name} Denounces ${rb.name}`,
@@ -5423,7 +5426,7 @@ export function stepPopularRevoltsMonthly(w: WorldState, monthsDelta: number = 1
         (w.currentYear || 1042) + 12
       );
       if (!w.history) w.history = [];
-      w.history.push({
+      pushHistoricalEvent(w, {
         id: generateUniqueId('hist_riot_disp'),
         year: w.currentYear,
         title: `Civic Riot Dispersed in ${b.name}`,
@@ -5519,7 +5522,7 @@ export function stepPopularRevoltsMonthly(w: WorldState, monthsDelta: number = 1
     activeRevoltRealmIds.add(realm.id);
 
     if (!w.history) w.history = [];
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: histId,
       year: w.currentYear,
       title: `${cbTitle} Erupts`,
@@ -5984,7 +5987,7 @@ export class ClaimAndWarEngine {
     });
 
     if (!w.history) w.history = [];
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: generateUniqueId('hist_fab_claim'),
       year: w.currentYear,
       title: isDeJureLink
@@ -6066,7 +6069,7 @@ export class ClaimAndWarEngine {
       attacker.prestige = Math.max(0, (attacker.prestige || 100) - 120);
       RealmDiplomacyEngine.adjustRealmRelation(attacker.realmId, defender.realmId, -50, w);
       if (!w.history) w.history = [];
-      w.history.push({
+      pushHistoricalEvent(w, {
         id: generateUniqueId('hist_guar_revoked'),
         year: w.currentYear,
         title: `Guarantee Violated: ${atkGuarCheck?.name || attacker.name} Turns on ${defGuarCheck.name}`,
@@ -6135,7 +6138,7 @@ export class ClaimAndWarEngine {
         }
       }
       if (!w.history) w.history = [];
-      w.history.push({
+      pushHistoricalEvent(w, {
         id: generateUniqueId('hist_trucebreak'),
         year: curY,
         title: `Trucebreaker: ${atkR?.name || attacker.name} Shatters Peace!`,
@@ -6245,7 +6248,7 @@ export class ClaimAndWarEngine {
       });
 
       if (!w.history) w.history = [];
-      w.history.push({
+      pushHistoricalEvent(w, {
         id: generateUniqueId('hist_war_cb'),
         year: w.currentYear,
         title: `War Escalated: ${newCbLabel}`,
@@ -6632,7 +6635,7 @@ export class ClaimAndWarEngine {
     const allyNames = (activeWarObj?.alliedRealmIds || [])
       .map((rid) => w.realms.find((r) => r.id === rid)?.name)
       .filter((n): n is string => Boolean(n));
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: generateUniqueId('hist_war_decl'),
       year: w.currentYear,
       title: warTitle,
@@ -6867,7 +6870,7 @@ export class ClaimAndWarEngine {
           republicSecessionRealmName = republicTitle;
           republicSecessionRealmId = newRealmId;
           if (!w.history) w.history = [];
-          w.history.push({
+          pushHistoricalEvent(w, {
             id: generateUniqueId('hist_republic_charter'),
             year: w.currentYear,
             title: `Dogeship Proclaimed: ${republicTitle}`,
@@ -7039,7 +7042,7 @@ export class ClaimAndWarEngine {
                 bObj.pacifiedUntilYear = (w.currentYear || 1042) + 10;
                 bObj.devastation = Math.min(100, (bObj.devastation || 0) + 30);
                 if (!w.history) w.history = [];
-                w.history.push({
+                pushHistoricalEvent(w, {
                   id: generateUniqueId('hist_dev_occ'),
                   year: w.currentYear || 1042,
                   title: `Harrying & Unrest at ${bObj.name}`,
@@ -7403,7 +7406,7 @@ export class ClaimAndWarEngine {
       const defRealm = defRealmObj;
       const bCount = war.battlesFought || 0;
       const bWord = bCount === 1 ? 'pitched battle' : 'pitched battles';
-      w.history.push({
+      pushHistoricalEvent(w, {
         id: generateUniqueId('hist_war_end'),
         year: w.currentYear,
         title: `War Concluded: ${war.casusBelli}`,
@@ -7757,7 +7760,7 @@ export class ClaimAndWarEngine {
     } else {
       const atkRealm = w.realms.find((r) => r.id === war.attackerRealmId);
       const defRealm = w.realms.find((r) => r.id === war.defenderRealmId);
-      w.history.push({
+      pushHistoricalEvent(w, {
         id: generateUniqueId('hist_custom_peace'),
         year: w.currentYear,
         title: `Peace Conference Concluded: ${war.casusBelli}`,
@@ -8304,7 +8307,7 @@ export class ClaimAndWarEngine {
     if (armyWar && !(armyWar as any).logisticsStrainLogged) {
       (armyWar as any).logisticsStrainLogged = true;
       if (!w.history) w.history = [];
-      w.history.push({
+      pushHistoricalEvent(w, {
         id: generateUniqueId('hist_log_strain'),
         year: w.currentYear,
         title: 'Campaign Logistics Strained',
@@ -8561,7 +8564,7 @@ export class ClaimAndWarEngine {
           forageBurg.unrest = Math.min(100, (forageBurg.unrest || 0) + 4);
           if ((w.month || 1) % 3 === 1 || prevDev < 20) {
             if (!w.history) w.history = [];
-            w.history.push({
+            pushHistoricalEvent(w, {
               id: generateUniqueId('hist_forage_dev'),
               year: w.currentYear,
               title: `Foraging Ravages ${forageBurg.name}`,
@@ -8972,7 +8975,7 @@ export class ClaimAndWarEngine {
               });
             });
           }
-          w.history.push({
+          pushHistoricalEvent(w, {
             id: generateUniqueId('hist_naval'),
             year: w.currentYear,
             title: seaTitle,
@@ -9287,7 +9290,7 @@ export class ClaimAndWarEngine {
               loserCmd.opinions = loserCmd.opinions || {};
               loserCmd.opinions[bodyguard.id] = Math.min(100, (loserCmd.opinions[bodyguard.id] ?? 20) + 40);
               w.history = w.history || [];
-              w.history.push({
+              pushHistoricalEvent(w, {
                 id: generateUniqueId('hist_bodyguard'),
                 year: w.currentYear,
                 title: `Heroic Bodyguard Sacrifice: ${bodyguard.name}`,
@@ -9310,7 +9313,7 @@ export class ClaimAndWarEngine {
                 activeWar.capturedLeaderSide = 'defender';
               }
               w.history = w.history || [];
-              w.history.push({
+              pushHistoricalEvent(w, {
                 id: generateUniqueId('hist_capture'),
                 year: w.currentYear,
                 title: `Commander Captured: ${loserCmd.name} Held for Ransom`,
@@ -9409,7 +9412,7 @@ export class ClaimAndWarEngine {
             });
           });
         }
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_clash'),
           year: w.currentYear,
           title: battleTitle,
@@ -9759,7 +9762,7 @@ export class ClaimAndWarEngine {
               });
             }
             if (!w.history) w.history = [];
-            w.history.push({
+            pushHistoricalEvent(w, {
               id: generateUniqueId('hist_liberate'),
               year: w.currentYear,
               title: `Holding Liberated: ${holding.name}`,
@@ -10404,7 +10407,7 @@ export class JusticeEngine {
         }
         const summary = `PARDON: ${accused.name} cashed in an ancient debt over the Crown, forcing all charges of ${effectiveCrime} to be dismissed!`;
         if (!w.history) w.history = [];
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_pardon'),
           year: w.currentYear,
           title: `Royal Pardon: ${accused.name}`,
@@ -10628,7 +10631,7 @@ export class AutonomousAIBrain {
                 .map((f) => ({ ...f, members: f.members.filter((m) => m !== c.id) }))
                 .filter((f) => f.members.length > 0);
             }
-            w.history.push({
+            pushHistoricalEvent(w, {
               id: generateUniqueId('hist_ransom'),
               year: w.currentYear,
               title: `Ransom Paid: ${c.name}`,
@@ -10728,7 +10731,7 @@ export class AutonomousAIBrain {
               chosen.role = 'Vassal Heir';
             }
             c.stress = Math.min(300, c.stress + 15);
-            w.history.push({
+            pushHistoricalEvent(w, {
               id: generateUniqueId('hist_legit'),
               year: w.currentYear,
               title: `Dynastic Legitimization: ${chosen.name}`,
@@ -11088,7 +11091,7 @@ export class AutonomousAIBrain {
             const res = takeBankLoan(w, bank.id, c.id, loanAmount);
             if (res.success) {
               crisisResolved = true;
-              w.history.push({
+              pushHistoricalEvent(w, {
                 id: generateUniqueId('hist_ai_loan'),
                 year: w.currentYear,
                 title: `Emergency Loan: ${c.name}`,
@@ -11123,7 +11126,7 @@ export class AutonomousAIBrain {
           if (success) {
             if (primaryRealm) primaryRealm.lastDebasementYear = w.currentYear;
             crisisResolved = true;
-            w.history.push({
+            pushHistoricalEvent(w, {
               id: generateUniqueId('hist_ai_debase'),
               year: w.currentYear,
               title: `Crown Debases Currency!`,
@@ -11155,7 +11158,7 @@ export class AutonomousAIBrain {
 
           if (troopsToFire >= 25 || troopsToFire >= Math.round(prevTroops * 0.2)) {
             const safeAusterityHouse = sanitizeHouseName(c.houseName);
-            w.history.push({
+            pushHistoricalEvent(w, {
               id: generateUniqueId('hist_ai_austerity'),
               year: w.currentYear,
               title: safeAusterityHouse ? `Austerity in House ${safeAusterityHouse}` : `Retrenchment of ${c.name}`,
@@ -11274,7 +11277,7 @@ export class AutonomousAIBrain {
           ultimatumIssued: false,
         };
         w.factions.push(faction);
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_faction'),
           year: w.currentYear,
           title: `Faction Formed: ${chosenName}`,
@@ -11311,7 +11314,7 @@ export class AutonomousAIBrain {
 
       if (factionLevies > crownLevies * ultimatumThreshold && !faction.ultimatumIssued) {
         faction.ultimatumIssued = true;
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_ultimatum'),
           year: w.currentYear,
           title: `Ultimatum: ${faction.name}`,
@@ -11700,7 +11703,7 @@ export class CivilWarEngine {
 
         ClaimAndWarEngine.declareClaimantWar(rebelLeader, rebellionClaim, w);
 
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_cw_start'),
           year: w.currentYear,
           title: `Civil War Erupts!`,
@@ -11717,7 +11720,7 @@ export class CivilWarEngine {
         if (!rebel.v17Traits) rebel.v17Traits = [];
         if (!rebel.v17Traits.includes('Imprisoned')) rebel.v17Traits.push('Imprisoned');
       }
-      w.history.push({
+      pushHistoricalEvent(w, {
         id: generateUniqueId('hist_cw_crushed'),
         year: w.currentYear,
         title: `Civil War: Rebellion Crushed!`,
@@ -12865,7 +12868,7 @@ export function stepPersonalUnionsMonthly(w: WorldState, monthsDelta: number = 1
       }
 
       if (!w.history) w.history = [];
-      w.history.push({
+      pushHistoricalEvent(w, {
         id: generateUniqueId('hist_union_dissolved'),
         year: w.currentYear || 1042,
         title: `Dissolution League: ${juniorRealm.name} Breaks From ${seniorRealm.name}`,
@@ -12898,7 +12901,7 @@ export class PlayerActionEngine {
 
     donor.prestige = (donor.prestige || 0) + 15;
 
-    world.history.push({
+    pushHistoricalEvent(world, {
       id: generateUniqueId('hist_gift'),
       year: world.currentYear,
       title: `Imperial Gift to ${target.name}`,
@@ -12960,7 +12963,7 @@ export class PlayerActionEngine {
     payer.prestige = (payer.prestige || 100) + 20;
 
     if (!world.history) world.history = [];
-    world.history.push({
+    pushHistoricalEvent(world, {
       id: generateUniqueId('hist_ransom_paid'),
       year: world.currentYear,
       title: `Royal Ransom Paid for ${prisoner.name}`,
@@ -13039,7 +13042,7 @@ export class PlayerActionEngine {
     target.opinions[bestower.id] = Math.min(100, (target.opinions[bestower.id] ?? 10) + 45);
 
     if (!world.history) world.history = [];
-    world.history.push({
+    pushHistoricalEvent(world, {
       id: generateUniqueId('hist_banner'),
       year: world.currentYear,
       title: `Great Honor: Banner Bestowed on ${target.name}`,
@@ -13077,7 +13080,7 @@ export class PlayerActionEngine {
     actor.stress = Math.max(0, (actor.stress || 0) - 18);
     target.loyalty = Math.min(100, (target.loyalty ?? 55) + 18);
 
-    world.history.push({
+    pushHistoricalEvent(world, {
       id: generateUniqueId('hist_befriend'),
       year: world.currentYear,
       title: `Bond of Friendship: ${actor.name} & ${target.name}`,
@@ -13107,7 +13110,7 @@ export class PlayerActionEngine {
     actor.dread = Math.min(100, (actor.dread || 10) + 8);
     target.loyalty = Math.max(5, (target.loyalty ?? 55) - 22);
 
-    world.history.push({
+    pushHistoricalEvent(world, {
       id: generateUniqueId('hist_denounce'),
       year: world.currentYear,
       title: `Court Rivalry: ${actor.name} Denounces ${target.name}`,
@@ -13444,7 +13447,7 @@ export class PlayerActionEngine {
     }
 
     if (!world.history) world.history = [];
-    world.history.push({
+    pushHistoricalEvent(world, {
       id: generateUniqueId('hist_marriage'),
       year: world.currentYear,
       title: `Dynastic Marriage: ${charA.name} & ${charB.name}`,
@@ -13630,7 +13633,7 @@ export class PlayerActionEngine {
 
     ensureDynastyOnTitleGrant(recipient, capBurg, world);
     if (!world.history) world.history = [];
-    world.history.push({
+    pushHistoricalEvent(world, {
       id: generateUniqueId('hist_grant'),
       year: world.currentYear,
       title: `Fief Granted: ${county.name} to ${recipient.name}`,
@@ -13780,7 +13783,7 @@ export class PlayerActionEngine {
     monarch.prestige = (monarch.prestige || 100) + 30;
 
     if (!world.history) world.history = [];
-    world.history.push({
+    pushHistoricalEvent(world, {
       id: generateUniqueId('hist_ennoble'),
       year: world.currentYear,
       title: `New Noble House Raised: House ${newHouseName}`,
@@ -15066,7 +15069,7 @@ export function maybeRevealCharacterSecretsStep(
         });
       }
       if (!w.history) w.history = [];
-      w.history.push({
+      pushHistoricalEvent(w, {
         id: generateUniqueId('hist_secret_exposed'),
         year: w.currentYear,
         title: `${severity === 'High Treason' ? 'Treasonous ' : ''}Secret Brought to Light: ${char.name}`,
@@ -15248,7 +15251,7 @@ export function stepActivePlotsAndSchemes(
         Math.min(0.045, (0.0025 + Math.max(0, spySkill - 10) * 0.0012 + (targetMonarch?.counterEspionageActive ? 0.012 : 0)) * stepMonths);
       if (worldRand(w, 'spy_detect', agent.id, targetRealmId) < detectChance) {
         agent.spyNetworkStrength = Math.max(0, (agent.spyNetworkStrength || 20) - 14);
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_spyring_caught'),
           year: w.currentYear,
           title: `Spy Ring Rolled Up in ${targetRealm.name}`,
@@ -15473,7 +15476,7 @@ export function stepActivePlotsAndSchemes(
         );
         killCharacter(target, picked.cause, w, picked.category);
         const murderHistId = generateUniqueId('hist_plot_murder');
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: murderHistId,
           year: w.currentYear,
           title: `Assassination Plot Succeeds: ${target.name} Slain`,
@@ -15505,7 +15508,7 @@ export function stepActivePlotsAndSchemes(
       } else {
         const wasExposed = applyPlotFailureConsequences('severe');
         const foiledHistId = generateUniqueId('hist_plot_foiled');
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: foiledHistId,
           year: w.currentYear,
           title: wasExposed
@@ -15567,7 +15570,7 @@ export function stepActivePlotsAndSchemes(
             grantedYear: w.currentYear,
           });
         }
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_plot_claim'),
           year: w.currentYear,
           title: isDeJureLink
@@ -15583,7 +15586,7 @@ export function stepActivePlotsAndSchemes(
         });
       } else {
         const exposed = applyPlotFailureConsequences('moderate');
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_plot_claim_fail'),
           year: w.currentYear,
           title: `Forged Claim Discredited`,
@@ -15597,7 +15600,7 @@ export function stepActivePlotsAndSchemes(
     } else if (isAbduct) {
       if (succeeded) {
         target.isImprisoned = true;
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_plot_abduct'),
           year: w.currentYear,
           title: `Abduction Plot: ${target.name} Seized`,
@@ -15609,7 +15612,7 @@ export function stepActivePlotsAndSchemes(
         });
       } else {
         const exposed = applyPlotFailureConsequences('severe');
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_plot_abduct_fail'),
           year: w.currentYear,
           title: exposed ? `Abduction Plot Exposed: ${char.name} Denounced` : `Abduction Attempt Foiled`,
@@ -15639,7 +15642,7 @@ export function stepActivePlotsAndSchemes(
             char.prestige = Math.max(-100, (char.prestige || 0) - (compPolicy === 'prohibited' ? 18 : 6));
           }
         }
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_plot_seduce'),
           year: w.currentYear,
           title: isSameSex ? `Discreet Bond: ${char.name} & ${target.name}` : `Courtly Liaison: ${char.name} & ${target.name}`,
@@ -15663,7 +15666,7 @@ export function stepActivePlotsAndSchemes(
         char.friendId = target.id;
         target.friendId = char.id;
       }
-      w.history.push({
+      pushHistoricalEvent(w, {
         id: generateUniqueId('hist_plot_sway'),
         year: w.currentYear,
         title: `Diplomatic Sway: ${char.name} Courts ${target.name}`,
@@ -15692,7 +15695,7 @@ export function stepActivePlotsAndSchemes(
             });
           }
         }
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_plot_spyring'),
           year: w.currentYear,
           title: `Spy Ring Planted in ${target.name}'s Court`,
@@ -15704,7 +15707,7 @@ export function stepActivePlotsAndSchemes(
         });
       } else {
         applyPlotFailureConsequences('moderate');
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_plot_spyring_fail'),
           year: w.currentYear,
           title: `Informants Expelled from ${target.name}'s Court`,
@@ -15731,7 +15734,7 @@ export function stepActivePlotsAndSchemes(
           severity: 'Scandal',
           isFabricated: true,
         });
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_plot_scandal'),
           year: w.currentYear,
           title: `Fabricated Scandal Ruins ${target.name}'s Name`,
@@ -15743,7 +15746,7 @@ export function stepActivePlotsAndSchemes(
         });
       } else {
         applyPlotFailureConsequences('moderate');
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_plot_scandal_fail'),
           year: w.currentYear,
           title: `Slander Campaign Backfires on ${char.name}`,
@@ -15769,7 +15772,7 @@ export function stepActivePlotsAndSchemes(
           caughtCount += 1;
         }
       }
-      w.history.push({
+      pushHistoricalEvent(w, {
         id: generateUniqueId('hist_plot_counterspy'),
         year: w.currentYear,
         title: `Counter-Espionage Sweep by ${char.name}`,
@@ -15835,7 +15838,7 @@ export function stepActivePlotsAndSchemes(
           if (!target.knownSecrets.includes(target.darkSecret)) target.knownSecrets.push(target.darkSecret);
         }
         const alliesTag = livingAlliesCount > 0 ? ` (aided by ${livingAlliesCount} co-conspirator${livingAlliesCount === 1 ? '' : 's'})` : '';
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_plot_scheme'),
           year: w.currentYear,
           title: isBlackmail ? `Blackmail Paid: ${target.name} Extorted` : `Scheme Concluded: ${scheme.type}`,
@@ -15847,7 +15850,7 @@ export function stepActivePlotsAndSchemes(
         });
       } else {
         const exposed = applyPlotFailureConsequences('moderate');
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: generateUniqueId('hist_plot_scheme_fail'),
           year: w.currentYear,
           title: `Scheme Uncovered: ${scheme.type}`,
@@ -15861,7 +15864,7 @@ export function stepActivePlotsAndSchemes(
     }
 
     if (isPoisonBanquet && succeeded) {
-      w.history.push({
+      pushHistoricalEvent(w, {
         id: generateUniqueId('hist_poison_banquet'),
         year: w.currentYear,
         title: `Poisoned Banquet at ${target.name}'s Table`,

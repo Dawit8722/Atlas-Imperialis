@@ -999,7 +999,7 @@ export const WIKI_ARTICLES: WikiArticle[] = [
               'Interactive Decisions: World and court events present branching choices (or let your council deliberate autonomously) with real fiscal, opinion, trait, or diplomatic consequences.',
               'Council Politics & Scholars: Councilors influence policy consensus, realm law approval, and annual scholar stipends that fuel discovery and [[lifestyle_trees|mastery progress]].',
               'Organic Secrets & Plots: Characters accumulate real secrets, leverage, rivalries, and active schemes that can be uncovered or escalated over time.',
-              'Mental Load & Stress: High stress (≥35 warning, ≥60 severe) strains decision quality and monarch health, echoing CK3-style ruler pressure.',
+              'Mental Load & Stress: High stress (≥35 warning, ≥60 severe) strains decision quality, sensory resilience, and monarch health.',
             ],
           },
         ],

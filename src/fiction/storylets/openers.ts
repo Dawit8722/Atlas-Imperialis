@@ -128,7 +128,31 @@ export function renderBeatWithFallback(
   const matches = storylets
     .filter((s) => s.beat === beat && s.condition(ctx))
     .sort((a, b) => (b.priority || 0) - (a.priority || 0));
-  const picked = matches[0] || storylets.find((s) => s.beat === beat);
-  if (!picked) return '';
+  const pool = matches.slice(0, 4);
+  if (pool.length === 0) {
+    const fallback = storylets.find((s) => s.beat === beat);
+    return fallback ? fallback.render(ctx, g) : '';
+  }
+  if (pool.length === 1) {
+    return pool[0].render(ctx, g);
+  }
+  // Phase 4.6: Deterministic seeded weighted pick among top-N matches for storylet variety
+  const seedKey = `${beat}|${ctx.pov?.id || ''}|${ctx.povRealm?.id || ''}|${ctx.primaryEvent?.year ?? ctx.chapter?.title ?? ''}`;
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < seedKey.length; i++) {
+    h ^= seedKey.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const weights = pool.map((s, idx) => Math.max(1, (s.priority || 1) + (pool.length - idx)));
+  const totalW = weights.reduce((a, b) => a + b, 0);
+  let r = (h >>> 0) % totalW;
+  let picked = pool[0];
+  for (let i = 0; i < pool.length; i++) {
+    r -= weights[i];
+    if (r < 0) {
+      picked = pool[i];
+      break;
+    }
+  }
   return picked.render(ctx, g);
 }

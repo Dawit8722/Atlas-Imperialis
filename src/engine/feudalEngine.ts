@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "./canonicalLedgerEngine";
 import { makeUniqueId } from '../utils/uniqueId';
 import {
   WorldState,
@@ -1480,7 +1481,7 @@ export function issueSettlementCharter(params: SettlementCharterParams): {
     primaryActorId: founder.id,
     secondaryActorId: delegateToVassal && newVassal ? newVassal.id : undefined,
   };
-  world.history.push(chronicle);
+  pushHistoricalEvent(world, chronicle);
   world.burgRevision = (world.burgRevision || 0) + 1;
 
   recalculateFeudalDemesne(world);
@@ -1942,7 +1943,7 @@ export function upgradeBurgSlot(
       primaryActorId: burg.ownerId,
       meta: { burgId: burg.id },
     };
-    world.history.push(event);
+    pushHistoricalEvent(world, event);
   }
 
   const refreshedSlots = getBurgDevelopmentSlots(burg, world);
@@ -2843,7 +2844,7 @@ export function transferCountySovereignty(
         );
 
         if (!w.history) w.history = [];
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: makeUniqueId(`hist_reconq_${county.id}_${curYear}`),
           year: curYear,
           title: `Pacification Strain: ${county.name}`,
@@ -3201,7 +3202,7 @@ export function subjugateDefeatedRealm(
   const summary = `${loserRealm.name} swore fealty to ${victorRealm.name} as a vassal fief (${vassalTitle}), uniting ${transferredCounties || 1} ${transferredCounties === 1 ? 'county' : 'counties'} beneath ${victor.name}'s crown.`;
   if (opts?.logHistory) {
     if (!w.history) w.history = [];
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: generateFeudalId('hist_subjugation'),
       year: w.currentYear || 1042,
       title: `Feudal Subjugation of ${loserRealm.name}`,
@@ -3301,7 +3302,7 @@ export function establishTributaryTreaty(
   const summary = `${tributary.name} bound itself as a Tributary State of ${suzerain.name} (War Score ${anchoredWarScore}, Bondage Grip ${bondageScore}/100), remitting ${pctLabel}% of monthly Crown revenues until suzerain leverage erodes or tyranny breaks the compact.`;
   if (opts?.logHistory) {
     if (!w.history) w.history = [];
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: generateFeudalId('hist_tributary'),
       year: curYear,
       title: `Tributary Accord: ${tributary.name} & ${suzerain.name}`,

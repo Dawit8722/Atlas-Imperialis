@@ -12,7 +12,12 @@ import {
   type CommandBatchRecord,
 } from '../engine/control/commandBus';
 import { evaluateInnerChamber } from '../engine/control/innerChamber';
-import { CONTROL_PROFILE_PRESETS, type ControlProfileId } from '../engine/control/simTuning';
+import {
+  AI_PROFILE_PRESETS,
+  CONTROL_PROFILE_PRESETS,
+  type AiProfileId,
+  type ControlProfileId,
+} from '../engine/control/simTuning';
 
 interface ActionsRailProps {
   world: WorldState;
@@ -99,6 +104,21 @@ export const ActionsRail: React.FC<ActionsRailProps> = ({
       },
     });
     onNotify?.(`Control profile set to ${preset.label}.`);
+  };
+
+  const handleSetAiProfile = (aiProfile: AiProfileId) => {
+    const meta = AI_PROFILE_PRESETS[aiProfile];
+    onUpdateWorld({
+      ...world,
+      settings: {
+        ...world.settings,
+        simTuning: {
+          ...world.settings?.simTuning,
+          aiProfile,
+        },
+      },
+    });
+    onNotify?.(`AI profile set to ${meta.label} (perception +${Math.round(meta.perceptionBonus * 100)}%).`);
   };
 
   const handleTogglePortfolio = (
@@ -367,8 +387,30 @@ export const ActionsRail: React.FC<ActionsRailProps> = ({
                   </div>
                 ))}
               </div>
+              <div className="flex flex-wrap items-center gap-1 pt-1 border-t border-white/[0.06]">
+                <span className="text-[9px] uppercase tracking-wider text-stone-400 mr-1">AI Mind:</span>
+                {(['chronicler', 'sovereign', 'nemesis'] as AiProfileId[]).map((aid) => {
+                  const meta = AI_PROFILE_PRESETS[aid];
+                  const active = innerChamber.tuning.aiProfile === aid;
+                  return (
+                    <button
+                      key={aid}
+                      type="button"
+                      onClick={() => handleSetAiProfile(aid)}
+                      title={`${meta.tagline} (perception +${Math.round(meta.perceptionBonus * 100)}%, horizon ${meta.horizonBonusYears >= 0 ? '+' : ''}${meta.horizonBonusYears}y)`}
+                      className={`rounded border px-1.5 py-0.5 text-[9px] uppercase tracking-wider cursor-pointer ${
+                        active
+                          ? 'border-sky-400/60 bg-sky-500/20 text-sky-200'
+                          : 'border-white/10 bg-stone-950/60 text-stone-400 hover:text-stone-200'
+                      }`}
+                    >
+                      {meta.label}
+                    </button>
+                  );
+                })}
+              </div>
               <div className="text-[9px] text-stone-500">
-                Tuning: decree cost ×{innerChamber.tuning.decreeCostMult.toFixed(2)} · reserve ×{innerChamber.tuning.ministerReserveMult.toFixed(2)} · tyranny ×{innerChamber.tuning.tyrannyMult.toFixed(2)}
+                Tuning: decree cost ×{innerChamber.tuning.decreeCostMult.toFixed(2)} · reserve ×{innerChamber.tuning.ministerReserveMult.toFixed(2)} · tyranny ×{innerChamber.tuning.tyrannyMult.toFixed(2)} · AI perception +{Math.round(AI_PROFILE_PRESETS[innerChamber.tuning.aiProfile].perceptionBonus * 100)}%
               </div>
             </div>
           )}

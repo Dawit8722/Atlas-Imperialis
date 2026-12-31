@@ -597,7 +597,7 @@ export class CarryingCapacityEngine {
 
     // D. Active Siege / Wartime Attrition (gentle here since warfareEngine already deducts direct siege/famine losses)
     const underSiege = (w.activeSieges || []).some(
-      (s) => s.holdingId === b.id || s.holdingName.includes(b.name)
+      (s) => s.holdingId === b.id || s.holdingId === `holding_${b.id}`
     );
     if (underSiege) {
       warRateComponent -= 0.0018;
@@ -765,6 +765,16 @@ export class CarryingCapacityEngine {
     }
 
     const burgs = w.burgs || [];
+    // WD1: Prefer destinations connected along the trade-route graph
+    const routeAdj = new Map<string, Set<string>>();
+    for (const r of w.tradeNetwork?.routes || []) {
+      if (!r.fromBurgId || !r.toBurgId) continue;
+      if ((r.blockedMonthsRemaining || 0) > 0) continue;
+      if (!routeAdj.has(r.fromBurgId)) routeAdj.set(r.fromBurgId, new Set());
+      if (!routeAdj.has(r.toBurgId)) routeAdj.set(r.toBurgId, new Set());
+      routeAdj.get(r.fromBurgId)!.add(r.toBurgId);
+      routeAdj.get(r.toBurgId)!.add(r.fromBurgId);
+    }
     const byRealm = new Map<string, Burg[]>();
     for (const b of burgs) {
       if (!b.stateId) continue;
@@ -783,7 +793,6 @@ export class CarryingCapacityEngine {
 
     for (const [realmId, group] of byRealm.entries()) {
       if (group.length < 2) continue;
-
       const senders = group.filter((b) => {
         const pop = b.population || 0;
         const cap = Math.max(500, b.carryingCapacity || pop * 1.25);
@@ -804,11 +813,18 @@ export class CarryingCapacityEngine {
       if (senders.length === 0 || receivers.length === 0) continue;
 
       for (const src of senders) {
-        const dst = receivers.find((r) => {
-          if (r.id === src.id) return false;
-          const cap = Math.max(500, r.carryingCapacity || (r.population || 0) * 1.25);
-          return cap - (r.population || 0) >= 10;
-        });
+        const directNeighbors = routeAdj.get(src.id);
+        const dst =
+          receivers.find((r) => {
+            if (r.id === src.id || !directNeighbors?.has(r.id)) return false;
+            const cap = Math.max(500, r.carryingCapacity || (r.population || 0) * 1.25);
+            return cap - (r.population || 0) >= 10;
+          }) ||
+          receivers.find((r) => {
+            if (r.id === src.id) return false;
+            const cap = Math.max(500, r.carryingCapacity || (r.population || 0) * 1.25);
+            return cap - (r.population || 0) >= 10;
+          });
         if (!dst) continue;
 
         const srcPop = Math.round(src.population || 0);

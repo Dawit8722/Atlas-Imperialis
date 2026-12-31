@@ -1,9 +1,9 @@
 {
-  "name": "atlas-imperialis",
+  "name": "realmsmith",
   "private": true,
   "version": "1.0.0",
-  "description": "Atlas Imperialis — procedural fantasy cartography studio and grand strategy simulator.",
-  "author": "Atlas Imperialis Studio",
+  "description": "RealmSmith — procedural fantasy cartography studio and grand strategy simulator.",
+  "author": "RealmSmith Studio",
   "type": "module",
   "main": "electron/main.cjs",
   "scripts": {
@@ -15,6 +15,7 @@
     "lint": "tsc --noEmit",
     "test": "tsx scripts/engineAudit.ts",
     "test:soak100": "tsx scripts/soak100y.ts",
+    "test:soak150": "tsx scripts/soak150y.ts",
     "electron:dev": "electron . --dev",
     "electron:start": "vite build && electron .",
     "electron:pack": "vite build && electron-builder --dir",

@@ -580,10 +580,10 @@ async function startServer() {
   if (fs.existsSync(publicAssetsDir)) {
     app.use('/assets', express.static(publicAssetsDir, { maxAge: '1d', etag: true }));
   }
-  const publicLogoPath = path.resolve(__dirname, 'public', 'atlas-imperialis-logo.png');
+  const publicLogoPath = path.resolve(__dirname, 'public', 'realmsmith-logo.png');
   if (fs.existsSync(publicLogoPath)) {
-    app.get('/atlas-imperialis-logo.png', (_req: Request, res: Response) => {
-      res.setHeader('Cache-Control', 'public, max-age=86400');
+    app.get('/realmsmith-logo.png', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(publicLogoPath);
     });
   }

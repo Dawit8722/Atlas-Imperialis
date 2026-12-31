@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "./canonicalLedgerEngine";
 import {
   Burg,
   BurgInnovationProgress,
@@ -913,7 +914,7 @@ export function stepTechnologyAndDiffusion(
   if (!w.history) w.history = [];
   for (const entry of newlyAdoptedThisTick) {
     if (entry.isFirst || entry.tech.tier >= 3) {
-      w.history.push({
+      pushHistoricalEvent(w, {
         id: `hist_tech_${w.currentYear}_${entry.tech.id}_${entry.burg.id}`,
         year: w.currentYear,
         title: entry.isFirst

@@ -4,6 +4,46 @@
 import type { WorldState } from '../../types/world';
 
 export type ControlProfileId = 'absolutist' | 'sovereign' | 'constitutional' | 'observer';
+export type AiProfileId = 'chronicler' | 'sovereign' | 'nemesis';
+
+export interface AiProfileMeta {
+  id: AiProfileId;
+  label: string;
+  tagline: string;
+  /** Documented perception bonus (0..0.35) applied symmetrically to AI mind models — never hidden rubber-banding. */
+  perceptionBonus: number;
+  /** Risk-adjusted planning horizon modifier (-1, 0, +2 years). */
+  horizonBonusYears: number;
+  /** Documented decision-quality multiplier for AI candidate selection. */
+  utilityConfidence: number;
+}
+
+export const AI_PROFILE_PRESETS: Record<AiProfileId, AiProfileMeta> = {
+  chronicler: {
+    id: 'chronicler',
+    label: 'Chronicler',
+    tagline: 'Measured, readable AI courts with baseline perception and conservative expansion.',
+    perceptionBonus: 0,
+    horizonBonusYears: -1,
+    utilityConfidence: 0.9,
+  },
+  sovereign: {
+    id: 'sovereign',
+    label: 'Sovereign',
+    tagline: 'Symmetric minds — AI plans with exact player math, spies, and human flaw distortions.',
+    perceptionBonus: 0.05,
+    horizonBonusYears: 0,
+    utilityConfidence: 1.0,
+  },
+  nemesis: {
+    id: 'nemesis',
+    label: 'Nemesis',
+    tagline: 'Sharp-eyed rivals with documented spy-perception bonuses and longer strategic horizons.',
+    perceptionBonus: 0.25,
+    horizonBonusYears: 2,
+    utilityConfidence: 1.15,
+  },
+};
 
 export interface SimTuning {
   /** Multiplier for royal decree gold costs (0.5 – 2.0). */
@@ -18,6 +58,8 @@ export interface SimTuning {
   allowDelegationOnJump: boolean;
   /** Tyranny penalty multiplier for harsh judicial verdicts (0.5 – 2.0). */
   tyrannyMult: number;
+  /** WA4: Documented AI intelligence/perception fairness preset. */
+  aiProfile: AiProfileId;
 }
 
 export interface ControlProfileMeta {
@@ -36,6 +78,7 @@ export const DEFAULT_SIM_TUNING: SimTuning = {
   ministerReserveMult: 1.0,
   allowDelegationOnJump: true,
   tyrannyMult: 1.0,
+  aiProfile: 'sovereign',
 };
 
 export const CONTROL_PROFILE_PRESETS: Record<ControlProfileId, ControlProfileMeta> = {
@@ -52,6 +95,7 @@ export const CONTROL_PROFILE_PRESETS: Record<ControlProfileId, ControlProfileMet
       ministerReserveMult: 0.8,
       allowDelegationOnJump: false,
       tyrannyMult: 0.8,
+      aiProfile: 'sovereign',
     },
   },
   sovereign: {
@@ -75,6 +119,7 @@ export const CONTROL_PROFILE_PRESETS: Record<ControlProfileId, ControlProfileMet
       ministerReserveMult: 1.35,
       allowDelegationOnJump: true,
       tyrannyMult: 1.35,
+      aiProfile: 'sovereign',
     },
   },
   observer: {
@@ -90,6 +135,7 @@ export const CONTROL_PROFILE_PRESETS: Record<ControlProfileId, ControlProfileMet
       ministerReserveMult: 1.0,
       allowDelegationOnJump: false,
       tyrannyMult: 1.0,
+      aiProfile: 'chronicler',
     },
   },
 };
@@ -99,9 +145,17 @@ export function getControlProfile(world: WorldState): ControlProfileMeta {
   return CONTROL_PROFILE_PRESETS[id] || CONTROL_PROFILE_PRESETS.sovereign;
 }
 
+export function getAiProfileMeta(world: WorldState): AiProfileMeta {
+  const id = (world.settings?.simTuning?.aiProfile ||
+    getControlProfile(world).recommendedTuning.aiProfile ||
+    'sovereign') as AiProfileId;
+  return AI_PROFILE_PRESETS[id] || AI_PROFILE_PRESETS.sovereign;
+}
+
 export function getEffectiveSimTuning(world: WorldState): SimTuning {
   const profile = getControlProfile(world);
   const raw = world.settings?.simTuning;
+  const aiProfile = (raw?.aiProfile || profile.recommendedTuning.aiProfile || 'sovereign') as AiProfileId;
   return {
     decreeCostMult: clampNum(raw?.decreeCostMult ?? profile.recommendedTuning.decreeCostMult, 0.5, 2.0),
     unrestPressureMult: clampNum(raw?.unrestPressureMult ?? profile.recommendedTuning.unrestPressureMult, 0.5, 2.0),
@@ -109,6 +163,7 @@ export function getEffectiveSimTuning(world: WorldState): SimTuning {
     ministerReserveMult: clampNum(raw?.ministerReserveMult ?? profile.recommendedTuning.ministerReserveMult, 0.5, 2.0),
     allowDelegationOnJump: raw?.allowDelegationOnJump ?? profile.recommendedTuning.allowDelegationOnJump,
     tyrannyMult: clampNum(raw?.tyrannyMult ?? profile.recommendedTuning.tyrannyMult, 0.5, 2.0),
+    aiProfile: AI_PROFILE_PRESETS[aiProfile] ? aiProfile : 'sovereign',
   };
 }
 

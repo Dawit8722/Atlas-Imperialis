@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "./canonicalLedgerEngine";
 import {
   Character,
   CouncilActionLogEntry,
@@ -2541,7 +2542,7 @@ export function assignFosterage(
   }
 
   if (!world.history) world.history = [];
-  world.history.push({
+  pushHistoricalEvent(world, {
     id: makeUniqueId(`hist_foster_${child.id}_${world.currentYear}`),
     year: world.currentYear,
     title: `Fosterage Arranged: ${child.name}`,
@@ -2578,7 +2579,7 @@ export function assignApprenticeship(
   }
 
   if (!world.history) world.history = [];
-  world.history.push({
+  pushHistoricalEvent(world, {
     id: makeUniqueId(`hist_appr_${youth.id}_${world.currentYear}`),
     year: world.currentYear,
     title: `Apprenticeship Begun: ${youth.name}`,

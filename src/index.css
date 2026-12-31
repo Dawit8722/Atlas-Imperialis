@@ -248,8 +248,8 @@
   background: rgba(180, 160, 120, 0.5);
 }
 
-/* Atlas Imperialis animated loading emblem (GPU-composited transform/opacity only) */
-@keyframes atlas-logo-breathe {
+/* RealmSmith animated loading emblem (GPU-composited transform/opacity only) */
+@keyframes realmsmith-logo-breathe {
   0%, 100% {
     transform: scale(0.975);
     opacity: 0.92;
@@ -260,7 +260,7 @@
   }
 }
 
-@keyframes atlas-ring-spin {
+@keyframes realmsmith-ring-spin {
   from {
     transform: rotate(0deg);
   }
@@ -269,7 +269,7 @@
   }
 }
 
-@keyframes atlas-ring-spin-reverse {
+@keyframes realmsmith-ring-spin-reverse {
   from {
     transform: rotate(360deg);
   }
@@ -278,7 +278,7 @@
   }
 }
 
-@keyframes atlas-glow-pulse {
+@keyframes realmsmith-glow-pulse {
   0%, 100% {
     transform: scale(0.9);
     opacity: 0.35;
@@ -289,7 +289,7 @@
   }
 }
 
-@keyframes atlas-progress-shimmer {
+@keyframes realmsmith-progress-shimmer {
   0% {
     transform: translateX(-100%);
   }
@@ -298,7 +298,7 @@
   }
 }
 
-@keyframes atlas-dot-pulse {
+@keyframes realmsmith-dot-pulse {
   0%, 80%, 100% {
     opacity: 0.25;
     transform: scale(0.85);
@@ -309,41 +309,41 @@
   }
 }
 
-.atlas-logo-breathe {
-  animation: atlas-logo-breathe 2.8s ease-in-out infinite;
+.realmsmith-logo-breathe {
+  animation: realmsmith-logo-breathe 2.8s ease-in-out infinite;
   will-change: transform, opacity;
 }
 
-.atlas-ring-spin {
-  animation: atlas-ring-spin 18s linear infinite;
+.realmsmith-ring-spin {
+  animation: realmsmith-ring-spin 18s linear infinite;
   will-change: transform;
 }
 
-.atlas-ring-spin-reverse {
-  animation: atlas-ring-spin-reverse 12s linear infinite;
+.realmsmith-ring-spin-reverse {
+  animation: realmsmith-ring-spin-reverse 12s linear infinite;
   will-change: transform;
 }
 
-.atlas-glow-pulse {
-  animation: atlas-glow-pulse 3.2s ease-in-out infinite;
+.realmsmith-glow-pulse {
+  animation: realmsmith-glow-pulse 3.2s ease-in-out infinite;
   will-change: transform, opacity;
 }
 
-.atlas-progress-shimmer {
-  animation: atlas-progress-shimmer 1.7s ease-in-out infinite;
+.realmsmith-progress-shimmer {
+  animation: realmsmith-progress-shimmer 1.7s ease-in-out infinite;
   will-change: transform;
 }
 
-.atlas-dot-1 {
-  animation: atlas-dot-pulse 1.4s ease-in-out infinite 0s;
+.realmsmith-dot-1 {
+  animation: realmsmith-dot-pulse 1.4s ease-in-out infinite 0s;
 }
 
-.atlas-dot-2 {
-  animation: atlas-dot-pulse 1.4s ease-in-out infinite 0.2s;
+.realmsmith-dot-2 {
+  animation: realmsmith-dot-pulse 1.4s ease-in-out infinite 0.2s;
 }
 
-.atlas-dot-3 {
-  animation: atlas-dot-pulse 1.4s ease-in-out infinite 0.4s;
+.realmsmith-dot-3 {
+  animation: realmsmith-dot-pulse 1.4s ease-in-out infinite 0.4s;
 }
 
 /* Landing screen live candle flames & ambient war-room candlelight */
@@ -536,7 +536,7 @@
   will-change: transform, opacity;
 }
 
-@keyframes atlas-compass-seek {
+@keyframes realmsmith-compass-seek {
   0%, 100% {
     transform: rotate(-18deg);
   }
@@ -554,7 +554,7 @@
   }
 }
 
-@keyframes atlas-ripple-expand {
+@keyframes realmsmith-ripple-expand {
   0% {
     transform: scale(0.58);
     opacity: 0;
@@ -568,7 +568,7 @@
   }
 }
 
-@keyframes atlas-sweep {
+@keyframes realmsmith-sweep {
   from {
     transform: rotate(0deg);
   }
@@ -577,57 +577,57 @@
   }
 }
 
-.atlas-compass-seek {
-  animation: atlas-compass-seek 5.6s ease-in-out infinite;
+.realmsmith-compass-seek {
+  animation: realmsmith-compass-seek 5.6s ease-in-out infinite;
   will-change: transform;
 }
 
-.atlas-ripple-a {
-  animation: atlas-ripple-expand 3.6s ease-out infinite 0s;
+.realmsmith-ripple-a {
+  animation: realmsmith-ripple-expand 3.6s ease-out infinite 0s;
   will-change: transform, opacity;
 }
 
-.atlas-ripple-b {
-  animation: atlas-ripple-expand 3.6s ease-out infinite 1.2s;
+.realmsmith-ripple-b {
+  animation: realmsmith-ripple-expand 3.6s ease-out infinite 1.2s;
   will-change: transform, opacity;
 }
 
-.atlas-ripple-c {
-  animation: atlas-ripple-expand 3.6s ease-out infinite 2.4s;
+.realmsmith-ripple-c {
+  animation: realmsmith-ripple-expand 3.6s ease-out infinite 2.4s;
   will-change: transform, opacity;
 }
 
-.atlas-sweep-slow {
-  animation: atlas-sweep 11s linear infinite;
+.realmsmith-sweep-slow {
+  animation: realmsmith-sweep 11s linear infinite;
   will-change: transform;
 }
 
-.atlas-sweep-mid {
-  animation: atlas-sweep 7.5s linear infinite reverse;
+.realmsmith-sweep-mid {
+  animation: realmsmith-sweep 7.5s linear infinite reverse;
   will-change: transform;
 }
 
-.atlas-sweep-fast {
-  animation: atlas-sweep 5.2s linear infinite;
+.realmsmith-sweep-fast {
+  animation: realmsmith-sweep 5.2s linear infinite;
   will-change: transform;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .atlas-logo-breathe,
-  .atlas-ring-spin,
-  .atlas-ring-spin-reverse,
-  .atlas-glow-pulse,
-  .atlas-progress-shimmer,
-  .atlas-dot-1,
-  .atlas-dot-2,
-  .atlas-dot-3,
-  .atlas-compass-seek,
-  .atlas-ripple-a,
-  .atlas-ripple-b,
-  .atlas-ripple-c,
-  .atlas-sweep-slow,
-  .atlas-sweep-mid,
-  .atlas-sweep-fast,
+  .realmsmith-logo-breathe,
+  .realmsmith-ring-spin,
+  .realmsmith-ring-spin-reverse,
+  .realmsmith-glow-pulse,
+  .realmsmith-progress-shimmer,
+  .realmsmith-dot-1,
+  .realmsmith-dot-2,
+  .realmsmith-dot-3,
+  .realmsmith-compass-seek,
+  .realmsmith-ripple-a,
+  .realmsmith-ripple-b,
+  .realmsmith-ripple-c,
+  .realmsmith-sweep-slow,
+  .realmsmith-sweep-mid,
+  .realmsmith-sweep-fast,
   .candle-flame-a,
   .candle-flame-b,
   .candle-halo,

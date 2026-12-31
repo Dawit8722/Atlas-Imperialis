@@ -1697,3 +1697,172 @@ console.log('WORLD-SIDE v1.0 QA11 PASSED', {
   wn1NoveltyRotated: proseA !== proseB,
   preDemTotal,
 });
+
+// ============================================================================
+// QA12: Full World-Side Blueprint v1.0 (WA1/WA3/WA4, WD2–WD7, WN2–WN4, WG1–WG3)
+// ============================================================================
+const { buildAiUtilityContext } = await import('../src/engine/ai/goalCatalog');
+const { computeRealmReputationAndLegality, getConsentScore, stepAiTheoryOfMindMonthly } = await import('../src/engine/ai/theoryOfMindEngine');
+const { stepEpidemicSirMonthly } = await import('../src/engine/dynamics/epidemicSirEngine');
+const {
+  stepCultureEthnogenesisMonthly,
+  stepReligionSchismCascadeMonthly,
+  stepTechDiffusionAndLeaksMonthly,
+} = await import('../src/engine/dynamics/cultureReligionTechEngine');
+const {
+  stepClimateMarkovChainsMonthly,
+  stepMarketPriceElasticityMonthly,
+} = await import('../src/engine/dynamics/climateMarketEngine');
+const { mineSagaArcs, generateObituaryAndEpithet } = await import('../src/engine/narrative/sagaAndObituaryEngine');
+const { generateStructuredTavernRumors } = await import('../src/engine/tavernEngine');
+const { applyWorldGenEnhancements } = await import('../src/engine/worldGenEnhancements');
+const { AI_PROFILE_PRESETS } = await import('../src/engine/control/simTuning');
+
+// WA1 + WA4: Shared utility context & AI profile presets
+wDem.settings = { ...wDem.settings, simTuning: { ...wDem.settings?.simTuning, aiProfile: 'nemesis' } };
+const utilCtx = buildAiUtilityContext(wDem, targetRealm);
+assert(utilCtx.aiProfile === 'nemesis' && utilCtx.perceptionBonus === AI_PROFILE_PRESETS.nemesis.perceptionBonus, 'QA12 WA4 nemesis perceptionBonus mismatch');
+assert(utilCtx.roiWeights.fiscal > 0 && utilCtx.roiWeights.food > 0 && utilCtx.roiWeights.military > 0, 'QA12 WA1 roiWeights missing');
+
+// WA3: Theory of mind & reputation (oathbreaker lowers trustScore & consentScore)
+const cleanRep = computeRealmReputationAndLegality(wDem, targetRealm);
+const rMonarch = wDem.characters?.find((c) => c.id === targetRealm.rulerId);
+if (rMonarch) rMonarch.oathbreakerUntilYear = (wDem.currentYear || 1042) + 8;
+const brokenRep = computeRealmReputationAndLegality(wDem, targetRealm);
+assert(brokenRep.trustScore < cleanRep.trustScore, `QA12 WA3 oathbreaker should drop trustScore (${cleanRep.trustScore} -> ${brokenRep.trustScore})`);
+const secondRealm = wDem.realms?.find((r) => r.id !== targetRealm.id);
+if (secondRealm) {
+  const cs = getConsentScore(wDem, targetRealm.id, secondRealm.id);
+  assert(cs >= 0 && cs <= 100, `QA12 WA3 invalid consentScore ${cs}`);
+}
+wDem.depthFlags = {
+  ...wDem.depthFlags,
+  ai_theory_of_mind: 'LIVE',
+  epidemic_sir: 'LIVE',
+  culture_ethnogenesis: 'LIVE',
+  religion_schism_cascade: 'LIVE',
+  tech_diffusion_curve: 'LIVE',
+  climate_markov_chains: 'LIVE',
+  market_price_elasticity: 'LIVE',
+};
+const tomRes = stepAiTheoryOfMindMonthly({ ...wDem, month: 1 });
+assert(tomRes.mode === 'LIVE', 'QA12 WA3 live mode check failed');
+
+// WD2: S/I/R exact integer conservation
+const sirSrc = wDem.burgs[0];
+wDem.epidemics = [{ id: 'ep_qa12', name: 'Gray Fever', infectedProvinceIds: [sirSrc.countyId || sirSrc.id], lethality: 0.02, monthsRemaining: 6 }];
+const sirRes = stepEpidemicSirMonthly(wDem);
+assert(sirRes.maxConservationResidual === 0, `QA12 WD2 S+I+R conservation residual != 0: ${sirRes.maxConservationResidual}`);
+
+// WD3: Culture ethnogenesis
+wDem.month = 1;
+const culRes = stepCultureEthnogenesisMonthly(wDem);
+assert(culRes.mode === 'LIVE', 'QA12 WD3 mode mismatch');
+
+// WD4: Religion schism strain + call_synod parity verb
+wDem.month = 2;
+if (wDem.religions && wDem.religions.length > 0) {
+  const relId = wDem.religions[0].id;
+  wDem.schismStrainByReligion = { [relId]: 75 };
+  targetRealm.religionId = relId;
+  targetRealm.treasury = Math.max(targetRealm.treasury || 0, 300);
+  const synodDry = dryRunCommand(wDem, { verb: 'call_synod', realmId: targetRealm.id }, 'player');
+  assert(synodDry.ok, `QA12 WD4 call_synod dryRun should pass: ${synodDry.errors.join(', ')}`);
+  const synodExec = executeCommand(wDem, { verb: 'call_synod', realmId: targetRealm.id }, 'player');
+  assert(
+    synodExec.ok && (synodExec.nextWorld.schismStrainByReligion?.[relId] ?? 99) < 75,
+    `QA12 WD4 call_synod should reduce schism strain (got ${synodExec.nextWorld.schismStrainByReligion?.[relId]})`
+  );
+}
+const schRes = stepReligionSchismCascadeMonthly(wDem);
+assert(schRes.mode === 'LIVE', 'QA12 WD4 mode mismatch');
+
+// WD5: Tech diffusion S-curve & monopoly leak
+wDem.month = 3;
+wDem.techState = {
+  firstMoverByTech: { blast_furnace: { realmId: targetRealm.id, burgId: wDem.burgs[0].id, year: wDem.currentYear || 1042, monopolyUntilYear: (wDem.currentYear || 1042) + 10 } },
+  leakedSecretsByTech: {},
+  discoveryLog: [],
+};
+const techRes = stepTechDiffusionAndLeaksMonthly(wDem);
+assert(techRes.curvesUpdated > 0, 'QA12 WD5 expected tech diffusion curves to update');
+
+// WD6: Markov climate epochs
+wDem.month = 1;
+const climRes = stepClimateMarkovChainsMonthly(wDem);
+assert(climRes.mode === 'LIVE' && climRes.epochName.length > 0, 'QA12 WD6 climate step failed');
+
+// WD7: Market price elasticity & arbitrage
+const mktRes = stepMarketPriceElasticityMonthly(wDem);
+assert(mktRes.mode === 'LIVE', 'QA12 WD7 market elasticity step failed');
+
+// WN2: Saga arc miner
+const sagaArcs = mineSagaArcs(wDem, 5);
+assert(Array.isArray(sagaArcs), 'QA12 WN2 saga arcs must return array');
+
+// WN3: Deterministic obituary & epithet
+if (rMonarch) {
+  rMonarch.epithet = undefined;
+  const obit = generateObituaryAndEpithet(wDem, rMonarch, 'fever');
+  assert(obit.epithet.length > 0 && obit.obituaryFacts.summary.includes(rMonarch.name), 'QA12 WN3 obituary missing name/epithet');
+}
+
+// WN4: Structured tavern rumors with truthValue & distortion
+const rumTavern = { id: 'tav_qa12', burgId: sirSrc.id, name: 'The Copper Tankard', tier: 'guild_hall' as const, keeperName: 'Bram', specialtyDrink: 'Ale & Beer' as const, monthlyRevenue: 12, rumorTags: [] };
+const structRumors = generateStructuredTavernRumors(rumTavern, sirSrc, wDem, 3);
+assert(
+  structRumors.length > 0 &&
+    structRumors.every((r) => r.truthValue >= 0 && r.truthValue <= 1 && ['verified', 'embellished', 'garbled', 'fabricated'].includes(r.distortionLevel)),
+  'QA12 WN4 structured rumors invalid'
+);
+
+// WG1–WG3: Climate carrying-capacity prior, hydraulic confluence consistency, label collision avoidance
+applyWorldGenEnhancements(wDem);
+assert(Array.isArray(wDem.labelPlacements) && wDem.labelPlacements.length > 0, 'QA12 WG3 labelPlacements missing');
+assert(wDem.qualityTier === 'standard', 'QA12 WG3 qualityTier mismatch');
+
+console.log('WORLD-SIDE v1.0 QA12 PASSED', {
+  wa4AiProfile: utilCtx.aiProfile,
+  wa3TrustDelta: brokenRep.trustScore - cleanRep.trustScore,
+  wd2SirResidual: sirRes.maxConservationResidual,
+  wd5CurvesUpdated: techRes.curvesUpdated,
+  wd6Epoch: climRes.epochName,
+  wd7PricesUpdated: mktRes.pricesUpdated,
+  wd7ArbitrageLinks: mktRes.arbitrageLinks,
+  wn2SagaArcs: sagaArcs.length,
+  wn3Epithet: rMonarch?.epithet,
+  wn4Rumors: structRumors.length,
+  wg3Labels: wDem.labelPlacements?.length ?? 0,
+});
+
+// ============================================================================
+// QA13: Phase 1 IP-Hygiene Blocklist Audit & Phase 4.6 Storylet Variety
+// ============================================================================
+const { CK3_BLOCKLIST, STAT_LABELS, CURRENCY_LABELS, JARGON_LABELS } = await import('../src/utils/labels');
+const { getAllV17Traits } = await import('../src/engine/v17TraitDB');
+const { readFileSync } = await import('node:fs');
+
+const allDisplayNames = getAllV17Traits().map((t) => t.displayName);
+const blockedHits: string[] = [];
+for (const label of [
+  ...allDisplayNames,
+  ...Object.values(STAT_LABELS),
+  ...Object.values(CURRENCY_LABELS),
+  ...Object.values(JARGON_LABELS),
+]) {
+  const lower = String(label || '').toLowerCase();
+  for (const term of CK3_BLOCKLIST) {
+    if (lower === term || lower.includes(term)) {
+      blockedHits.push(`${label} -> ${term}`);
+    }
+  }
+}
+const wikiSource = readFileSync('src/data/wikiArticles.ts', 'utf8').toLowerCase();
+assert(!wikiSource.includes('ck3') && !wikiSource.includes('crusader kings') && !wikiSource.includes('paradox'), 'QA13 wikiArticles.ts still contains forbidden third-party reference');
+assert(blockedHits.length === 0, `QA13 IP-hygiene blocklist violations: ${blockedHits.slice(0, 10).join(', ')}`);
+
+console.log('IP-HYGIENE QA13 PASSED', {
+  checkedTraitDisplayNames: allDisplayNames.length,
+  blocklistTerms: CK3_BLOCKLIST.length,
+  violations: blockedHits.length,
+});

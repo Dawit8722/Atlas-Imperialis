@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "./canonicalLedgerEngine";
 import {
   WorldState,
   Character,
@@ -1232,7 +1233,7 @@ export function attemptRatifyBill(world: WorldState, billId: string): { enacted:
     if (tLower.includes('martial law')) addCode('Martial Law Code');
     if (tLower.includes('sanctuary')) addCode('Sanctuary Clemency');
     if (bill.targetKey === 'authority' && prevAuth && prevAuth !== bill.proposedValue && world.history) {
-      world.history.push({
+      pushHistoricalEvent(world, {
         id: nextDeterministicId(world, `hist_auth_${billRealm.id}`),
         year: world.currentYear || 1042,
         title: `Crown Authority Shifted: ${billRealm.name} (${prevAuth} → ${bill.proposedValue})`,
@@ -1274,7 +1275,7 @@ export function attemptRatifyBill(world: WorldState, billId: string): { enacted:
   }
 
   if (!world.history) world.history = [];
-  world.history.push({
+  pushHistoricalEvent(world, {
     id: nextDeterministicId(world, 'hist_law'),
     year: world.currentYear || 1042,
     title: `Council Enacted: ${bill.title}${billRealm ? ` [${billRealm.name}]` : ''}`,
@@ -1590,7 +1591,7 @@ export function stepGovernanceSystem(world: WorldState): void {
       if (amendment) {
         r.lastBillProposalYear = curYear;
         if (!world.history) world.history = [];
-        world.history.push({
+        pushHistoricalEvent(world, {
           id: nextDeterministicId(world, `hist_law_${r.id}`),
           year: curYear,
           title: amendment.title,

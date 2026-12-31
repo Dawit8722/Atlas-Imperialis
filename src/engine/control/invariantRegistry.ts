@@ -170,6 +170,7 @@ export const VERB_INVARIANTS: Record<string, InvariantId[]> = {
   commission_cathedral_works: ['realmExists', 'headAlive', 'sufficientTreasury'],
   petition_clergy_tithe: ['realmExists', 'headAlive'],
   proclaim_day_of_prayer: ['realmExists', 'headAlive', 'sufficientTreasury'],
+  call_synod: ['realmExists', 'headAlive', 'sufficientTreasury'],
 
   // Expanded Intrigue & Espionage (4)
   fund_spy_network: ['realmExists', 'headAlive', 'sufficientTreasury'],

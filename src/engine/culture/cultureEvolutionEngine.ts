@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "../canonicalLedgerEngine";
 import type { CommodityType } from '../../types/economy';
 import type { Culture, WorldState } from '../../types/world';
 import type { CompiledCultureProfile, ProceduralCultureSpec } from '../../types/culture';
@@ -500,7 +501,7 @@ export function stepCultureEvolutionQuarterly(
         }
 
         if (!world.history) world.history = [];
-        world.history.push({
+        pushHistoricalEvent(world, {
           id: `hist_hybrid_cult_${curYear}_${burg.id}`,
           year: curYear,
           title: `Cultural Synthesis: The ${hyb.name} Emerge in ${burg.name}`,
@@ -523,7 +524,7 @@ export function stepCultureEvolutionQuarterly(
         }
 
         if (!world.history) world.history = [];
-        world.history.push({
+        pushHistoricalEvent(world, {
           id: `hist_assim_${curYear}_${burg.id}`,
           year: curYear,
           title: `${burg.name} Adopts ${rulerCult.name} Customs`,
@@ -583,7 +584,7 @@ export function stepCultureEvolutionQuarterly(
         }
 
         if (!world.history) world.history = [];
-        world.history.push({
+        pushHistoricalEvent(world, {
           id: `hist_div_${curYear}_${distantBurg.id}`,
           year: curYear,
           title: `Regional Divergence: ${div.name} Distinct from ${parentCult.name}`,

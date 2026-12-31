@@ -4,6 +4,7 @@ import { TECH_BY_ID, TECH_CATALOG } from '../engine/techEngine';
 import { CRIME_CATALOG } from '../engine/crimeCatalog';
 import { COMMODITIES } from '../engine/economyEngine';
 import { SHIP_CLASS_SPECS } from '../engine/navalEngine';
+import { statLabel, traitLabel } from '../utils/labels';
 
 function formatSigned(val: number): string {
   const rounded = Math.round(val * 100) / 100;
@@ -17,7 +18,7 @@ export function buildTraitModifierRows(): string[][] {
     .map((t) => {
       const statParts = Object.entries(t.stats || {})
         .filter(([, v]) => typeof v === 'number' && v !== 0)
-        .map(([k, v]) => `${k.slice(0, 3)} ${formatSigned(v as number)}`);
+        .map(([k, v]) => `${statLabel(k)} ${formatSigned(v as number)}`);
 
       const hookParts = Object.entries(t.hooks || {})
         .filter(([, v]) => typeof v === 'number' && v !== 1)
@@ -33,10 +34,10 @@ export function buildTraitModifierRows(): string[][] {
         .filter(([, v]) => typeof v === 'number' && v !== 1)
         .map(([k, v]) => `${k.replace(/_/g, ' ')} ×${v}`);
 
-      const oppStr = t.opposites && t.opposites.length > 0 ? t.opposites.join(', ') : '—';
+      const oppStr = t.opposites && t.opposites.length > 0 ? t.opposites.map((o) => traitLabel(o)).join(', ') : '—';
 
       return [
-        `${t.name}${t.inheritable ? ' (Inheritable)' : ''}`,
+        `${t.displayName || traitLabel(t.name)}${t.inheritable ? ' (Inheritable)' : ''}`,
         `${t.category.replace(/_/g, ' ')} · ${t.rarity}`,
         statParts.length ? statParts.join(', ') : '—',
         hookParts.length ? hookParts.join('; ') : '—',

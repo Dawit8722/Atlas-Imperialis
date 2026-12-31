@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "./canonicalLedgerEngine";
 import { worldRand } from './proceduralDepthCore';
 import {
   Burg,
@@ -1378,7 +1379,7 @@ export function unlockMasteryForCharacter(
 
   if (!w.history) w.history = [];
   if (char.role === 'Monarch') {
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: `hist_mast_${w.currentYear}_${char.id}_${def.id}`,
       year: w.currentYear,
       title: `Sovereign Mastery: ${def.name}`,
@@ -1633,7 +1634,7 @@ export function stepCourtScholarsAnnual(
         }
 
         if (!w.history) w.history = [];
-        w.history.push({
+        pushHistoricalEvent(w, {
           id: `hist_poach_${w.currentYear}_${scholar.id}`,
           year: w.currentYear,
           title: `Scholar Defection: ${scholar.name}`,

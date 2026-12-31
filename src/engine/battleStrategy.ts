@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "./canonicalLedgerEngine";
 import { Character, TerrainType, WorldState } from '../types/world';
 import {
   Army,
@@ -3213,7 +3214,7 @@ export function applyCivilianRebellionMeasure(
   }
 
   if (!world.history) world.history = [];
-  world.history.push({
+  pushHistoricalEvent(world, {
     id: `hist_civ_reb_${warId}_${measure}_${world.currentYear || 1042}`,
     year: world.currentYear || 1042,
     title: dispersed

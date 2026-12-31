@@ -39,11 +39,12 @@ export type ExpandedVerbName =
   | 'grant_estate_privilege'
   | 'revoke_estate_privilege'
   | 'patronize_royal_academy'
-  // Church & Faith (4)
+  // Church & Faith (5)
   | 'endow_royal_abbey'
   | 'commission_cathedral_works'
   | 'petition_clergy_tithe'
   | 'proclaim_day_of_prayer'
+  | 'call_synod'
   // Intrigue & Espionage (4)
   | 'fund_spy_network'
   | 'expose_court_conspiracy'
@@ -533,6 +534,23 @@ export const EXPANDED_VERB_SPECS: Record<ExpandedVerbName, ExpandedVerbSpec> = {
     ledgerTitle: (r) => `${r} Proclaims Day of Prayer`,
     ledgerDesc: (r, c) => `Bells tolled across ${r} (${c}g alms) as parishes prayed for concord and harvest.`,
   },
+  call_synod: {
+    verb: 'call_synod',
+    domain: 'court',
+    label: 'Call Ecumenical Synod',
+    description: 'Convene bishops and theologians to settle doctrine and ease schism strain.',
+    baseCost: 85,
+    pietyDelta: 20,
+    prestigeDelta: 15,
+    unrestDelta: -4,
+    category: 'Diplomacy',
+    budgetLine: 'diplomacyAndPatronage',
+    statementScope: 'Operating',
+    debitAccount: 'Chancery, Diplomacy & Patronage Expense',
+    creditAccount: 'Crown Fisc Cash Vault',
+    ledgerTitle: (r) => `${r} Convenes an Ecumenical Synod`,
+    ledgerDesc: (r, c) => `${r} spent ${c}g assembling bishops and scholars to mend doctrinal fractures.`,
+  },
 
   // Intrigue & Espionage (4)
   fund_spy_network: {
@@ -962,6 +980,13 @@ export function runExpandedAction(
 
     if (spec.pietyDelta && monarch) {
       monarch.piety = Math.max(0, (monarch.piety || 50) + spec.pietyDelta);
+    }
+    if (action.verb === 'call_synod') {
+      const relId = realm.religionId || realm.religion;
+      if (relId && world.schismStrainByReligion) {
+        const cur = world.schismStrainByReligion[relId] || 0;
+        world.schismStrainByReligion[relId] = Math.max(0, Math.round((cur - 28) * 10) / 10);
+      }
     }
 
     if (spec.estateDelta && world.estatesByRealm?.[realm.id]?.estates) {

@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "./canonicalLedgerEngine";
 import {
   WorldState,
   Burg,
@@ -117,7 +118,9 @@ static deliverCaravanArrival(w: WorldState, c: TraderCaravan): void {
       }
 
       const tradeValue = Math.round(deliveredUnits * m.currentPrice * 10) / 10;
-      destMarket.totalMarketVolume += Math.round(tradeValue);
+      // Real volume for the settlement GDP proxy; nominal tradeValue still feeds
+      // the global money-flow counter below.
+      destMarket.totalMarketVolume += Math.round(deliveredUnits * (m.basePrice || m.currentPrice));
       if (w.economy) {
         w.economy.totalTradeFlowVolume = (w.economy.totalTradeFlowVolume || 0) + Math.round(tradeValue);
       }
@@ -689,7 +692,7 @@ static deliverCaravanArrival(w: WorldState, c: TraderCaravan): void {
             }
 
             if (!w.history) w.history = [];
-            w.history.push({
+            pushHistoricalEvent(w, {
               id: generateUniqueId('hist_looted_caravan'),
               year: w.currentYear,
               title: `Trade Caravan Plundered!`,

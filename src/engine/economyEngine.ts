@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "./canonicalLedgerEngine";
 import {
   CommodityType,
   CommodityCategory,
@@ -2943,7 +2944,7 @@ export function triggerBankInsolvencyAndFreeze(
 
   if (!alreadyFrozenFreshly) {
     if (!world.history) world.history = [];
-    world.history.push({
+    pushHistoricalEvent(world, {
       id: generateUniqueId('hist_bank_freeze'),
       year: curYear,
       title: `Banking Insolvency & Credit Freeze: ${bank.name}`,
@@ -3009,7 +3010,7 @@ export function recapitalizeInsolventBank(
   }
 
   if (!world.history) world.history = [];
-  world.history.push({
+  pushHistoricalEvent(world, {
     id: generateUniqueId('hist_bank_bailout'),
     year: world.currentYear || 1042,
     title: `${sponsorRealm.name} Recapitalizes ${bank.name}`,
@@ -3339,7 +3340,9 @@ export function calculateStructuralSupplyAndDemand(
   // ==========================================================================
   const seasonHarvest =
     season === 'Winter' ? 0.35 : season === 'Autumn' ? 1.45 : season === 'Spring' ? 0.95 : 1.15;
-  const laborScarcityOutFactor = (burg.laborScarcityMult || 1.0) > 1.05 ? Math.max(0.84, 1 / Math.sqrt(burg.laborScarcityMult!)) : 1.0;
+  // Linear in labor scarcity (was 1/sqrt floored at 0.84, which hid depopulation).
+  // A 1.5x-scarce workforce now yields ~0.67x output instead of 0.84x.
+  const laborScarcityOutFactor = (burg.laborScarcityMult || 1.0) > 1.05 ? Math.max(0.55, 1 / burg.laborScarcityMult!) : 1.0;
   const laborMult = (leviesRaised ? 0.65 : 1.0) * (isUnderSiege ? 0.30 : 1.0) * laborScarcityOutFactor;
   const millBoost = hasMill ? 1.22 : 1.0;
   const agrarianAreaBoost = isAgrarian ? 1.55 : isUrbanHub ? 0.72 : 1.1;
@@ -3885,7 +3888,10 @@ export function syncBurgStructuralMarkets(
       market.lastMonthPrice = market.currentPrice;
     }
 
-    monthlyTurnover += Math.min(market.monthlyProduction, market.monthlyConsumption) * market.currentPrice;
+    // Real (base-price) output volume for the GDP proxy. Cash still settles at
+    // currentPrice elsewhere; only the volume statistic is deflated so famine
+    // price spikes can't masquerade as growth.
+    monthlyTurnover += Math.min(market.monthlyProduction, market.monthlyConsumption) * (market.basePrice || market.currentPrice);
   }
 
   bMarket.tradeConnectivity = burg.tradeConnectivity || bMarket.tradeConnectivity;
@@ -4650,7 +4656,7 @@ export function processDebtLeverageAndDefaults(
                 pledge.foreclosed = true;
                 const pledgeBurg = idx.burgById.get(pledge.burgId);
                 if (!world.history) world.history = [];
-                world.history.push({
+                pushHistoricalEvent(world, {
                   id: generateUniqueId('hist_foreclosure'),
                   year: world.currentYear || 1042,
                   title: `Collateral Foreclosed: ${pledgeBurg?.name || 'Royal Concession'}`,
@@ -5313,7 +5319,7 @@ export function processDebtLeverageAndDefaults(
       tribRealm.tributaryRatePct = Math.min(0.32, Math.round((rate + 0.02) * 100) / 100);
       tribRealm.tributaryBondageScore = 76;
       if (!world.history) world.history = [];
-      world.history.push({
+      pushHistoricalEvent(world, {
         id: generateUniqueId('hist_trib_integ'),
         year: curYear,
         title: `Deeper Vassal Integration: ${tribRealm.name}`,
@@ -5340,7 +5346,7 @@ export function processDebtLeverageAndDefaults(
           : backedByCoalition
           ? 'emboldened by rival coalition backing'
           : 'as the weight of past defeat faded';
-        world.history.push({
+        pushHistoricalEvent(world, {
           id: generateUniqueId('hist_trib_defy'),
           year: curYear,
           title: `Tributary Defiance: ${tribRealm.name} Breaks from ${suzerain.name}`,
@@ -5352,7 +5358,7 @@ export function processDebtLeverageAndDefaults(
           tags: ['tributary', 'diplomacy', 'grudge'],
         });
       } else {
-        world.history.push({
+        pushHistoricalEvent(world, {
           id: generateUniqueId('hist_trib_end'),
           year: curYear,
           title: `Tributary Compact Dissolved: ${tribRealm.name}`,
@@ -5861,7 +5867,7 @@ export function processDebtLeverageAndDefaults(
         }
         const bankEvId = generateUniqueId('hist_bankruptcy');
         if (!world.history) world.history = [];
-        world.history.push({
+        pushHistoricalEvent(world, {
           id: bankEvId,
           year: world.currentYear,
           title: `Crown Bankruptcy Declared in ${realm.name}`,
@@ -5932,18 +5938,9 @@ export function processDebtLeverageAndDefaults(
       civilListRatePct: Math.round(civilListRate * 100),
       provenance: 'computed',
     };
-    const settledSnap = emitRealmFiscalSnapshot(realm, world, 'computed', budget.lastReport);
-    budget.lastReport.netBalance = settledSnap.netMonthlyCu / 100;
-    budget.lastReport.fiscalSnapshotCu = {
-      openingCashCu: settledSnap.openingCashCu,
-      totalRevenueCu: settledSnap.totalRevenueCu,
-      totalExpenseCu: settledSnap.totalExpenseCu,
-      totalTransferCu: settledSnap.totalTransferCu,
-      netMonthlyCu: settledSnap.netMonthlyCu,
-      closingCashCu: settledSnap.closingCashCu,
-      provenance: settledSnap.provenance,
-    };
-
+    // T4 ordering fix: snapshot emission is deferred until AFTER this period's
+    // entry is pushed to periodHistory. The emitter reads periodHistory[last]
+    // for opening cash & transfers; emitting here read the PREVIOUS period.
     budget.pendingCycleTotals = {};
 
     // Reconcile Cash Flow & Balance Sheet identically with zero inter-tick drift
@@ -6022,6 +6019,33 @@ export function processDebtLeverageAndDefaults(
     if (budget.periodHistory.length > 240) {
       budget.periodHistory = budget.periodHistory.slice(-240);
     }
+
+    // T4: emit AFTER this period is in periodHistory so the snapshot reads THIS
+    // period's openingCrownCash and transfer fields. For multi-month circuits
+    // (+5y/+25y jumps), scale the monthly-averaged report to cycle totals so the
+    // revenue/expense lines match the period's opening→closing cash span.
+    const snapReport =
+      circuitMonths > 1
+        ? (Object.fromEntries(
+            Object.entries(budget.lastReport).map(([k, v]) =>
+              typeof v === 'number' && k !== 'civilListRatePct'
+                ? [k, r1((v as number) * circuitMonths)]
+                : [k, v]
+            )
+          ) as typeof budget.lastReport)
+        : budget.lastReport;
+    const settledSnap = emitRealmFiscalSnapshot(realm, world, 'computed', snapReport);
+    budget.lastReport.netBalance = r1(settledSnap.netMonthlyCu / 100 / circuitMonths);
+    budget.lastReport.fiscalSnapshotCu = {
+      openingCashCu: settledSnap.openingCashCu,
+      totalRevenueCu: settledSnap.totalRevenueCu,
+      totalExpenseCu: settledSnap.totalExpenseCu,
+      totalTransferCu: settledSnap.totalTransferCu,
+      netMonthlyCu: settledSnap.netMonthlyCu,
+      closingCashCu: settledSnap.closingCashCu,
+      provenance: settledSnap.provenance,
+      residualBridgeCu: settledSnap.residualBridgeCu,
+    };
 
     if (domainTax + vassalTax > 0) {
       recordRealmJournalEntry(realm, world, {
@@ -6267,7 +6291,7 @@ export function processDebtLeverageAndDefaults(
           b.unrest = Math.min(100, Math.round(((b.unrest || 0) + 3) * 10) / 10);
         }
         if (!world.history) world.history = [];
-        world.history.push({
+        pushHistoricalEvent(world, {
           id: generateUniqueId('hist_debase'),
           year: curYear,
           title: `Currency Debased in ${realm.name}`,
@@ -6802,7 +6826,7 @@ export function updateSocioeconomicStrata(
       ? `soaring grain costs (${grainPrice.toFixed(1)}g)`
       : `empty granaries after ${burg.starvingMonths || 0} months of scarcity`;
 
-    world.history.push({
+    pushHistoricalEvent(world, {
       id: generateUniqueId('hist_unrest_riot'),
       year: world.currentYear,
       title: `Bread Riot: Smallfolk Uprising in ${burg.name}`,
@@ -6830,7 +6854,7 @@ export function updateSocioeconomicStrata(
       )
     );
     if (!world.history) world.history = [];
-    world.history.push({
+    pushHistoricalEvent(world, {
       id: generateUniqueId('hist_tax_protest'),
       year: world.currentYear,
       title: `Tax & Toll Protest in ${burg.name}`,

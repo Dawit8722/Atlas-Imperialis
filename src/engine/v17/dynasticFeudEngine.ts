@@ -1,4 +1,5 @@
 // src/engine/v17/dynasticFeudEngine.ts
+import { pushHistoricalEvent } from "../canonicalLedgerEngine";
 // PERF2 extraction from v17GrandStrategyEngine.ts: Cadet houses & dynastic feud formation.
 
 import type { CadetHouse, Character, Holding, WorldState } from '../../types/world';
@@ -186,7 +187,7 @@ export class DynasticFeudEngine {
     founder.coatOfArms = cloneCoatOfArmsData(cadetArms);
     syncWorldBanners(w);
 
-    w.history.push({
+    pushHistoricalEvent(w, {
       id: generateUniqueId('hist_cadet'),
       year: foundedYear,
       title: `Cadet Branch Founded: House ${cadetName}`,

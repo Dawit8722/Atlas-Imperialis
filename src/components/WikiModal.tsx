@@ -86,7 +86,7 @@ const SystemsInterconnectionDiagram: React.FC<{ onNavigate: (id: string) => void
         viewBox="0 0 710 392"
         className="w-full min-w-[540px] h-auto select-none"
         role="img"
-        aria-label="Atlas Imperialis system interconnection diagram"
+        aria-label="RealmSmith system interconnection diagram"
       >
         <defs>
           <marker
@@ -535,7 +535,7 @@ export const WikiModal: React.FC<WikiModalProps> = ({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Atlas Imperialis Wiki"
+      aria-label="RealmSmith Wiki"
       onClick={onClose}
       className="fixed inset-0 z-[88] flex items-center justify-center bg-black/78 p-2 sm:p-5 backdrop-blur-sm"
     >
@@ -775,7 +775,7 @@ export const WikiModal: React.FC<WikiModalProps> = ({
                 <div className="border-b border-white/[0.1] pb-6 space-y-2.5">
                   <div className="flex items-center gap-2.5 text-[11px] uppercase tracking-[0.24em] text-amber-300/80">
                     <img
-                      src="/atlas-imperialis-logo.png"
+                      src="/realmsmith-logo.png?v=2"
                       alt=""
                       className="h-6 w-6 object-contain"
                       draggable={false}
@@ -783,7 +783,7 @@ export const WikiModal: React.FC<WikiModalProps> = ({
                     <span>Official In-App Reference</span>
                   </div>
                   <h1 className="font-cinzel text-3xl sm:text-4xl font-bold text-amber-100">
-                    Atlas Imperialis Wiki
+                    RealmSmith Wiki
                   </h1>
                   <p className="max-w-2xl text-sm leading-relaxed text-stone-300">
                     Complete operational guide covering world generation, feudal statecraft, dynasties, lifestyle mastery trees, double-entry economics, land and naval warfare, justice, religions, technology diffusion, chronicles, and modding.
@@ -855,7 +855,7 @@ export const WikiModal: React.FC<WikiModalProps> = ({
                 </div>
               </div>
             ) : (
-              /* Full Article View with Paradox-Style Infobox & TOC */
+              /* Full Article View with Encyclopedia Infobox & TOC */
               <article className="mx-auto max-w-5xl">
                 {/* Breadcrumb */}
                 <nav className="mb-3 flex flex-wrap items-center gap-1.5 text-[11px] text-stone-500">
@@ -984,7 +984,7 @@ export const WikiModal: React.FC<WikiModalProps> = ({
                     )}
                   </div>
 
-                  {/* Paradox-Style Infobox */}
+                  {/* Encyclopedia Infobox */}
                   <aside className="rounded-xl border border-white/[0.1] bg-stone-900/60 overflow-hidden lg:sticky lg:top-0">
                     <div className="border-b border-white/[0.08] bg-stone-900 px-3.5 py-2.5 text-center font-cinzel text-xs font-bold tracking-wide text-amber-200">
                       {activeArticle.infoboxTitle || activeArticle.title}
@@ -1001,6 +1001,10 @@ export const WikiModal: React.FC<WikiModalProps> = ({
                     </dl>
                   </aside>
                 </div>
+                <footer className="mt-8 border-t border-white/[0.08] pt-4 text-[11px] text-stone-500 flex flex-wrap items-center justify-between gap-2">
+                  <span>Credits &amp; NOTICE: Original simulation chronicle &amp; procedural cartography engine.</span>
+                  <span>Fonts: Cinzel &amp; Lora (SIL Open Font License) · Icons: Lucide (ISC License).</span>
+                </footer>
               </article>
             )}
           </main>

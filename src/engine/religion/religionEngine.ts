@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "../canonicalLedgerEngine";
 import type {
   CompiledReligionProfile,
   CompanionshipPolicy,
@@ -478,7 +479,7 @@ export class ReligionEngine {
         const title = monitionForms[Math.floor(rng() * monitionForms.length)];
         const scriptureRef = rawRel?.sacredText ? ` citing the *${rawRel.sacredText}*` : '';
         if (!world.history) world.history = [];
-        world.history.push({
+        pushHistoricalEvent(world, {
           id: nextDeterministicId(world, 'hist_monition'),
           year: curYear,
           title,
@@ -544,7 +545,7 @@ export class ReligionEngine {
         dossier.lastReconciliationYear = curYear;
         realm.interdictUntilYear = undefined;
         if (!world.history) world.history = [];
-        world.history.push({
+        pushHistoricalEvent(world, {
           id: nextDeterministicId(world, `hist_absolve_succ_${realm.id}`),
           year: curYear,
           title: `New Reign Reconciled With the ${headTitle}: ${realm.name}`,
@@ -610,7 +611,7 @@ export class ReligionEngine {
               `${headTitle} Lifts the Ban on ${monarch.name}`,
               `Penitential Concord Ends ${realm.name}'s Estrangement`,
             ];
-            world.history.push({
+            pushHistoricalEvent(world, {
               id: nextDeterministicId(world, `hist_absolve_${realm.id}`),
               year: curYear,
               title: absTitles[Math.floor(rng() * absTitles.length)],
@@ -672,7 +673,7 @@ export class ReligionEngine {
             `Concord of ${capBurg.name}: Crown Yields to the ${headTitle}`,
             `Endowment of Atonement Settles ${realm.name}'s Dispute`,
           ];
-          world.history.push({
+          pushHistoricalEvent(world, {
             id: nextDeterministicId(world, 'hist_penance'),
             year: curYear,
             title: penTitles[Math.floor(rng() * penTitles.length)],
@@ -733,7 +734,7 @@ export class ReligionEngine {
               `Sacraments Suspended Over ${capBurg.name} and ${realm.name}`,
             ];
             if (!world.history) world.history = [];
-            world.history.push({
+            pushHistoricalEvent(world, {
               id: nextDeterministicId(world, 'hist_interdict_canon'),
               year: curYear,
               title: interdictTitles[Math.floor(rng() * interdictTitles.length)],
@@ -776,7 +777,7 @@ export class ReligionEngine {
               dossier.warningIssuedMonth = curMonth;
               realm.interdictUntilYear = undefined;
               if (!world.history) world.history = [];
-              world.history.push({
+              pushHistoricalEvent(world, {
                 id: nextDeterministicId(world, 'hist_conciliar'),
                 year: curYear,
                 title: `Conciliar Stay Granted to ${realm.name}`,
@@ -818,7 +819,7 @@ export class ReligionEngine {
                 `Rupture of ${capBurg.name}: ${realm.name} Severs Ties With ${relName}`,
               ];
               if (!world.history) world.history = [];
-              world.history.push({
+              pushHistoricalEvent(world, {
                 id: nextDeterministicId(world, 'hist_schism'),
                 year: curYear,
                 title: schismTitles[Math.floor(rng() * schismTitles.length)],
@@ -884,7 +885,7 @@ export class ReligionEngine {
                 `${headTitle} Strikes ${monarch?.name || realm.name} From the Rolls`,
               ];
               if (!world.history) world.history = [];
-              world.history.push({
+              pushHistoricalEvent(world, {
                 id: nextDeterministicId(world, 'hist_excomm'),
                 year: curYear,
                 title: excommTitles[Math.floor(rng() * excommTitles.length)],
@@ -932,7 +933,7 @@ export class ReligionEngine {
           ? 'rising municipal grievance'
           : 'waning trust in the local clergy';
         if (!world.history) world.history = [];
-        world.history.push({
+        pushHistoricalEvent(world, {
           id: nextDeterministicId(world, 'hist_heresy'),
           year: curYear,
           title: `Heresy Takes Root in ${burg.name}`,

@@ -318,7 +318,9 @@ export function ensureBurgTaverns(burg: Burg, world: WorldState): TavernVenue[] 
         Math.round((baseRev + (burg.developmentLevel || 25) * 0.08) * 10) / 10,
       rumorTags: [],
     };
-    venue.rumorTags = generateTavernRumors(venue, burg, world, 3);
+    const structured = generateStructuredTavernRumors(venue, burg, world, 3);
+    venue.structuredRumors = structured;
+    venue.rumorTags = structured.map((r) => r.text);
     existing.push(venue);
   }
 
@@ -811,6 +813,60 @@ export function generateTavernRumors(
   return hooks.slice(0, limit);
 }
 
+export interface TavernRumorEntry {
+  text: string;
+  truthValue: number; // 0..1
+  distortionLevel: 'verified' | 'embellished' | 'garbled' | 'fabricated';
+  sourceEventId?: string;
+  tag?: string;
+}
+
+/**
+ * WN4: Produces structured rumors with deterministic truthValue & distortion level
+ * derived from tavern tier, local secrets/events, and recent canonicalLedger activity.
+ */
+export function generateStructuredTavernRumors(
+  tavern: TavernVenue,
+  burg: Burg,
+  world: WorldState,
+  limit = 3,
+  idx?: WorldTickIndex
+): TavernRumorEntry[] {
+  const raw = generateTavernRumors(tavern, burg, world, limit, idx);
+  const tierAccuracyBonus =
+    tavern.tier === 'guild_hall' ? 0.14 : tavern.tier === 'coaching_inn' ? 0.05 : -0.06;
+  const recentRealmEvent = (world.canonicalLedger || [])
+    .slice(-40)
+    .reverse()
+    .find((e) => e.realmId === burg.stateId);
+
+  return raw.map((text, i) => {
+    const isFactualAnchor =
+      /granaries|banners clash|moves untaxed|closing ferries|high court/i.test(text);
+    const seedVal = ((burg.id.length * 17 + i * 31 + (world.currentYear || 1042) + (world.month || 1)) % 100) / 100;
+    const baseTruth = isFactualAnchor ? 0.78 : 0.34;
+    const truthValue = Math.max(
+      0.08,
+      Math.min(0.98, Math.round((baseTruth + tierAccuracyBonus + (seedVal - 0.5) * 0.24) * 100) / 100)
+    );
+    const distortionLevel: TavernRumorEntry['distortionLevel'] =
+      truthValue >= 0.78
+        ? 'verified'
+        : truthValue >= 0.54
+        ? 'embellished'
+        : truthValue >= 0.3
+        ? 'garbled'
+        : 'fabricated';
+    return {
+      text,
+      truthValue,
+      distortionLevel,
+      ...(isFactualAnchor && recentRealmEvent ? { sourceEventId: recentRealmEvent.id } : {}),
+      tag: isFactualAnchor ? 'news' : 'gossip',
+    };
+  });
+}
+
 function upsertTavernMoodThought(
   char: Character,
   thought: MoodThought,
@@ -886,7 +942,9 @@ export function stepBurgTavernsMonthly(
       ((world.month || 1) + taverns.length) % 3 === 0 ||
       tv.rumorTags.length === 0
     ) {
-      tv.rumorTags = generateTavernRumors(tv, burg, world, 3, idx);
+      const structured = generateStructuredTavernRumors(tv, burg, world, 3, idx);
+      tv.structuredRumors = structured;
+      tv.rumorTags = structured.map((r) => r.text);
     }
   }
 

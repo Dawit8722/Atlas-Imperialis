@@ -12,7 +12,14 @@ export type DepthModuleKey =
   | 'affordance_generator'
   | 'narrative_editor'
   | 'population_conservation'
-  | 'ai_deliberation';
+  | 'ai_deliberation'
+  | 'ai_theory_of_mind'
+  | 'epidemic_sir'
+  | 'culture_ethnogenesis'
+  | 'religion_schism_cascade'
+  | 'tech_diffusion_curve'
+  | 'climate_markov_chains'
+  | 'market_price_elasticity';
 
 export type DepthFlags = Partial<Record<DepthModuleKey, DepthFlagMode>>;
 

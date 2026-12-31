@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "./canonicalLedgerEngine";
 import {
   Burg,
   Character,
@@ -821,7 +822,7 @@ export function attemptArrest(params: {
       }
 
       summary = `DIPLOMATIC INCIDENT: ${judge.name} moved to seize foreign subject ${accused.name} of ${accusedRealm.name} without Sovereign Extradition (-40 Relations & Casus Belli)!`;
-      world.history.push({
+      pushHistoricalEvent(world, {
         id: nextDeterministicId(world, 'hist_extrad'),
         year: world.currentYear,
         title: `Extradition Crisis: ${accused.name}`,
@@ -933,7 +934,7 @@ export function attemptArrest(params: {
           dossier.interdictSinceMonth = world.month || 1;
         }
         const summary = `ECCLESIASTICAL CENSURE: Outraged by ${crimeLabel} (${ecclCheck.summary}), ${judge.name} and the ${headTitle} placed ${accused.name} outside ${relName} communion and laid a ${spanYears}-year interdict on ${accusedRealm?.name || 'the Crown'}!`;
-        world.history.push({
+        pushHistoricalEvent(world, {
           id: nextDeterministicId(world, 'hist_interdict'),
           year: world.currentYear,
           title: `${headTitle}'s Interdict & Excommunication: ${accused.name}`,
@@ -947,7 +948,7 @@ export function attemptArrest(params: {
       }
 
       const summary = `CANONICAL INQUIRY: Lower courts cannot try Sovereign ${accused.name} for ${crimeLabel}; ${judge.name} referred the grievance (+${sacrilegeAdd} sacrilege) to the ${headTitle} of ${relName} (${ecclCheck.summary}).`;
-      world.history.push({
+      pushHistoricalEvent(world, {
         id: nextDeterministicId(world, 'hist_canon_inq'),
         year: world.currentYear,
         title: `Clerical Referral Against ${accused.name}: ${crimeLabel}`,
@@ -1010,7 +1011,7 @@ export function attemptArrest(params: {
     }
 
     const summary = `SOVEREIGN IMMUNITY: Lower courts cannot indict Sovereign ${accused.name} for ${crimeLabel}; magnates rallied behind ${judge.name} in a Deposition Faction!${regicideNote}`;
-    world.history.push({
+    pushHistoricalEvent(world, {
       id: nextDeterministicId(world, 'hist_monarch_imm'),
       year: world.currentYear,
       title: `Crown Scandal & Deposition League: ${accused.name}`,
@@ -1070,7 +1071,7 @@ export function attemptArrest(params: {
       if (!accused.opinions) accused.opinions = {};
       accused.opinions[judge.id] = -100;
       const summary = `ARMED DEFIANCE: Powerful lord ${accused.name} (${Math.round(powerRatio * 100)}% Crown strength) refused royal summons for ${crimeLabel} and raised rebellion banners!`;
-      world.history.push({
+      pushHistoricalEvent(world, {
         id: nextDeterministicId(world, 'hist_resist'),
         year: world.currentYear,
         title: `Summons Refused: ${accused.name} Rebels`,
@@ -1151,7 +1152,7 @@ function resolveSanctuaryOrExile(params: {
     if (!traits.includes('Exiled')) traits.push('Exiled');
     accused.v17Traits = traits;
     const summary = `${accused.name} slipped past city watchmen and fled into foreign exile before answering for ${crimeLabel}.`;
-    world.history.push({
+    pushHistoricalEvent(world, {
       id: nextDeterministicId(world, 'hist_flee'),
       year: world.currentYear,
       title: `Fugitive Flight: ${accused.name}`,
@@ -1183,7 +1184,7 @@ function resolveSanctuaryOrExile(params: {
     accused.isBanished = true;
     if (accused.courtPosition) accused.courtPosition.orbit = 'NONE';
     const summary = `RIGHT OF SANCTUARY RESPECTED: ${accused.name} bolted to the ${sanctuaryNoun} and took forced monastic exile; ${rel?.clergyPlural || 'clergy'} commended ${judge.name} (+10 Clergy Loyalty).`;
-    world.history.push({
+    pushHistoricalEvent(world, {
       id: nextDeterministicId(world, 'hist_sanct_resp'),
       year: world.currentYear,
       title: `Sanctuary Granted: ${accused.name}`,
@@ -1231,7 +1232,7 @@ function resolveSanctuaryOrExile(params: {
     );
   }
   const summary = `SANCTUARY VIOLATED: Bailiffs of ${judge.name} stormed the ${sanctuaryNoun} to drag out ${accused.name} (-${opinionHit} Clergy Opinion, Stigma: Violating Sanctuary).`;
-  world.history.push({
+  pushHistoricalEvent(world, {
     id: nextDeterministicId(world, 'hist_sanct_storm'),
     year: world.currentYear,
     title: `Sanctuary Violated: ${judge.name} Storms ${sanctuaryNoun}`,
@@ -1838,7 +1839,7 @@ export function registerHouseFeud(
   world.houseFeuds.push(feud);
 
   if (!world.history) world.history = [];
-  world.history.push({
+  pushHistoricalEvent(world, {
     id: nextDeterministicId(world, 'hist_feud'),
     year: curYear,
     title: `Blood Feud Declared: House ${first} vs. House ${second}`,
@@ -1983,7 +1984,7 @@ export function stepHouseFeudsMonthly(world: WorldState): void {
     if (membersA.length === 0 || membersB.length === 0) {
       clearCadetFeudLink(feud.houseA, feud.houseB, world);
       if (!world.history) world.history = [];
-      world.history.push({
+      pushHistoricalEvent(world, {
         id: nextDeterministicId(world, 'hist_feud_end'),
         year: curYear,
         title: `Blood Feud Ended: House ${feud.houseA} & House ${feud.houseB}`,
@@ -2025,7 +2026,7 @@ export function stepHouseFeudsMonthly(world: WorldState): void {
     if (recon >= 100 || (feud.severity <= 10 && evalRes.weightedAvgOpinion >= 15 && !evalRes.hasActiveRivalPair)) {
       clearCadetFeudLink(feud.houseA, feud.houseB, world);
       if (!world.history) world.history = [];
-      world.history.push({
+      pushHistoricalEvent(world, {
         id: nextDeterministicId(world, 'hist_feud_peace'),
         year: curYear,
         title: `Blood Feud Reconciled: House ${feud.houseA} & House ${feud.houseB}`,
@@ -3572,7 +3573,7 @@ function applySixConsequenceLayers(params: {
     const ageSuffix = (accused.age ?? 18) < 16 ? ` [Child, age ${accused.age}]` : '';
     const crNoteSuffix = culturalReligiousNote ? ` [${culturalReligiousNote}]` : '';
     const trialEventId = nextDeterministicId(world, 'hist_trial');
-    world.history.push({
+    pushHistoricalEvent(world, {
       id: trialEventId,
       year: world.currentYear,
       title: `${courtType} Trial: ${accused.name}${ageSuffix} (${sentence})`,
@@ -3852,7 +3853,7 @@ export function appealSentenceToKing(
 
   record.appealResolutionNote = outcomeSummary;
   if (!world.history) world.history = [];
-  world.history.push({
+  pushHistoricalEvent(world, {
     id: nextDeterministicId(world, 'hist_appeal'),
     year: world.currentYear,
     title: `Royal Appeal: ${subject.name}`,

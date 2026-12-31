@@ -20,7 +20,18 @@ import { cloneWorldState } from '../utils/cloneWorldState';
 import { buildWorldIndex } from '../utils/worldIndex';
 import { stepAIAutonomy } from './aiAutonomyEngine';
 import { stepAiDeliberationMonthly } from './ai/deliberationPlanner';
+import { stepAiTheoryOfMindMonthly } from './ai/theoryOfMindEngine';
 import { CarryingCapacityEngine } from './carryingCapacityEngine';
+import { stepEpidemicSirMonthly } from './dynamics/epidemicSirEngine';
+import {
+  stepCultureEthnogenesisMonthly,
+  stepReligionSchismCascadeMonthly,
+  stepTechDiffusionAndLeaksMonthly,
+} from './dynamics/cultureReligionTechEngine';
+import {
+  stepClimateMarkovChainsMonthly,
+  stepMarketPriceElasticityMonthly,
+} from './dynamics/climateMarketEngine';
 import { sanitizeWarsArmiesAndOccupations } from './warfareEngine';
 import { stepDelegatedCouncilPortfolios } from './control/delegationRunner';
 import {
@@ -1240,7 +1251,14 @@ export function advanceTimelineMonths(
       // don't let them accumulate for the whole duration of a +25y jump.
       sanitizeWarsArmiesAndOccupations(newState);
       stepAiDeliberationMonthly(newState);
+      stepAiTheoryOfMindMonthly(newState);
       CarryingCapacityEngine.stepPopulationMigrationConservation(newState);
+      stepEpidemicSirMonthly(newState);
+      stepCultureEthnogenesisMonthly(newState);
+      stepReligionSchismCascadeMonthly(newState);
+      stepTechDiffusionAndLeaksMonthly(newState);
+      stepClimateMarkovChainsMonthly(newState);
+      stepMarketPriceElasticityMonthly(newState);
       const activePlugins = getActiveOptionalPlugins(newState);
       if (activePlugins.length > 0) {
         for (const plugin of activePlugins) {

@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "./canonicalLedgerEngine";
 import { makeUniqueId } from '../utils/uniqueId';
 import type {
   Character,
@@ -1098,7 +1099,7 @@ export function refreshCharacterMoodAndStress(
         label: 'Sovereign Trade Inspiration',
         detail: `Serene clarity inspired a royal merchant charter in ${homeBurg?.name || realm.name} (+${gain}g).`,
       });
-      world.history.push({
+      pushHistoricalEvent(world, {
         id: makeUniqueId(`hist_insp_trade_${char.id}_${world.currentYear}`),
         year: world.currentYear,
         title: `Sovereign Inspiration: Royal Trade Charter`,
@@ -1126,7 +1127,7 @@ export function refreshCharacterMoodAndStress(
         'Baggage-Wagon Ordinance',
       ];
       const dTitle = drillTitles[(char.id.length + (world.currentYear || 1042) + (char.baseMartial || 0)) % drillTitles.length];
-      world.history.push({
+      pushHistoricalEvent(world, {
         id: makeUniqueId(`hist_insp_arms_${char.id}_${world.currentYear}`),
         year: world.currentYear,
         title: `Sovereign Inspiration: ${dTitle}`,
@@ -1145,7 +1146,7 @@ export function refreshCharacterMoodAndStress(
         label: 'Patron of a Crown Masterwork',
         detail: `Commissioned an enduring chronicle & illuminated regalia (+40 Prestige).`,
       });
-      world.history.push({
+      pushHistoricalEvent(world, {
         id: makeUniqueId(`hist_insp_art_${char.id}_${world.currentYear}`),
         year: world.currentYear,
         title: `Sovereign Inspiration: Royal Masterwork`,

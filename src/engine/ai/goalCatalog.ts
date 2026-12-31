@@ -5,6 +5,7 @@
 import type { Character, Realm, WorldState } from '../../types/world';
 import { getArchetypeBehavioralProfile } from '../characterStandingEngine';
 import { collectAllCharacterTraits } from '../v17GrandStrategyEngine';
+import { getAiProfileMeta, type AiProfileId } from '../control/simTuning';
 
 export type AiGoalId =
   | 'secure_succession'
@@ -107,23 +108,52 @@ export interface UtilityContext {
   needsLegitimacy: boolean;
   warDesireMult: number;
   riskAppetite: number;
+  /** WA4: Active documented AI fairness preset. */
+  aiProfile: AiProfileId;
+  perceptionBonus: number;
+  horizonBonusYears: number;
+  utilityConfidence: number;
+  /** Unified ROI weights consumed across the ~12 reactive greedy domain scorers. */
+  roiWeights: {
+    food: number;
+    military: number;
+    trade: number;
+    fiscal: number;
+    civic: number;
+    diplomacy: number;
+  };
 }
 
-export function buildAiUtilityContext(world: WorldState, realm: Realm): UtilityContext {
-  const realmBurgs = (world.burgs || []).filter((b) => b.stateId === realm.id);
-  const monarch = world.characters?.find((c) => c.id === realm.rulerId && c.isAlive !== false);
+export function buildAiUtilityContext(
+  world: WorldState,
+  realm: Realm,
+  preindexed?: { realmBurgs?: typeof world.burgs; monarch?: Character; isAtWar?: boolean }
+): UtilityContext {
+  const realmBurgs = preindexed?.realmBurgs ?? (world.burgs || []).filter((b) => b.stateId === realm.id);
+  const monarch = preindexed?.monarch ?? world.characters?.find((c) => c.id === realm.rulerId && c.isAlive !== false);
   const arch = getArchetypeBehavioralProfile(monarch?.aiArchetype);
-
+  const aiMeta = getAiProfileMeta(world);
   const unrestSum = realmBurgs.reduce((acc, b) => acc + (b.unrest || 0), 0);
   const maxUnrest = realmBurgs.reduce((m, b) => Math.max(m, b.unrest || 0), 0);
   const avgUnrest = realmBurgs.length > 0 ? unrestSum / realmBurgs.length : 0;
   const hasFamine = realmBurgs.some((b) => b.foodSecurity === 'FAMINE' || b.isStarving);
-  const isAtWar = (world.activeWars || []).some(
-    (w) => w.attackerRealmId === realm.id || w.defenderRealmId === realm.id
-  );
+  const isAtWar =
+    preindexed?.isAtWar ??
+    (world.activeWars || []).some(
+      (w) => w.attackerRealmId === realm.id || w.defenderRealmId === realm.id
+    );
   const treasury = realm.treasury || 0;
   const debtOwed = realm.budget?.domesticDebtOwed || 0;
   const tyranny = realm.tyranny || 0;
+  const needsRecovery = hasFamine || avgUnrest >= 42 || maxUnrest >= 65;
+  const needsCash = treasury < 120 || debtOwed > treasury * 0.8;
+  const needsDefense = isAtWar || (realm.enemyRealmIds?.length || 0) >= 2;
+  const needsLegitimacy = tyranny >= 35 || (monarch?.prestige || 100) < 90;
+  const warDesireMult = arch.warDesireMult ?? 1.0;
+  const riskAppetite = Math.max(
+    0.3,
+    Math.min(1.8, warDesireMult * (1 - Math.min(0.45, (monarch?.stress || 0) / 500)))
+  );
 
   return {
     realmId: realm.id,
@@ -137,12 +167,24 @@ export function buildAiUtilityContext(world: WorldState, realm: Realm): UtilityC
     activePacts: realm.tradePactRealmIds?.length || 0,
     activeAllies: realm.alliedRealmIds?.length || 0,
     enemyCount: realm.enemyRealmIds?.length || 0,
-    needsRecovery: hasFamine || avgUnrest >= 42 || maxUnrest >= 65,
-    needsCash: treasury < 120 || debtOwed > treasury * 0.8,
-    needsDefense: isAtWar || (realm.enemyRealmIds?.length || 0) >= 2,
-    needsLegitimacy: tyranny >= 35 || (monarch?.prestige || 100) < 90,
-    warDesireMult: arch.warDesireMult ?? 1.0,
-    riskAppetite: Math.max(0.3, Math.min(1.8, (arch.warDesireMult ?? 1.0) * (1 - Math.min(0.45, (monarch?.stress || 0) / 500)))),
+    needsRecovery,
+    needsCash,
+    needsDefense,
+    needsLegitimacy,
+    warDesireMult,
+    riskAppetite,
+    aiProfile: aiMeta.id,
+    perceptionBonus: aiMeta.perceptionBonus,
+    horizonBonusYears: aiMeta.horizonBonusYears,
+    utilityConfidence: aiMeta.utilityConfidence,
+    roiWeights: {
+      food: hasFamine ? 1.45 : avgUnrest >= 30 ? 1.15 : 1.0,
+      military: isAtWar ? 1.4 : needsDefense ? 1.2 : 0.95,
+      trade: isAtWar ? 0.8 : treasury >= 140 ? 1.2 : 1.0,
+      fiscal: needsCash ? 1.4 : debtOwed > 0 ? 1.2 : 1.0,
+      civic: needsLegitimacy ? 1.25 : 1.0,
+      diplomacy: needsDefense || needsLegitimacy ? 1.2 : 1.0,
+    },
   };
 }
 

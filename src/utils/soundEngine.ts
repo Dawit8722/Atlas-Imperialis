@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { Season } from '../types/world';
+import { SOUNDTRACK_TRACKS, type MusicMood, type SoundtrackTrack } from '../data/soundtrackManifest';
+export type { MusicMood, SoundtrackTrack };
 
 export type AmbienceScene = 'none' | 'realm' | 'hearth' | 'cabin' | 'orrery' | 'map';
 export type SfxId =
@@ -34,8 +36,10 @@ export interface PlaySfxOptions {
 export interface SoundSettings {
   enabled: boolean;
   ambience: boolean;
+  music: boolean;
   volume: number; // Master volume 0..1
   ambienceVolume: number; // 0..1
+  musicVolume: number; // 0..1
   sfxVolume: number; // 0..1
   eventsVolume: number; // 0..1
   muteStingsInFastForward: boolean;
@@ -47,8 +51,10 @@ const STORAGE_KEY_V1 = 'atlas_imperialis_sound_v1';
 const DEFAULT_SETTINGS: SoundSettings = {
   enabled: false, // Strictly opt-in: zero AudioContext created until user clicks enable
   ambience: true,
+  music: true,
   volume: 0.45,
   ambienceVolume: 0.7,
+  musicVolume: 0.45,
   sfxVolume: 0.85,
   eventsVolume: 0.75,
   muteStingsInFastForward: true,
@@ -115,11 +121,16 @@ function loadSettings(): SoundSettings {
       return {
         enabled: Boolean(parsed.enabled),
         ambience: parsed.ambience !== false,
+        music: parsed.music !== false,
         volume: typeof parsed.volume === 'number' ? clamp01(parsed.volume) : DEFAULT_SETTINGS.volume,
         ambienceVolume:
           typeof parsed.ambienceVolume === 'number'
             ? clamp01(parsed.ambienceVolume)
             : DEFAULT_SETTINGS.ambienceVolume,
+        musicVolume:
+          typeof parsed.musicVolume === 'number'
+            ? clamp01(parsed.musicVolume)
+            : DEFAULT_SETTINGS.musicVolume,
         sfxVolume:
           typeof parsed.sfxVolume === 'number' ? clamp01(parsed.sfxVolume) : DEFAULT_SETTINGS.sfxVolume,
         eventsVolume:
@@ -170,6 +181,7 @@ let ctx: AudioContext | null = null;
 let masterGain: GainNode | null = null;
 let limiterNode: DynamicsCompressorNode | null = null;
 let ambienceBus: GainNode | null = null;
+let musicBus: GainNode | null = null;
 let sfxBus: GainNode | null = null;
 let eventBus: GainNode | null = null;
 let ambienceFilter: BiquadFilterNode | null = null;
@@ -178,6 +190,29 @@ let ambienceSource: AudioBufferSourceNode | null = null;
 let ambienceLfo: OscillatorNode | null = null;
 let ambienceLfoGain: GainNode | null = null;
 let noiseBuffer: AudioBuffer | null = null;
+
+// Dual-deck streaming soundtrack state
+interface MusicDeck {
+  el: HTMLAudioElement;
+  source: MediaElementAudioSourceNode;
+  gain: GainNode;
+  track: SoundtrackTrack | null;
+}
+
+const MUSIC_CROSSFADE_SEC = 3.5;
+const MUSIC_MIN_HOLD_MS = 35_000;
+const MUSIC_BREATH_MIN_MS = 18_000;
+const MUSIC_BREATH_MAX_MS = 32_000;
+
+let musicDecks: [MusicDeck, MusicDeck] | null = null;
+let activeDeckIdx: 0 | 1 = 0;
+let currentMusicMood: MusicMood = 'title';
+let lastMusicSwitchAt = 0;
+let musicGapTimer: number | null = null;
+let failedTrackIds = new Set<string>();
+const playedTrackHistory = new Map<string, string[]>();
+let nowPlayingTrack: SoundtrackTrack | null = null;
+const nowPlayingListeners = new Set<(track: SoundtrackTrack | null) => void>();
 
 let currentScene: AmbienceScene = 'none';
 let currentSeason: Season = 'Spring';
@@ -197,16 +232,26 @@ function notify(): void {
   listeners.forEach((fn) => fn(snapshot));
 }
 
+function notifyNowPlaying(): void {
+  nowPlayingListeners.forEach((fn) => fn(nowPlayingTrack));
+}
+
 function effectiveAmbienceBusGain(): number {
   if (!settings.enabled || !settings.ambience) return 0;
   return settings.ambienceVolume * (isOverlayMuffled ? 0.52 : 1);
 }
 
+function effectiveMusicBusGain(): number {
+  if (!settings.enabled || !settings.music) return 0;
+  return settings.musicVolume * (isOverlayMuffled ? 0.58 : 1);
+}
+
 function syncBusGains(timeConstant = 0.08): void {
-  if (!ctx || !masterGain || !ambienceBus || !sfxBus || !eventBus) return;
+  if (!ctx || !masterGain || !ambienceBus || !musicBus || !sfxBus || !eventBus) return;
   const now = ctx.currentTime;
   masterGain.gain.setTargetAtTime(settings.enabled ? settings.volume : 0, now, timeConstant);
   ambienceBus.gain.setTargetAtTime(effectiveAmbienceBusGain(), now, Math.max(0.18, timeConstant));
+  musicBus.gain.setTargetAtTime(effectiveMusicBusGain(), now, Math.max(0.22, timeConstant));
   sfxBus.gain.setTargetAtTime(settings.enabled ? settings.sfxVolume : 0, now, timeConstant);
   eventBus.gain.setTargetAtTime(settings.enabled ? settings.eventsVolume : 0, now, timeConstant);
 }
@@ -235,6 +280,9 @@ function ensureContext(): AudioContext | null {
       ambienceBus = ctx.createGain();
       ambienceBus.gain.value = effectiveAmbienceBusGain();
 
+      musicBus = ctx.createGain();
+      musicBus.gain.value = effectiveMusicBusGain();
+
       sfxBus = ctx.createGain();
       sfxBus.gain.value = settings.enabled ? settings.sfxVolume : 0;
 
@@ -242,6 +290,7 @@ function ensureContext(): AudioContext | null {
       eventBus.gain.value = settings.enabled ? settings.eventsVolume : 0;
 
       ambienceBus.connect(limiterNode);
+      musicBus.connect(limiterNode);
       sfxBus.connect(limiterNode);
       eventBus.connect(limiterNode);
       limiterNode.connect(masterGain);
@@ -275,11 +324,167 @@ function ensureContext(): AudioContext | null {
   return ctx;
 }
 
+function clearMusicGapTimer(): void {
+  if (musicGapTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(musicGapTimer);
+    musicGapTimer = null;
+  }
+}
+
+function ensureMusicDecks(audio: AudioContext): [MusicDeck, MusicDeck] | null {
+  if (!musicBus) return null;
+  if (musicDecks) return musicDecks;
+  const makeDeck = (idx: 0 | 1): MusicDeck => {
+    const el = new Audio();
+    el.preload = 'none';
+    el.crossOrigin = 'anonymous';
+    const source = audio.createMediaElementSource(el);
+    const gain = audio.createGain();
+    gain.gain.value = 0;
+    source.connect(gain);
+    gain.connect(musicBus!);
+    const deck: MusicDeck = { el, source, gain, track: null };
+    el.addEventListener('ended', () => {
+      if (activeDeckIdx !== idx || !settings.enabled || !settings.music || document.hidden) return;
+      nowPlayingTrack = null;
+      notifyNowPlaying();
+      clearMusicGapTimer();
+      const delay = MUSIC_BREATH_MIN_MS + Math.random() * (MUSIC_BREATH_MAX_MS - MUSIC_BREATH_MIN_MS);
+      musicGapTimer = window.setTimeout(() => {
+        musicGapTimer = null;
+        if (settings.enabled && settings.music && !document.hidden) {
+          startNextMusicTrack(currentMusicMood, true);
+        }
+      }, delay);
+    });
+    el.addEventListener('error', () => {
+      if (deck.track) {
+        failedTrackIds.add(deck.track.id);
+      }
+      if (activeDeckIdx === idx && settings.enabled && settings.music && !document.hidden) {
+        const remaining = SOUNDTRACK_TRACKS.filter((t) => !failedTrackIds.has(t.id));
+        if (remaining.length > 0) {
+          startNextMusicTrack(currentMusicMood, true);
+        } else {
+          nowPlayingTrack = null;
+          notifyNowPlaying();
+        }
+      }
+    });
+    return deck;
+  };
+  try {
+    musicDecks = [makeDeck(0), makeDeck(1)];
+    return musicDecks;
+  } catch {
+    return null;
+  }
+}
+
+function pickTrackForMood(mood: MusicMood): SoundtrackTrack | null {
+  const usable = SOUNDTRACK_TRACKS.filter((t) => !failedTrackIds.has(t.id));
+  if (usable.length === 0) return null;
+  const moodPool = usable.filter((t) => t.mood === mood);
+  const pool = moodPool.length > 0 ? moodPool : usable;
+  const bucketKey = moodPool.length > 0 ? mood : '__all__';
+  const recent = playedTrackHistory.get(bucketKey) ?? [];
+  let candidates = pool.filter((t) => !recent.includes(t.id));
+  if (candidates.length === 0) {
+    // Reset history for this bucket while avoiding immediate back-to-back repeat when possible
+    const lastId = nowPlayingTrack?.id;
+    candidates = pool.length > 1 && lastId ? pool.filter((t) => t.id !== lastId) : pool;
+    playedTrackHistory.set(bucketKey, []);
+  }
+  const chosen = candidates[Math.floor(Math.random() * candidates.length)] ?? pool[0];
+  const updated = [...(playedTrackHistory.get(bucketKey) ?? []), chosen.id].slice(-Math.max(1, pool.length - 1));
+  playedTrackHistory.set(bucketKey, updated);
+  return chosen;
+}
+
+function startNextMusicTrack(mood: MusicMood, force = false): void {
+  if (!settings.enabled || !settings.music || document.hidden) return;
+  if (SOUNDTRACK_TRACKS.length === 0) return;
+  const audio = ensureContext();
+  if (!audio) return;
+  const decks = ensureMusicDecks(audio);
+  if (!decks) return;
+
+  const nowMs = Date.now();
+  const activeDeck = decks[activeDeckIdx];
+  if (!force && activeDeck.track && !activeDeck.el.paused && activeDeck.track.mood === mood) {
+    return;
+  }
+  if (!force && activeDeck.track && !activeDeck.el.paused && nowMs - lastMusicSwitchAt < MUSIC_MIN_HOLD_MS) {
+    return;
+  }
+
+  const nextTrack = pickTrackForMood(mood);
+  if (!nextTrack) return;
+
+  clearMusicGapTimer();
+  const nextIdx: 0 | 1 = activeDeckIdx === 0 ? 1 : 0;
+  const outDeck = decks[activeDeckIdx];
+  const inDeck = decks[nextIdx];
+
+  inDeck.track = nextTrack;
+  inDeck.el.src = nextTrack.src;
+  inDeck.el.currentTime = 0;
+
+  const now = audio.currentTime;
+  const targetGain = clamp(nextTrack.gain ?? 1.0, 0, 1.5);
+  inDeck.gain.gain.cancelScheduledValues(now);
+  inDeck.gain.gain.setValueAtTime(0, now);
+  inDeck.gain.gain.linearRampToValueAtTime(targetGain, now + MUSIC_CROSSFADE_SEC);
+
+  outDeck.gain.gain.cancelScheduledValues(now);
+  outDeck.gain.gain.setValueAtTime(outDeck.gain.gain.value, now);
+  outDeck.gain.gain.linearRampToValueAtTime(0, now + MUSIC_CROSSFADE_SEC);
+  const fadingDeck = outDeck;
+  window.setTimeout(() => {
+    if (activeDeckIdx !== (nextIdx === 0 ? 1 : 0)) {
+      fadingDeck.el.pause();
+    }
+  }, Math.round(MUSIC_CROSSFADE_SEC * 1000) + 120);
+
+  activeDeckIdx = nextIdx;
+  lastMusicSwitchAt = nowMs;
+  nowPlayingTrack = nextTrack;
+  notifyNowPlaying();
+  void inDeck.el.play().catch(() => {
+    // Autoplay blocked or file missing; handled gracefully on next interaction or error event
+  });
+}
+
+function pauseMusicDecks(): void {
+  clearMusicGapTimer();
+  if (!musicDecks) return;
+  musicDecks[0].el.pause();
+  musicDecks[1].el.pause();
+}
+
+function syncMusicPlayback(): void {
+  if (!settings.enabled || !settings.music || document.hidden || SOUNDTRACK_TRACKS.length === 0) {
+    pauseMusicDecks();
+    return;
+  }
+  const audio = ensureContext();
+  if (!audio) return;
+  const decks = ensureMusicDecks(audio);
+  if (!decks) return;
+  const activeDeck = decks[activeDeckIdx];
+  if (activeDeck.track && activeDeck.el.paused && !activeDeck.el.ended) {
+    void activeDeck.el.play().catch(() => {});
+  } else if (!activeDeck.track || activeDeck.el.ended) {
+    startNextMusicTrack(currentMusicMood, true);
+  }
+}
+
 function handleVisibilityChange(): void {
   if (!ctx) return;
   if (document.hidden || !settings.enabled) {
     clearDetailTimer();
     clearDuckTimer();
+    pauseMusicDecks();
     if (ctx.state === 'running') {
       void ctx.suspend().catch(() => {});
     }
@@ -287,6 +492,7 @@ function handleVisibilityChange(): void {
     void ctx.resume().catch(() => {});
     syncBusGains(0.12);
     syncAmbience();
+    syncMusicPlayback();
   }
 }
 
@@ -305,14 +511,23 @@ function clearDuckTimer(): void {
 }
 
 function duckAmbience(holdMs = 1350): void {
-  if (!ctx || !ambienceBus || !settings.enabled || !settings.ambience) return;
+  if (!ctx || !settings.enabled) return;
   clearDuckTimer();
-  const base = effectiveAmbienceBusGain();
-  ambienceBus.gain.setTargetAtTime(base * 0.62, ctx.currentTime, 0.06);
+  if (ambienceBus && settings.ambience) {
+    ambienceBus.gain.setTargetAtTime(effectiveAmbienceBusGain() * 0.62, ctx.currentTime, 0.06);
+  }
+  if (musicBus && settings.music) {
+    musicBus.gain.setTargetAtTime(effectiveMusicBusGain() * 0.55, ctx.currentTime, 0.08);
+  }
   duckRestoreTimer = window.setTimeout(() => {
     duckRestoreTimer = null;
-    if (!ctx || !ambienceBus || !settings.enabled) return;
-    ambienceBus.gain.setTargetAtTime(effectiveAmbienceBusGain(), ctx.currentTime, 0.55);
+    if (!ctx || !settings.enabled) return;
+    if (ambienceBus) {
+      ambienceBus.gain.setTargetAtTime(effectiveAmbienceBusGain(), ctx.currentTime, 0.55);
+    }
+    if (musicBus) {
+      musicBus.gain.setTargetAtTime(effectiveMusicBusGain(), ctx.currentTime, 0.75);
+    }
   }, holdMs);
 }
 
@@ -644,9 +859,12 @@ export function updateSoundSettings(patch: Partial<SoundSettings>): void {
   settings = {
     enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : settings.enabled,
     ambience: patch.ambience !== undefined ? Boolean(patch.ambience) : settings.ambience,
+    music: patch.music !== undefined ? Boolean(patch.music) : settings.music,
     volume: patch.volume !== undefined ? clamp01(patch.volume) : settings.volume,
     ambienceVolume:
       patch.ambienceVolume !== undefined ? clamp01(patch.ambienceVolume) : settings.ambienceVolume,
+    musicVolume:
+      patch.musicVolume !== undefined ? clamp01(patch.musicVolume) : settings.musicVolume,
     sfxVolume: patch.sfxVolume !== undefined ? clamp01(patch.sfxVolume) : settings.sfxVolume,
     eventsVolume:
       patch.eventsVolume !== undefined ? clamp01(patch.eventsVolume) : settings.eventsVolume,
@@ -666,11 +884,13 @@ export function updateSoundSettings(patch: Partial<SoundSettings>): void {
       }
     }
     syncAmbience();
+    syncMusicPlayback();
     if (!wasEnabled) {
       playSfx('click', { force: true });
     }
   } else {
     stopAmbienceNodes();
+    pauseMusicDecks();
     if (ctx && masterGain) {
       masterGain.gain.setTargetAtTime(0, ctx.currentTime, 0.04);
       if (ctx.state === 'running') {
@@ -680,6 +900,39 @@ export function updateSoundSettings(patch: Partial<SoundSettings>): void {
   }
 
   notify();
+}
+
+export function setMusicMood(mood: MusicMood): void {
+  if (mood === currentMusicMood) return;
+  currentMusicMood = mood;
+  if (settings.enabled && settings.music) {
+    startNextMusicTrack(mood, false);
+  }
+}
+
+export function skipMusicTrack(): void {
+  if (!settings.enabled || !settings.music || SOUNDTRACK_TRACKS.length === 0) return;
+  startNextMusicTrack(currentMusicMood, true);
+}
+
+export function getNowPlayingTrack(): SoundtrackTrack | null {
+  return nowPlayingTrack;
+}
+
+export function getSoundtrackCount(): number {
+  return SOUNDTRACK_TRACKS.length;
+}
+
+export function useNowPlayingTrack(): SoundtrackTrack | null {
+  const [track, setTrack] = useState<SoundtrackTrack | null>(() => getNowPlayingTrack());
+  useEffect(() => {
+    const listener = (next: SoundtrackTrack | null) => setTrack(next);
+    nowPlayingListeners.add(listener);
+    return () => {
+      nowPlayingListeners.delete(listener);
+    };
+  }, []);
+  return track;
 }
 
 export function toggleSoundEnabled(): boolean {

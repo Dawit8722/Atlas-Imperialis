@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "./canonicalLedgerEngine";
 import { nextDeterministicId } from './proceduralDepthCore';
 import type {
   AllianceType,
@@ -1185,7 +1186,7 @@ export function revokeAncestralClaimByDecree(
   }
 
   if (!world.history) world.history = [];
-  world.history.push({
+  pushHistoricalEvent(world, {
     id: nextDeterministicId(world, 'hist_decree_revoke'),
     year: world.currentYear,
     title: `Royal Decree: House ${claimant.houseName}'s Ancestral Claim Revoked`,

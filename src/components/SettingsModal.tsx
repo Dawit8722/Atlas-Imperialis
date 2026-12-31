@@ -13,10 +13,15 @@ import {
   Eye,
   Crown,
   Volume2,
+  Music,
+  SkipForward,
 } from 'lucide-react';
 import {
+  getSoundtrackCount,
   playSfx,
+  skipMusicTrack,
   updateSoundSettings,
+  useNowPlayingTrack,
   useSoundSettings,
 } from '../utils/soundEngine';
 import type { CartographyStyle } from '../types/world';
@@ -136,6 +141,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [pauseProfile, setPauseProfile] = useState<PlaystyleMode>(uxPrefs.preferredPlaystyle);
   const [confirmReset, setConfirmReset] = useState(false);
   const soundSettings = useSoundSettings();
+  const nowPlayingTrack = useNowPlayingTrack();
+  const soundtrackCount = getSoundtrackCount();
 
   useEffect(() => {
     if (isOpen) {
@@ -429,7 +436,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <span>Sound &amp; Ambience</span>
                       </h3>
                       <p className="mt-1 text-xs text-stone-400">
-                        Lightweight synthesized 4-bus audio with zero downloads. Off until enabled.
+                        Synthesized 4-bus audio and streaming soundtrack. Off until enabled.
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -519,6 +526,65 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <button
                       type="button"
                       disabled={!soundSettings.enabled}
+                      onClick={() => updateSoundSettings({ music: !soundSettings.music })}
+                      className={`flex w-full items-center justify-between gap-4 px-3.5 py-2.5 text-left transition-colors ${
+                        soundSettings.enabled ? 'hover:bg-white/[0.03] cursor-pointer' : 'opacity-50 cursor-not-allowed'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-xs font-medium text-stone-100">
+                          <Music className="h-3.5 w-3.5 text-amber-400/90" />
+                          <span>Soundtrack Music</span>
+                        </div>
+                        <div className="text-[11px] text-stone-400">
+                          {soundtrackCount > 0
+                            ? `${soundtrackCount} track${soundtrackCount === 1 ? '' : 's'} · adaptive mood crossfades`
+                            : 'Add audio files to public/audio/music/ and register them in soundtrackManifest.ts'}
+                        </div>
+                      </div>
+                      <span
+                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                          soundSettings.music && soundSettings.enabled
+                            ? 'border-amber-400/60 bg-amber-600/50'
+                            : 'border-white/[0.12] bg-stone-800'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 transform rounded-full bg-stone-100 transition-transform ${
+                            soundSettings.music && soundSettings.enabled ? 'translate-x-4' : 'translate-x-1'
+                          }`}
+                        />
+                      </span>
+                    </button>
+
+                    {soundtrackCount > 0 && (
+                      <div className="flex items-center justify-between gap-3 px-3.5 py-2 text-[11px]">
+                        <span className="min-w-0 truncate text-stone-300">
+                          {nowPlayingTrack ? (
+                            <>
+                              Now playing:{' '}
+                              <span className="font-medium text-amber-200">{nowPlayingTrack.title}</span>
+                              {nowPlayingTrack.composer ? ` — ${nowPlayingTrack.composer}` : ''}
+                            </>
+                          ) : (
+                            <span className="text-stone-400">Ambient interlude</span>
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={!soundSettings.enabled || !soundSettings.music}
+                          onClick={() => skipMusicTrack()}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-white/[0.1] bg-stone-900/70 px-2 py-1 text-[11px] text-stone-200 hover:border-amber-500/45 hover:text-amber-200 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                        >
+                          <SkipForward className="h-3 w-3" />
+                          <span>Skip</span>
+                        </button>
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={!soundSettings.enabled}
                       onClick={() =>
                         updateSoundSettings({
                           muteStingsInFastForward: !soundSettings.muteStingsInFastForward,
@@ -564,6 +630,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           label: 'Ambience',
                           aria: 'Ambience bus volume',
                           value: soundSettings.ambienceVolume,
+                        },
+                        {
+                          key: 'musicVolume' as const,
+                          label: 'Music',
+                          aria: 'Soundtrack music bus volume',
+                          value: soundSettings.musicVolume,
                         },
                         {
                           key: 'sfxVolume' as const,

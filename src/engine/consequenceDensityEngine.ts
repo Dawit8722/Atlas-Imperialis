@@ -252,10 +252,13 @@ export function stepSettlementLaborAndNeeds(
   burg.unrest = Math.max(burg.unrestFloor || 0, blended);
 
   // Post-mortality labor scarcity pushes peasant/artisan wages organically upward
-  if (realWageRatio > 1.08 && burg.strata?.Peasants) {
-    const boost = clamp((realWageRatio - 1.0) * 0.04, 0, 0.08);
-    burg.strata.Peasants.averageIncome =
-      Math.round(burg.strata.Peasants.averageIncome * (1 + boost) * 10) / 10;
+  // Wages TRACK labor scarcity (up when scarce, back down when it normalizes)
+  // instead of compounding upward forever. Bounded at 1.6x baseline.
+  if (burg.strata?.Peasants) {
+    const p = burg.strata.Peasants as { averageIncome: number; baselineIncome?: number };
+    if (p.baselineIncome === undefined) p.baselineIncome = p.averageIncome;
+    const target = p.baselineIncome * clamp(realWageRatio, 0.75, 1.6);
+    p.averageIncome = Math.round((p.averageIncome * 0.85 + target * 0.15) * 10) / 10;
   }
   return nextState;
 }

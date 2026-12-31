@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "./canonicalLedgerEngine";
 import { WorldCell, WorldState, ClimateTemplate } from '../types/world';
 
 export interface OceanCurrentPoint {
@@ -324,7 +325,7 @@ export class OceanCurrentsEngine {
           (h) => h.year === world.currentYear && h.id.startsWith('hist_climate_drift_')
         );
         if (!alreadyRecordedThisYear) {
-          world.history.push({
+          pushHistoricalEvent(world, {
             id: histId,
             year: world.currentYear,
             title: `Climatic Shift: The Great Desiccation`,

@@ -602,6 +602,38 @@ export function ledgerEntryToHistoricalEvent(entry: CanonicalLedgerEntry): Histo
 }
 
 /**
+ * F7: Canonical replacement for direct `world.history.push(...)` calls across legacy engines.
+ * Routes every event through appendToLedger (mirrorToHistory defaults to true).
+ */
+export function pushHistoricalEvent(
+  world: WorldState,
+  ...events: Array<HistoricalEvent | undefined | null>
+): void {
+  for (const ev of events) {
+    if (!ev) continue;
+    appendToLedger(world, {
+      id: ev.id,
+      year: ev.year ?? world.currentYear ?? 1042,
+      month: (ev.meta?.month as number | undefined) ?? world.month ?? 1,
+      category: ev.category,
+      title: ev.title,
+      description: ev.description,
+      primaryActorId: ev.primaryActorId,
+      secondaryActorId: ev.secondaryActorId,
+      realmId: ev.realmId,
+      tags: ev.tags,
+      chainId: ev.chainId,
+      causeEventId: ev.causeEventId,
+      rootCauseTag: ev.rootCauseTag as CausalTag | undefined,
+      sourceSystem: ev.sourceSystem,
+      warRecord: ev.warRecord,
+      meta: ev.meta,
+      mirrorToHistory: true,
+    });
+  }
+}
+
+/**
  * Ingests any events appended directly to world.history (by legacy engines) into the
  * immutable append-only ledger so nothing is ever lost or untagged.
  */

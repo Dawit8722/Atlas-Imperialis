@@ -1,3 +1,4 @@
+import { pushHistoricalEvent } from "./canonicalLedgerEngine";
 import type {
   Burg,
   Character,
@@ -900,7 +901,7 @@ export function stepNavalOperations(
             realm.treasury = Math.round(((realm.treasury || 0) + loot) * 10) / 10;
             recordRealmBudgetExtra(realm, world, 'plunderAndIndemnityIncome', loot);
             if (!world.history) world.history = [];
-            world.history.push({
+            pushHistoricalEvent(world, {
               id: makeNavalId('hist_corsair_raid'),
               year: world.currentYear || 1042,
               title: `Corsair Raid off ${rivalBurg.name}`,
@@ -1028,7 +1029,7 @@ export function stepNavalOperations(
         war.battleLog = [interceptRecord, ...(war.battleLog || [])].slice(0, 120);
 
         if (!world.history) world.history = [];
-        world.history.push({
+        pushHistoricalEvent(world, {
           id: interceptEvId,
           year: world.currentYear || 1042,
           title: `Troop Transports Intercepted by ${cleanFleetName}`,
@@ -1095,7 +1096,7 @@ export function stepNavalOperations(
       });
 
       if (!world.history) world.history = [];
-      world.history.push({
+      pushHistoricalEvent(world, {
         id: makeNavalId('hist_naval_fleet'),
         year: world.currentYear || 1042,
         title: `Naval Battle: ${seaName} (${res.attackerWon ? atkRealm?.name || 'Attacker' : defRealm?.name || 'Defender'} Victory)`,

@@ -164,6 +164,8 @@ import {
   playSfx,
   setAmbientScene,
   setAudioRuntimeState,
+  setMusicMood,
+  type MusicMood,
 } from './utils/soundEngine';
 import type { WikiActionKind } from './data/wikiArticles';
 import { reconcileFeudalHierarchy, recalculateFeudalDemesne } from './engine/feudalEngine';
@@ -303,7 +305,7 @@ class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
   }
 
   componentDidCatch(error: Error, errorInfo: ErrorInfo) {
-    console.error('Atlas Imperialis Uncaught Exception:', error, errorInfo);
+    console.error('RealmSmith Uncaught Exception:', error, errorInfo);
   }
 
   handleResume = () => {
@@ -1759,9 +1761,33 @@ export default function App() {
   const currentSeason = seasonalState.currentSeason;
 
   useEffect(() => {
-    if (showLandingScreen) return;
+    if (showLandingScreen) {
+      setMusicMood('title');
+      return;
+    }
     setAmbientScene('map', currentSeason);
-  }, [showLandingScreen, currentSeason]);
+    const hasActiveWar = (world.activeWars || []).length > 0;
+    const isCrisis =
+      world.climateEpoch?.type === 'Great Frost' ||
+      world.climateEpoch?.type === 'Prolonged Drought' ||
+      (world.epidemics || []).length > 0;
+    const isCourtView =
+      activeTab === 'court' ||
+      activeTab === 'feudal' ||
+      activeTab === 'houses' ||
+      activeTab === 'v17' ||
+      activeTab === 'chronicles' ||
+      activeTab === 'sagas' ||
+      activeTab === 'compendium';
+    const nextMood: MusicMood = hasActiveWar
+      ? 'war'
+      : isCrisis
+      ? 'crisis'
+      : isCourtView
+      ? 'court'
+      : 'peace';
+    setMusicMood(nextMood);
+  }, [showLandingScreen, currentSeason, activeTab, world.activeWars, world.climateEpoch?.type, world.epidemics]);
 
   useEffect(() => {
     setAudioRuntimeState({
@@ -2191,13 +2217,13 @@ export default function App() {
                 {/* Zone 1: Brand Wordmark */}
                 <div className="flex items-center gap-2 shrink-0">
                   <img
-                    src="/atlas-imperialis-logo.png"
-                    alt="Atlas Imperialis"
+                    src="/realmsmith-logo.png?v=2"
+                    alt="RealmSmith"
                     className="h-7 w-7 object-contain shrink-0"
                     draggable={false}
                   />
                   <span className="hidden sm:inline font-cinzel text-sm sm:text-base font-bold tracking-wide text-amber-200 whitespace-nowrap shrink-0">
-                    Atlas Imperialis
+                    RealmSmith
                   </span>
                 </div>
 
@@ -4416,7 +4442,7 @@ export default function App() {
         {showStartupSplash && (
           <div
             role="dialog"
-            aria-label="Atlas Imperialis Startup"
+            aria-label="RealmSmith Startup"
             onClick={() => {
               setSplashFading(true);
               window.setTimeout(() => setShowStartupSplash(false), 240);
@@ -4426,8 +4452,8 @@ export default function App() {
             }`}
           >
             <img
-              src="/atlas-imperialis-logo.png"
-              alt="Atlas Imperialis"
+              src="/realmsmith-logo.png?v=2"
+              alt="RealmSmith"
               className="w-60 sm:w-72 md:w-80 h-auto object-contain drop-shadow-[0_14px_38px_rgba(0,0,0,0.85)]"
               draggable={false}
             />

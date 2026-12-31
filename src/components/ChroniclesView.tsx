@@ -955,7 +955,7 @@ export const ChroniclesView: React.FC<ChroniclesViewProps> = ({
             {char && (
               <div className="mt-3 grid grid-cols-2 gap-2 pt-2.5 border-t border-white/[0.08] font-mono text-[11px] tabular-nums">
                 <div>
-                  <span className="text-stone-500 block font-sans">Prestige</span>
+                  <span className="text-stone-500 block font-sans">Renown</span>
                   <span className="text-amber-200">{Math.round(char.prestige || 0).toLocaleString()}</span>
                 </div>
                 <div>
