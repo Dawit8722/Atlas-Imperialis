@@ -30,6 +30,8 @@ export interface UxPreferences {
   readerFontSize: ReaderFontSize;
   savedChronicleIds: string[];
   inspectorOpenSections: Record<string, boolean>;
+  /** Potato Mode: 'legacy' strips blur/shadows/filters/decorative animation for old GPUs. */
+  perfProfile?: 'full' | 'legacy';
 }
 
 const STORAGE_KEY = 'atlas_imperialis_ux_prefs_v1';
@@ -68,6 +70,7 @@ export const DEFAULT_UX_PREFERENCES: UxPreferences = {
   readerFontSize: 'base',
   savedChronicleIds: [],
   inspectorOpenSections: {},
+  perfProfile: 'full',
 };
 
 export function loadUxPreferences(): UxPreferences {

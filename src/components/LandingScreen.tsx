@@ -69,6 +69,8 @@ export interface LandingScreenProps {
   onOpenWiki: () => void;
   onRerollSeed: () => void;
   onCopySeed: () => void;
+  perfProfile?: 'full' | 'legacy';
+  onTogglePerfProfile?: () => void;
 }
 
 export const LandingScreen: React.FC<LandingScreenProps> = ({
@@ -88,6 +90,8 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
   onOpenWiki,
   onRerollSeed,
   onCopySeed,
+  perfProfile,
+  onTogglePerfProfile,
 }) => {
   const [latestSave, setLatestSave] = useState<SaveSlotMeta | null>(null);
   const [backdropFailed, setBackdropFailed] = useState(false);
@@ -458,6 +462,16 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
             {world.settings?.template || 'Continents'} · Deterministic pre-history complete
           </span>
           <div className="flex items-center gap-4">
+            <button
+              type="button"
+              onClick={() => onTogglePerfProfile?.()}
+              aria-pressed={perfProfile === 'legacy'}
+              title="Potato Mode — disables blur, shadows and decorative animation for older computers"
+              className="inline-flex items-center gap-1.5 text-stone-400 transition-colors hover:text-amber-200 cursor-pointer"
+            >
+              <Sliders className={`h-3.5 w-3.5 ${perfProfile === 'legacy' ? 'text-amber-300' : ''}`} />
+              <span>{perfProfile === 'legacy' ? 'Potato Mode' : 'Full Effects'}</span>
+            </button>
             <button
               type="button"
               onClick={() => {

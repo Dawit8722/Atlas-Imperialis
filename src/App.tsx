@@ -656,6 +656,9 @@ export default function App() {
   useEffect(() => {
     uxPrefsRef.current = uxPrefs;
     saveUxPreferences(uxPrefs);
+    if (typeof document !== 'undefined') {
+      document.documentElement.dataset.perf = uxPrefs.perfProfile === 'legacy' ? 'legacy' : 'full';
+    }
   }, [uxPrefs]);
   const [dismissedInboxIds, setDismissedInboxIds] = useState<Set<string>>(() => new Set());
   const [readInboxIds, setReadInboxIds] = useState<Set<string>>(() => new Set());
@@ -1629,7 +1632,9 @@ export default function App() {
         if (wholeMonths > 0) {
           try {
             const safeStep = Math.min(4, wholeMonths);
-            const updated = advanceTimelineMonths(curWorld, safeStep);
+            const stepped = advanceTimelineMonths(curWorld, safeStep, { mutateInPlace: true });
+          stepped.burgRevision = (stepped.burgRevision || 0) + 1;
+          const updated = { ...stepped };
             const nextPhase = computeCanonicalPhase(updated.month, remainder);
             const nextSeason = computeSeasonalState(nextPhase, undefined, updated.settings?.climateTemplate).currentSeason;
             const seasonChanged = nextSeason !== prevSeasonRef.current;
@@ -3874,13 +3879,21 @@ export default function App() {
               setPauseReason(null);
               monthAccumRef.current = 0;
               setMonthProgress(0);
-              setWorld((prev) => advanceTimelineMonths(prev, months || 1));
+              setWorld((prev) => {
+                const next = advanceTimelineMonths(prev, months || 1, { mutateInPlace: true });
+                next.burgRevision = (next.burgRevision || 0) + 1;
+                return { ...next };
+              });
             }}
             onAdvanceYears={(years) => {
               setPauseReason(null);
               monthAccumRef.current = 0;
               setMonthProgress(0);
-              setWorld((prev) => advanceTimeline(prev, years || 1));
+              setWorld((prev) => {
+                const next = advanceTimeline(prev, years || 1, { mutateInPlace: true });
+                next.burgRevision = (next.burgRevision || 0) + 1;
+                return { ...next };
+              });
             }}
           />
         </div>
@@ -4556,6 +4569,13 @@ export default function App() {
           }}
           onRerollSeed={handleRegenerateWorld}
           onCopySeed={handleCopySeedRaw}
+          perfProfile={uxPrefs.perfProfile || 'full'}
+          onTogglePerfProfile={() =>
+            setUxPrefs((p) => ({
+              ...p,
+              perfProfile: p.perfProfile === 'legacy' ? 'full' : 'legacy',
+            }))
+          }
         />
 
         <SettingsModal
