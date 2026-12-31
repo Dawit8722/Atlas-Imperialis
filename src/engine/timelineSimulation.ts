@@ -21,6 +21,7 @@ import { buildWorldIndex } from '../utils/worldIndex';
 import { stepAIAutonomy } from './aiAutonomyEngine';
 import { stepAiDeliberationMonthly } from './ai/deliberationPlanner';
 import { CarryingCapacityEngine } from './carryingCapacityEngine';
+import { sanitizeWarsArmiesAndOccupations } from './warfareEngine';
 import { stepDelegatedCouncilPortfolios } from './control/delegationRunner';
 import {
   runAnnualCouncilAndAttributeEffects,
@@ -1235,6 +1236,9 @@ export function advanceTimelineMonths(
         skipEconomySettlement: true,
       });
       stepAIAutonomy(newState, { monthsDelta: 1 });
+      // Monthly ghost purge: orphan sieges, dead-war armies, stale occupations —
+      // don't let them accumulate for the whole duration of a +25y jump.
+      sanitizeWarsArmiesAndOccupations(newState);
       stepAiDeliberationMonthly(newState);
       CarryingCapacityEngine.stepPopulationMigrationConservation(newState);
       const activePlugins = getActiveOptionalPlugins(newState);

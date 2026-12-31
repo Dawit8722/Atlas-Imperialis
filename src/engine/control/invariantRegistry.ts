@@ -72,8 +72,22 @@ export function evaluateInvariant(
       return { id, ok, reason: ok ? undefined : 'Actors must belong to distinct houses.' };
     }
     case 'warActive': {
-      const ok = Boolean(ctx.warId && world.activeWars?.some((w) => w.id === ctx.warId));
-      return { id, ok, reason: ok ? undefined : `War ${ctx.warId || '(none)'} is no longer active.` };
+      const war = ctx.warId ? world.activeWars?.find((w) => w.id === ctx.warId) : undefined;
+      if (!war) {
+        return { id, ok: false, reason: `War ${ctx.warId || '(none)'} is no longer active.` };
+      }
+      if (ctx.realmId) {
+        const participates =
+          war.attackerRealmId === ctx.realmId ||
+          war.defenderRealmId === ctx.realmId ||
+          (war.attackerAlliedRealmIds || []).includes(ctx.realmId) ||
+          (war.defenderAlliedRealmIds || []).includes(ctx.realmId) ||
+          (war.alliedRealmIds || []).includes(ctx.realmId);
+        if (!participates) {
+          return { id, ok: false, reason: `Realm is not a belligerent in war ${ctx.warId}.` };
+        }
+      }
+      return { id, ok: true };
     }
     case 'siegeTargetNotAlly': {
       if (!ctx.realmId || !ctx.targetId) return { id, ok: true };

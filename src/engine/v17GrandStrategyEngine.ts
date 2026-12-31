@@ -5841,7 +5841,13 @@ export class ClaimAndWarEngine {
   }
 
   static isRealmDefendingInWar(realmId: string, w: WorldState): boolean {
-    return (w.activeWars || []).some((war) => war.defenderRealmId === realmId);
+    // H1: a realm fighting as a defender-side ALLY is also "defending" —
+    // otherwise a third realm can open a second war on its committed holdings.
+    return (w.activeWars || []).some(
+      (war) =>
+        war.defenderRealmId === realmId ||
+        (war.defenderAlliedRealmIds || []).includes(realmId)
+    );
   }
 
   static isTargetAlreadyOverwhelmedOrAttackerBusy(
@@ -5890,7 +5896,7 @@ export class ClaimAndWarEngine {
     const isDeJureLink = sameDuchy || sameAncientKingdom || isHeirCrown;
 
     const targetBurg = (w.burgs || []).find(
-      (b) => b.id === targetHolding.id || `holding_${b.id}` === targetHolding.id || targetHolding.id.endsWith(b.id)
+      (b) => b.id === targetHolding.id || `holding_${b.id}` === targetHolding.id
     );
     const ownerRealmId =
       targetBurg?.stateId || w.characters?.find((ch) => ch.id === targetHolding.ownerId)?.realmId;

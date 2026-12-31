@@ -17,6 +17,7 @@ import {
   recordRealmJournalEntry,
 } from '../economyEngine';
 import { checkVerbInvariants, computeCommandEventKey } from './invariantRegistry';
+import { clearOccupationForBelligerents } from '../warfareEngine';
 import { isExpandedVerb, runExpandedAction, type ExpandedVerbAction } from './expandedVerbs';
 
 enablePatches();
@@ -871,11 +872,15 @@ function runAction(
   }
 
   if (action.verb === 'offer_truce_settlement') {
-    const activeWar = (world.activeWars || []).find(
-      (w) =>
-        (action.warId ? w.id === action.warId : true) &&
-        (w.attackerRealmId === realm.id || w.defenderRealmId === realm.id)
+    const realmWars = (world.activeWars || []).filter(
+      (w) => w.attackerRealmId === realm.id || w.defenderRealmId === realm.id
     );
+    // Explicit warId wins; otherwise only auto-settle when unambiguous.
+    const activeWar = action.warId
+      ? realmWars.find((w) => w.id === action.warId)
+      : realmWars.length === 1
+      ? realmWars[0]
+      : undefined;
     const inv = checkVerbInvariants('offer_truce_settlement', world, {
       realmId: realm.id,
       warId: activeWar?.id,
@@ -888,7 +893,11 @@ function runAction(
     const opponent = opponentId ? world.realms?.find((r) => r.id === opponentId) : undefined;
     ctx.addGate({
       id: 'war',
-      label: activeWar ? `Active War vs ${opponent?.name || opponentId}` : 'No active war to settle',
+      label: activeWar
+        ? `Active War vs ${opponent?.name || opponentId}`
+        : realmWars.length > 1 && !action.warId
+        ? `Specify which war to settle (${realmWars.length} active)`
+        : 'No active war to settle',
       satisfied: Boolean(activeWar),
     });
     ctx.emit({ label: 'War Status', deltaText: 'White Peace', tone: 'positive' });
@@ -924,6 +933,30 @@ function runAction(
           }
         }
       }
+      // Stand down this war's fleets — no phantom blockades after peace.
+      for (const f of world.fleets || []) {
+        if (f.warId === activeWar.id) {
+          f.warId = undefined;
+          if (f.status === 'blockading' || f.status === 'engaged') {
+            f.status = 'docked';
+            f.targetBurgId = undefined;
+            f.targetX = undefined;
+            f.targetY = undefined;
+          }
+        }
+      }
+      // Clear occupation stripes for all belligerents (engine fn keeps stripes
+      // that are still legit under OTHER active wars).
+      clearOccupationForBelligerents(
+        world,
+        new Set<string>([
+          realm.id,
+          ...(opponent ? [opponent.id] : []),
+          ...(activeWar.alliedRealmIds || []),
+          ...(activeWar.attackerAlliedRealmIds || []),
+          ...(activeWar.defenderAlliedRealmIds || []),
+        ])
+      );
       const truceUntil = (world.currentYear || 1042) + 5;
       if (opponent) {
         realm.enemyRealmIds = (realm.enemyRealmIds || []).filter((id) => id !== opponent.id);

@@ -3537,7 +3537,7 @@ export function evaluateSettlementWarValue(
   victorRealmId?: string
 ): SettlementWarValueReport {
   const burg = w.burgs?.find(
-    (b) => b.id === holding.id || `holding_${b.id}` === holding.id || holding.id.endsWith(b.id)
+    (b) => b.id === holding.id || `holding_${b.id}` === holding.id
   );
   const county =
     (burg?.countyId ? w.counties?.find((c) => c.id === burg.countyId) : undefined) ||
@@ -3881,6 +3881,24 @@ export function sanitizeWarsArmiesAndOccupations(w: WorldState): void {
       if (army.isReturning && army.progress >= 1.0) return false;
       if (army.warId && !activeWarIds.has(army.warId)) return false;
       if (!army.warId && activeWarIds.size === 0) return false;
+      // H2: a warId-less FIELD army must be backed by a live faction (revolt) or
+      // an active mercenary contract — otherwise it is a ghost host that outlives
+      // every war and keeps its sieges "valid". Garrisons are exempt.
+      if (!army.warId && !army.isGarrison) {
+        const factionBacked = (w.factions || []).some(
+          (f) =>
+            f.leaderId === army.attackerId ||
+            f.leaderId === army.commanderId ||
+            (f.members || []).includes(army.attackerId)
+        );
+        const contractBacked = Boolean(
+          army.mercenaryCompanyId &&
+            (w.mercenaryCompanies || []).some(
+              (mc) => mc.id === army.mercenaryCompanyId && mc.contractedRealmId
+            )
+        );
+        if (!factionBacked && !contractBacked) return false;
+      }
       return true;
     });
   }
