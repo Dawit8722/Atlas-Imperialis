@@ -743,7 +743,14 @@ function pickBestUpgradeSlotForBurg(
     const netTaxRoi = (nextLvl.taxBonus || 0) - (nextLvl.monthlyGoldUpkeep || 0) * 0.65;
     const uCtx = burg.stateId ? ctx.utilityByRealm?.get(burg.stateId) : undefined;
     const rw = uCtx?.roiWeights;
-    let score = 10 + netTaxRoi * 1.8 * (rw?.fiscal ?? 1.0) + (nextLvl.devGrowthYr || 0) * 36 * (rw?.civic ?? 1.0);
+    // Dev growth no longer outweighs solvency 20:1, and a shrinking workforce
+    // suppresses expansion (post-plague labor scarcity means empty new capacity).
+    const laborDrag = Math.max(0.35, 1 / Math.max(1, burg.laborScarcityMult || 1));
+    const popTrend = (burg.population || 0) < (burg.rollingPeakPop10Yr || burg.population || 0) * 0.9 ? 0.5 : 1;
+    let score =
+      10 +
+      netTaxRoi * 4.5 * (rw?.fiscal ?? 1.0) +
+      (nextLvl.devGrowthYr || 0) * 14 * laborDrag * popTrend * (rw?.civic ?? 1.0);
     if ((nextLvl.carryingCapBonus || 0) > 0 && nearCap) {
       score += Math.min(24, (nextLvl.carryingCapBonus || 0) / 250);
     }

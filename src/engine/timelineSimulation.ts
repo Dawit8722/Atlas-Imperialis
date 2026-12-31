@@ -143,8 +143,13 @@ function runAnnualWorldEvents(
     // 2. Continental Trade Fair & Guild Charter
     if (hostBurg) {
       const tollBonus = Math.min(40, Math.max(10, Math.round((hostBurg.population || 600) * 0.012)));
-      hostRealm.treasury = Math.round(((hostRealm.treasury || 0) + tollBonus) * 10) / 10;
-      recordRealmBudgetExtra(hostRealm, newState, 'scutageAndAidsIncome', tollBonus);
+      // Toll is collected FROM the host settlement's vault, not minted.
+      const fairLevy = Math.min(tollBonus, Math.max(0, hostBurg.treasury || 0));
+      hostBurg.treasury = Math.round(((hostBurg.treasury || 0) - fairLevy) * 10) / 10;
+      const fairMkt = newState.economy?.burgMarkets?.[hostBurg.id];
+      if (fairMkt) fairMkt.treasury = hostBurg.treasury;
+      hostRealm.treasury = Math.round(((hostRealm.treasury || 0) + fairLevy) * 10) / 10;
+      recordRealmBudgetExtra(hostRealm, newState, 'scutageAndAidsIncome', fairLevy);
       hostBurg.unrest = Math.max(0, (hostBurg.unrest || 0) - 3);
       hostRuler.prestige += 45;
       const fairProvId = hostBurg.countyId;
@@ -165,7 +170,7 @@ function runAnnualWorldEvents(
         year: y,
         title: `Great Charter Fair of ${hostBurg.name}`,
         category: 'Diplomacy',
-        description: `Caravans and river barges thronged ${hostBurg.name}'s autumn fair, yielding ${tollBonus}g in crown customs and easing civic unrest.`,
+        description: `Caravans and river barges thronged ${hostBurg.name}'s autumn fair, yielding ${fairLevy}g in crown customs and easing civic unrest.`,
         primaryActorId: hostRuler.id,
         realmId: hostRealm.id,
       });

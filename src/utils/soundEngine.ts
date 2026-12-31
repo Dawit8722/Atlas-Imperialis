@@ -213,6 +213,19 @@ let failedTrackIds = new Set<string>();
 const playedTrackHistory = new Map<string, string[]>();
 let nowPlayingTrack: SoundtrackTrack | null = null;
 const nowPlayingListeners = new Set<(track: SoundtrackTrack | null) => void>();
+let uploadedTracks: SoundtrackTrack[] = [];
+const soundtrackCountListeners = new Set<(count: number) => void>();
+let uploadedSoundtracksHydrated = false;
+
+function getAllTracks(): SoundtrackTrack[] {
+  if (uploadedTracks.length === 0) return [...SOUNDTRACK_TRACKS];
+  return [...SOUNDTRACK_TRACKS, ...uploadedTracks];
+}
+
+function notifySoundtrackCount(): void {
+  const count = getAllTracks().length;
+  soundtrackCountListeners.forEach((fn) => fn(count));
+}
 
 let currentScene: AmbienceScene = 'none';
 let currentSeason: Season = 'Spring';
@@ -362,7 +375,7 @@ function ensureMusicDecks(audio: AudioContext): [MusicDeck, MusicDeck] | null {
         failedTrackIds.add(deck.track.id);
       }
       if (activeDeckIdx === idx && settings.enabled && settings.music && !document.hidden) {
-        const remaining = SOUNDTRACK_TRACKS.filter((t) => !failedTrackIds.has(t.id));
+        const remaining = getAllTracks().filter((t) => !failedTrackIds.has(t.id));
         if (remaining.length > 0) {
           startNextMusicTrack(currentMusicMood, true);
         } else {
@@ -382,7 +395,7 @@ function ensureMusicDecks(audio: AudioContext): [MusicDeck, MusicDeck] | null {
 }
 
 function pickTrackForMood(mood: MusicMood): SoundtrackTrack | null {
-  const usable = SOUNDTRACK_TRACKS.filter((t) => !failedTrackIds.has(t.id));
+  const usable = getAllTracks().filter((t) => !failedTrackIds.has(t.id));
   if (usable.length === 0) return null;
   const moodPool = usable.filter((t) => t.mood === mood);
   const pool = moodPool.length > 0 ? moodPool : usable;
@@ -401,9 +414,14 @@ function pickTrackForMood(mood: MusicMood): SoundtrackTrack | null {
   return chosen;
 }
 
-function startNextMusicTrack(mood: MusicMood, force = false): void {
+function startNextMusicTrack(
+  mood: MusicMood,
+  force = false,
+  explicitTrack?: SoundtrackTrack
+): void {
   if (!settings.enabled || !settings.music || document.hidden) return;
-  if (SOUNDTRACK_TRACKS.length === 0) return;
+  const allTracks = getAllTracks();
+  if (allTracks.length === 0) return;
   const audio = ensureContext();
   if (!audio) return;
   const decks = ensureMusicDecks(audio);
@@ -418,7 +436,7 @@ function startNextMusicTrack(mood: MusicMood, force = false): void {
     return;
   }
 
-  const nextTrack = pickTrackForMood(mood);
+  const nextTrack = explicitTrack ?? pickTrackForMood(mood);
   if (!nextTrack) return;
 
   clearMusicGapTimer();
@@ -463,7 +481,7 @@ function pauseMusicDecks(): void {
 }
 
 function syncMusicPlayback(): void {
-  if (!settings.enabled || !settings.music || document.hidden || SOUNDTRACK_TRACKS.length === 0) {
+  if (!settings.enabled || !settings.music || document.hidden || getAllTracks().length === 0) {
     pauseMusicDecks();
     return;
   }
@@ -911,8 +929,55 @@ export function setMusicMood(mood: MusicMood): void {
 }
 
 export function skipMusicTrack(): void {
-  if (!settings.enabled || !settings.music || SOUNDTRACK_TRACKS.length === 0) return;
+  if (!settings.enabled || !settings.music || getAllTracks().length === 0) return;
   startNextMusicTrack(currentMusicMood, true);
+}
+
+export function playMusicTrackById(id: string): void {
+  const target = getAllTracks().find((t) => t.id === id);
+  if (!target) return;
+  failedTrackIds.delete(id);
+  currentMusicMood = target.mood;
+  if (!settings.enabled || !settings.music) {
+    updateSoundSettings({ enabled: true, music: true });
+  }
+  startNextMusicTrack(target.mood, true, target);
+}
+
+export function setUploadedSoundtracks(tracks: SoundtrackTrack[]): void {
+  uploadedTracks = tracks;
+  failedTrackIds.clear();
+  const validIds = new Set(getAllTracks().map((t) => t.id));
+  if (musicDecks) {
+    for (const deck of musicDecks) {
+      if (deck.track && !validIds.has(deck.track.id)) {
+        deck.el.pause();
+        deck.el.removeAttribute('src');
+        deck.el.load();
+        deck.track = null;
+      }
+    }
+  }
+  if (nowPlayingTrack && !validIds.has(nowPlayingTrack.id)) {
+    nowPlayingTrack = null;
+    notifyNowPlaying();
+  }
+  notifySoundtrackCount();
+  syncMusicPlayback();
+}
+
+export async function hydrateUploadedSoundtracks(): Promise<void> {
+  if (uploadedSoundtracksHydrated || typeof window === 'undefined') return;
+  uploadedSoundtracksHydrated = true;
+  try {
+    const { loadUploadedSoundtracks } = await import('./soundtrackStore');
+    const loaded = await loadUploadedSoundtracks();
+    if (loaded.length > 0) {
+      setUploadedSoundtracks(loaded.map((entry) => entry.track));
+    }
+  } catch {
+    // IndexedDB unavailable or blocked; keep manifest-only playback
+  }
 }
 
 export function getNowPlayingTrack(): SoundtrackTrack | null {
@@ -920,7 +985,19 @@ export function getNowPlayingTrack(): SoundtrackTrack | null {
 }
 
 export function getSoundtrackCount(): number {
-  return SOUNDTRACK_TRACKS.length;
+  return getAllTracks().length;
+}
+
+export function useSoundtrackCount(): number {
+  const [count, setCount] = useState<number>(() => getSoundtrackCount());
+  useEffect(() => {
+    const listener = (next: number) => setCount(next);
+    soundtrackCountListeners.add(listener);
+    return () => {
+      soundtrackCountListeners.delete(listener);
+    };
+  }, []);
+  return count;
 }
 
 export function useNowPlayingTrack(): SoundtrackTrack | null {

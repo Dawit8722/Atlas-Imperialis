@@ -3350,24 +3350,34 @@ export function applyWarConductAndPopulationCasualties(params: {
   const newDev = burg.devastation || 0;
 
   const settlementWealth = Math.max(20, (burg.developmentLevel ?? 10) * 14 + Math.round(pop / 80));
-  const plunderedGold =
+  const computedPlunder =
     context === 'siege_month' && conductTier === 'Orderly Occupation'
       ? 0
       : Math.round(settlementWealth * plunderRate);
-  if (plunderedGold > 0 && commander) {
-    commander.treasury = Math.round((commander.treasury || 0) + plunderedGold);
-    // Non-cash disclosure: all conduct plunder goes to the commander's privy
-    // purse, never the Crown Fisc. Exclude from any cash-tie assertion.
-    const plunderRealm = w.realms?.find((r) => r.id === (commander.realmId || army.realmId));
-    if (plunderRealm) {
-      recordRealmJournalEntry(plunderRealm, w, {
-        statementScope: 'Financing',
-        debitAccount: 'Sovereign Privy Purse',
-        creditAccount: 'Paid-In Royal Privy Capital Equity',
-        amount: plunderedGold,
-        memo: `${conductTier} at ${burg.name} — commander's purse (non-cash)`,
-        counterparty: commander.name,
-      });
+  let actualPlunder = 0;
+  if (computedPlunder > 0 && commander) {
+    // Closed loop: plunder is SEIZED from the settlement vault, not created.
+    // Shortfall beyond the vault is destruction of wealth, not income.
+    const vault = Math.max(0, burg.treasury || 0);
+    const seized = Math.min(computedPlunder, vault);
+    burg.treasury = Math.round((vault - seized) * 10) / 10;
+    const bMkt = w.economy?.burgMarkets?.[burg.id];
+    if (bMkt) bMkt.treasury = burg.treasury;
+    commander.treasury = Math.round((commander.treasury || 0) + seized);
+    actualPlunder = Math.round(seized * 10) / 10;
+    if (actualPlunder > 0) {
+      // All conduct plunder goes to the commander's privy purse, transferred out of the burg vault.
+      const plunderRealm = w.realms?.find((r) => r.id === (commander.realmId || army.realmId));
+      if (plunderRealm) {
+        recordRealmJournalEntry(plunderRealm, w, {
+          statementScope: 'Financing',
+          debitAccount: 'Sovereign Privy Purse',
+          creditAccount: 'Paid-In Royal Privy Capital Equity',
+          amount: actualPlunder,
+          memo: `${conductTier} at ${burg.name} — seized from town vault into commander's purse`,
+          counterparty: commander.name,
+        });
+      }
     }
   }
 
@@ -3446,13 +3456,13 @@ export function applyWarConductAndPopulationCasualties(params: {
 
   let summary = '';
   if (conductTier === 'Orderly Occupation') {
-    summary = `Under strict discipline (${discipline}/100), troops maintained order in ${burg.name} (${actualCivilianLoss.toLocaleString()} civilian & ${actualLevyLoss.toLocaleString()} levy losses; ${plunderedGold}g requisitioned).`;
+    summary = `Under strict discipline (${discipline}/100), troops maintained order in ${burg.name} (${actualCivilianLoss.toLocaleString()} civilian & ${actualLevyLoss.toLocaleString()} levy losses; ${actualPlunder}g requisitioned).`;
   } else if (conductTier === 'Foraging & Requisitions') {
-    summary = `Foraging parties and quartermasters stripped granaries around ${burg.name} (discipline ${discipline}/100; ${actualCivilianLoss.toLocaleString()} civilians & ${actualLevyLoss.toLocaleString()} levies lost; ${plunderedGold}g seized).`;
+    summary = `Foraging parties and quartermasters stripped granaries around ${burg.name} (discipline ${discipline}/100; ${actualCivilianLoss.toLocaleString()} civilians & ${actualLevyLoss.toLocaleString()} levies lost; ${actualPlunder}g seized).`;
   } else if (conductTier === 'Unchecked Pillaging') {
-    summary = `Ill-disciplined soldiers (${discipline}/100) broke ranks to loot, raid, and burn quarters of ${burg.name}, seizing ${plunderedGold}g and leaving ${actualCivilianLoss.toLocaleString()} civilians and ${actualLevyLoss.toLocaleString()} levies dead.`;
+    summary = `Ill-disciplined soldiers (${discipline}/100) broke ranks to loot, raid, and burn quarters of ${burg.name}, seizing ${actualPlunder}g and leaving ${actualCivilianLoss.toLocaleString()} civilians and ${actualLevyLoss.toLocaleString()} levies dead.`;
   } else {
-    summary = `Discipline collapsed completely (${discipline}/100): ${burg.name} suffered a brutal sack marked by arson, rampant pillage, and atrocities against non-combatants (${actualCivilianLoss.toLocaleString()} civilians & ${actualLevyLoss.toLocaleString()} levies slain; ${plunderedGold}g plundered; +${extraDev}% devastation).`;
+    summary = `Discipline collapsed completely (${discipline}/100): ${burg.name} suffered a brutal sack marked by arson, rampant pillage, and atrocities against non-combatants (${actualCivilianLoss.toLocaleString()} civilians & ${actualLevyLoss.toLocaleString()} levies slain; ${actualPlunder}g plundered; +${extraDev}% devastation).`;
   }
 
   return {
@@ -3460,7 +3470,7 @@ export function applyWarConductAndPopulationCasualties(params: {
     conductTier,
     civilianCasualties: actualCivilianLoss,
     levyPopulationLoss: actualLevyLoss,
-    plunderedGold,
+    plunderedGold: actualPlunder,
     extraDevastation: extraDev,
     summary,
   };

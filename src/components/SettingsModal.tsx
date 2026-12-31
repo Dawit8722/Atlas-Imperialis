@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
   Sliders,
@@ -15,15 +15,28 @@ import {
   Volume2,
   Music,
   SkipForward,
+  Upload,
+  Trash2,
+  Play,
 } from 'lucide-react';
 import {
-  getSoundtrackCount,
+  playMusicTrackById,
   playSfx,
+  setUploadedSoundtracks,
   skipMusicTrack,
   updateSoundSettings,
   useNowPlayingTrack,
   useSoundSettings,
+  useSoundtrackCount,
+  type MusicMood,
 } from '../utils/soundEngine';
+import {
+  deleteUploadedSoundtrack,
+  loadUploadedSoundtracks,
+  saveUploadedSoundtrack,
+  updateUploadedSoundtrackMood,
+  type UploadedSoundtrackMeta,
+} from '../utils/soundtrackStore';
 import type { CartographyStyle } from '../types/world';
 import type { MapLayer } from './MapCanvas';
 import {
@@ -112,6 +125,19 @@ const NAV_ITEMS: Array<{ id: SettingsTab; label: string; Icon: React.ComponentTy
   { id: 'data', label: 'Controls & Data', Icon: Keyboard },
 ];
 
+const MUSIC_MOOD_OPTIONS: Array<{ id: MusicMood; label: string }> = [
+  { id: 'title', label: 'Title' },
+  { id: 'peace', label: 'Peace' },
+  { id: 'court', label: 'Court' },
+  { id: 'war', label: 'War' },
+  { id: 'crisis', label: 'Crisis' },
+];
+
+function formatFileSizeMb(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0.0 MB';
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   isOpen,
   initialTab = 'gameplay',
@@ -142,15 +168,90 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [confirmReset, setConfirmReset] = useState(false);
   const soundSettings = useSoundSettings();
   const nowPlayingTrack = useNowPlayingTrack();
-  const soundtrackCount = getSoundtrackCount();
+  const soundtrackCount = useSoundtrackCount();
+  const [uploadMood, setUploadMood] = useState<MusicMood>('peace');
+  const [uploadedTracks, setUploadedTracksState] = useState<UploadedSoundtrackMeta[]>([]);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [isUploadingAudio, setIsUploadingAudio] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (isOpen) {
       setActiveTab(initialTab);
       setPauseProfile(uxPrefs.preferredPlaystyle);
       setConfirmReset(false);
+      setUploadError(null);
     }
   }, [isOpen, initialTab, uxPrefs.preferredPlaystyle]);
+
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'gameplay') return;
+    let cancelled = false;
+    void loadUploadedSoundtracks()
+      .then((loaded) => {
+        if (cancelled) return;
+        setUploadedTracksState(loaded.map((entry) => entry.meta));
+        setUploadedSoundtracks(loaded.map((entry) => entry.track));
+      })
+      .catch(() => {
+        if (!cancelled) setUploadError('Could not read saved browser audio storage.');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, activeTab]);
+
+  const handleImportAudioFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    if (files.length === 0) return;
+    setUploadError(null);
+    setIsUploadingAudio(true);
+    try {
+      let failed = 0;
+      for (const file of files) {
+        if (!file.type.startsWith('audio/') && !/\.(mp3|ogg|oga|wav|m4a|flac|aac|webm)$/i.test(file.name)) {
+          failed++;
+          continue;
+        }
+        await saveUploadedSoundtrack(file, uploadMood);
+      }
+      const loaded = await loadUploadedSoundtracks();
+      setUploadedTracksState(loaded.map((entry) => entry.meta));
+      setUploadedSoundtracks(loaded.map((entry) => entry.track));
+      if (failed > 0) {
+        setUploadError(`${failed} file${failed === 1 ? ' was' : 's were'} skipped (unsupported audio format).`);
+      }
+    } catch {
+      setUploadError('Could not save audio file to browser storage.');
+    } finally {
+      setIsUploadingAudio(false);
+    }
+  };
+
+  const handleChangeUploadedMood = async (id: string, mood: MusicMood) => {
+    setUploadError(null);
+    try {
+      await updateUploadedSoundtrackMood(id, mood);
+      const loaded = await loadUploadedSoundtracks();
+      setUploadedTracksState(loaded.map((entry) => entry.meta));
+      setUploadedSoundtracks(loaded.map((entry) => entry.track));
+    } catch {
+      setUploadError('Failed to update track mood.');
+    }
+  };
+
+  const handleDeleteUploadedTrack = async (id: string) => {
+    setUploadError(null);
+    try {
+      await deleteUploadedSoundtrack(id);
+      const loaded = await loadUploadedSoundtracks();
+      setUploadedTracksState(loaded.map((entry) => entry.meta));
+      setUploadedSoundtracks(loaded.map((entry) => entry.track));
+    } catch {
+      setUploadError('Failed to remove track.');
+    }
+  };
 
   useEffect(() => {
     if (!isOpen) return;
@@ -539,7 +640,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <div className="text-[11px] text-stone-400">
                           {soundtrackCount > 0
                             ? `${soundtrackCount} track${soundtrackCount === 1 ? '' : 's'} · adaptive mood crossfades`
-                            : 'Add audio files to public/audio/music/ and register them in soundtrackManifest.ts'}
+                            : 'Import local .mp3, .ogg, .m4a, or .wav files below to build your soundtrack'}
                         </div>
                       </div>
                       <span
@@ -556,6 +657,117 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         />
                       </span>
                     </button>
+
+                    <div className="space-y-2.5 px-3.5 py-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-stone-100">Import Audio Files</div>
+                          <div className="text-[11px] text-stone-400">
+                            Stored locally in this browser (IndexedDB). No code edits required.
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <select
+                            aria-label="Mood for imported tracks"
+                            value={uploadMood}
+                            onChange={(e) => setUploadMood(e.target.value as MusicMood)}
+                            className="rounded-md border border-white/[0.12] bg-stone-900 px-2 py-1 text-[11px] text-stone-200 focus:border-amber-500/60 focus:outline-none cursor-pointer"
+                          >
+                            {MUSIC_MOOD_OPTIONS.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.label}
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            ref={fileInputRef}
+                            type="file"
+                            accept="audio/*,.mp3,.ogg,.oga,.wav,.m4a,.flac,.aac,.webm"
+                            multiple
+                            className="hidden"
+                            onChange={(e) => void handleImportAudioFiles(e)}
+                          />
+                          <button
+                            type="button"
+                            disabled={isUploadingAudio}
+                            onClick={() => fileInputRef.current?.click()}
+                            className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-amber-500/45 bg-amber-600/18 px-2.5 py-1 text-[11px] font-medium text-amber-100 hover:bg-amber-600/28 disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                          >
+                            <Upload className="h-3 w-3" />
+                            <span>{isUploadingAudio ? 'Importing…' : 'Import Music'}</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {uploadError && (
+                        <div className="rounded-md border border-rose-500/35 bg-rose-950/40 px-2.5 py-1.5 text-[11px] text-rose-200">
+                          {uploadError}
+                        </div>
+                      )}
+
+                      {uploadedTracks.length > 0 && (
+                        <div className="divide-y divide-white/[0.06] rounded-md border border-white/[0.08] bg-stone-950/50">
+                          {uploadedTracks.map((track) => {
+                            const isCurrent = nowPlayingTrack?.id === track.id;
+                            return (
+                              <div
+                                key={track.id}
+                                className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]"
+                              >
+                                <div className="flex min-w-0 items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => playMusicTrackById(track.id)}
+                                    title={`Play ${track.title}`}
+                                    aria-label={`Play ${track.title}`}
+                                    className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded border transition-colors cursor-pointer ${
+                                      isCurrent
+                                        ? 'border-amber-400/60 bg-amber-600/25 text-amber-200'
+                                        : 'border-white/[0.1] bg-stone-900 text-stone-300 hover:border-amber-500/45 hover:text-amber-200'
+                                    }`}
+                                  >
+                                    <Play className="h-3 w-3" />
+                                  </button>
+                                  <div className="min-w-0">
+                                    <div className={`truncate font-medium ${isCurrent ? 'text-amber-200' : 'text-stone-200'}`}>
+                                      {track.title}
+                                    </div>
+                                    <div className="font-mono text-[10px] text-stone-500 tabular-nums">
+                                      {formatFileSizeMb(track.size)}
+                                    </div>
+                                  </div>
+                                </div>
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  <select
+                                    aria-label={`Mood for ${track.title}`}
+                                    value={track.mood}
+                                    onChange={(e) =>
+                                      void handleChangeUploadedMood(track.id, e.target.value as MusicMood)
+                                    }
+                                    className="rounded border border-white/[0.1] bg-stone-900 px-1.5 py-0.5 text-[10px] text-stone-200 focus:border-amber-500/60 focus:outline-none cursor-pointer"
+                                  >
+                                    {MUSIC_MOOD_OPTIONS.map((m) => (
+                                      <option key={m.id} value={m.id}>
+                                        {m.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDeleteUploadedTrack(track.id)}
+                                    title={`Remove ${track.title}`}
+                                    aria-label={`Remove ${track.title}`}
+                                    className="rounded border border-transparent p-1 text-stone-500 hover:border-rose-500/35 hover:bg-rose-950/40 hover:text-rose-200 transition-colors cursor-pointer"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
 
                     {soundtrackCount > 0 && (
                       <div className="flex items-center justify-between gap-3 px-3.5 py-2 text-[11px]">

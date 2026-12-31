@@ -161,6 +161,7 @@ import { WikiModal } from './components/WikiModal';
 import {
   computeRegionalPitchTint,
   computeWorldPan,
+  hydrateUploadedSoundtracks,
   playSfx,
   setAmbientScene,
   setAudioRuntimeState,
@@ -1759,6 +1760,10 @@ export default function App() {
     [seasonPhase, world.activeWeather, world.settings?.climateTemplate]
   );
   const currentSeason = seasonalState.currentSeason;
+
+  useEffect(() => {
+    void hydrateUploadedSoundtracks();
+  }, []);
 
   useEffect(() => {
     if (showLandingScreen) {
