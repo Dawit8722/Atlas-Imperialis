@@ -2270,7 +2270,9 @@ export function getRealmGDP(realmId: string, world: WorldState, idx?: WorldTickI
   const realmBurgs = idx ? idx.burgsByRealm.get(realmId) || [] : (world.burgs || []).filter((b) => b.stateId === realmId);
   if (realmBurgs.length === 0) return 0;
   return realmBurgs.reduce((acc, b) => {
-    const rev = b.economicLedger?.totalRevenue ?? Math.max(20, (b.developmentLevel || 25) * 1.35);
+    const popRaw = b.population < 50 ? Math.round(b.population * 1000) : (b.population || 2500);
+    const rev = b.economicLedger?.totalRevenue
+      ?? Math.max(20, (b.developmentLevel || 25) * 1.35 * Math.min(1, popRaw / 12000));
     return acc + rev;
   }, 0);
 }
@@ -4118,6 +4120,7 @@ export function processDebtLeverageAndDefaults(
   sharedIdx?: WorldTickIndex
 ): void {
   const r1 = (n: number) => Math.round((Number.isFinite(n) ? n : 0) * 10) / 10;
+  const stepMonths = Math.max(1, monthsDelta);
   const economy = ensureEconomy(world);
   const activeRecipes = getActiveProductionRecipes();
   const activeRecipesList = getCachedRecipesList(activeRecipes);
@@ -4260,7 +4263,10 @@ export function processDebtLeverageAndDefaults(
       if (meta && meta.spoilageRate > 0 && market.stockpile > 0) {
         // Granaries, saltworks, cisterns & aqueducts cut staple spoilage by up to 35%
         const storageSpoilageMult = isStaple ? Math.max(0.65, 1 / Math.sqrt(foodBufferMult)) : 1.0;
-        market.stockpile = Math.max(0, market.stockpile - market.stockpile * meta.spoilageRate * storageSpoilageMult);
+        const periodSpoilage = stepMonths === 1
+          ? meta.spoilageRate * storageSpoilageMult
+          : 1 - Math.pow(1 - meta.spoilageRate * storageSpoilageMult, stepMonths);
+        market.stockpile = Math.max(0, market.stockpile - market.stockpile * periodSpoilage);
       }
 
       if (!activeRecipes[comm]) {
@@ -4269,11 +4275,11 @@ export function processDebtLeverageAndDefaults(
           market.stockpile > maxDesired
             ? Math.max(0.05, 1.0 - (market.stockpile - maxDesired) / maxDesired)
             : 1.0;
-        const extracted = market.monthlyProduction * toolsMultiplier * saturationThrottle;
+        const extracted = market.monthlyProduction * toolsMultiplier * saturationThrottle * stepMonths;
         market.stockpile = Math.min(capLimit, market.stockpile + extracted);
         // Track bullion minting flow from real productive capacity (tools-adjusted) rather than local town stockpile saturation cliff
-        if (comm === 'Gold') realmGoldExtracted[realmId] = (realmGoldExtracted[realmId] || 0) + market.monthlyProduction * toolsMultiplier;
-        if (comm === 'Silver') realmSilverExtracted[realmId] = (realmSilverExtracted[realmId] || 0) + market.monthlyProduction * toolsMultiplier;
+        if (comm === 'Gold') realmGoldExtracted[realmId] = (realmGoldExtracted[realmId] || 0) + market.monthlyProduction * toolsMultiplier * stepMonths;
+        if (comm === 'Silver') realmSilverExtracted[realmId] = (realmSilverExtracted[realmId] || 0) + market.monthlyProduction * toolsMultiplier * stepMonths;
       }
     }
 
@@ -4404,7 +4410,7 @@ export function processDebtLeverageAndDefaults(
       const workshopEff = econProfile
         ? Math.max(0.65, Math.min(1.22, Math.sqrt(econProfile.artisanOutputMult)))
         : Math.min(1.22, 0.75 + dev / 95);
-      const targetProduction = baseOutProd * workshopEff * outSaturation;
+      const targetProduction = baseOutProd * workshopEff * outSaturation * stepMonths;
       const isNonEssentialFoodBurner =
         recipe.outputGood !== 'Dried Fish' && recipe.outputGood !== 'Cheese';
       const foodReserveMonths =
@@ -4496,7 +4502,7 @@ export function processDebtLeverageAndDefaults(
       const comm = commKey as CommodityType;
       const market = bMarket.markets[comm];
 
-      market.stockpile = Math.max(0, market.stockpile - market.monthlyConsumption);
+      market.stockpile = Math.max(0, market.stockpile - market.monthlyConsumption * stepMonths);
       market.lastMonthPrice = market.currentPrice;
 
       market.currentPrice = calculateMarketPrice(market, inflationFactor, 0.22);
@@ -4513,7 +4519,7 @@ export function processDebtLeverageAndDefaults(
       let restockedSlots = 0;
       let totalRestockSpend = 0;
       const maxSlotsPerTick = worldBurg.isCapital || worldBurg.type === 'Royal Metropolis' ? 10 : 6;
-      const restockBudget = Math.min(10, Math.max(0, (bMarket.treasury || 0) - 160) * 0.03);
+      const restockBudget = Math.min(10 * stepMonths, Math.max(0, (bMarket.treasury || 0) - 160) * 0.03 * stepMonths);
       for (const commKey in bMarket.markets) {
         if (restockedSlots >= maxSlotsPerTick || totalRestockSpend >= restockBudget) break;
         const comm = commKey as CommodityType;
@@ -4554,7 +4560,6 @@ export function processDebtLeverageAndDefaults(
       const isTaxStrike = (worldBurg.unrest || 0) >= 75;
       const mercSeizureFactor = worldBurg.seizedByMercenaryId ? 0.25 : 1.0;
       const faminePenalty = worldBurg.isStarving || worldBurg.foodSecurity === 'FAMINE' ? 0.55 : 1.0;
-      const stepMonths = Math.max(1, monthsDelta);
       // Recompute municipal ledger so development, bespoke buildings, and devastation stay live
       const ledger = calculateBurgEconomicLedger(worldBurg, world, {
         realm: idx.realmById.get(worldBurg.stateId),

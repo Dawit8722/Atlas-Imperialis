@@ -54,7 +54,16 @@ export class CarryingCapacityEngine {
 
     // Trade Route Connectivity lifts sustainable urban food supply (amplified by harbors/bourses)
     const routeCount = burg.connectedRouteCount || 1;
-    baseCap += Math.min(18000, Math.round(routeCount * 1250 * Math.min(1.5, econProfile.tradeVolumeMult)));
+    // Infrastructure can only carry the people who exist to work it. Without this,
+    // K grows with tiers/routes while population falls, and (1 - P/K) never brakes.
+    const staffedRatio = Math.min(
+      1,
+      (burg.population || 0) / Math.max(1, burg.rollingPeakPop10Yr || burg.population || 1)
+    );
+    baseCap += Math.min(
+      18000,
+      Math.round(routeCount * 1250 * Math.min(1.5, econProfile.tradeVolumeMult) * staffedRatio)
+    );
 
     // Bespoke Slot Carrying Capacity Expansions (falls back to legacy buildings scan if uninitialized)
     if (econProfile.maintenance.carryingCapBonus > 0) {
@@ -313,12 +322,21 @@ export class CarryingCapacityEngine {
    * Evaluates carrying capacity, overcrowding ratios, food security, and natural
    * demographic composition across all settlements.
    */
-  static updateAllBurgs(w: WorldState, applyDemographicTick: boolean = true): void {
+  static updateAllBurgs(
+    w: WorldState,
+    applyDemographicTick: boolean = true,
+    options?: { staggerMod?: number; staggerSlot?: number; monthsDelta?: number; sharedIdx?: { countyById?: Map<string, any>; charById?: Map<string, any> } }
+  ): void {
     if (!w.burgs) return;
-    const countyById = new Map((w.counties || []).map((c) => [c.id, c]));
-    const charById = new Map((w.characters || []).map((c) => [c.id, c]));
+    const staggerMod = Math.max(1, options?.staggerMod || 1);
+    const staggerSlot = staggerMod > 1 ? ((options?.staggerSlot ?? (w.month || 1)) % staggerMod + staggerMod) % staggerMod : 0;
+    const stepMonths = Math.max(1, options?.monthsDelta ?? staggerMod);
+    const countyById = options?.sharedIdx?.countyById || new Map((w.counties || []).map((c) => [c.id, c]));
+    const charById = options?.sharedIdx?.charById || new Map((w.characters || []).map((c) => [c.id, c]));
 
-    for (const b of w.burgs) {
+    for (let bi = 0; bi < w.burgs.length; bi++) {
+      if (staggerMod > 1 && bi % staggerMod !== staggerSlot) continue;
+      const b = w.burgs[bi];
       const cap = CarryingCapacityEngine.calculateBurgCapacity(b, w);
       b.carryingCapacity = cap;
 
@@ -348,13 +366,14 @@ export class CarryingCapacityEngine {
         w,
         applyDemographicTick,
         countyById,
-        charById
+        charById,
+        stepMonths
       );
       CarryingCapacityEngine.syncSettlementTierAndType(b, w);
       b.demographics = CarryingCapacityEngine.computeBurgDemographics(b, annualGrowthPct, w);
     }
 
-    if (applyDemographicTick) {
+    if (applyDemographicTick && staggerSlot === 0) {
       stepPendingRipplesMonthly(w);
     }
 
@@ -425,19 +444,22 @@ export class CarryingCapacityEngine {
     w: WorldState,
     applyDemographicTick: boolean = true,
     countyById?: Map<string, any>,
-    charById?: Map<string, any>
+    charById?: Map<string, any>,
+    monthsDelta: number = 1
   ): number {
     // riotCooldownMonths is decremented once per month in v17GrandStrategyEngine to avoid double-ticking.
+    const stepMonths = Math.max(1, monthsDelta);
 
     // A. Chronic Famine & Bread Riots (requires confirmed grain scarcity/inflation, resets on riot, decays rapidly when fed)
     const bGrain = w.economy?.burgMarkets?.[b.id]?.markets?.['Grain'];
     const grainStressed = !bGrain || isFamineGrainPrice(bGrain.currentPrice) || bGrain.stockpile <= 5;
     if (b.foodSecurity === 'FAMINE' && b.isStarving && grainStressed) {
-      b.starvingMonths = (b.starvingMonths || 0) + 1;
+      b.starvingMonths = (b.starvingMonths || 0) + stepMonths;
       const solLow = (b.standardOfLiving ?? 0.65) < 0.72;
       const cooldownClear = (b.riotCooldownMonths || 0) <= 0;
+      const riotChance = 1 - Math.pow(1 - 0.28, stepMonths);
 
-      if (applyDemographicTick && cooldownClear && solLow && b.starvingMonths >= 3 && worldRand(w, 'famine_riot', b.id, 'trigger') < 0.28) {
+      if (applyDemographicTick && cooldownClear && solLow && b.starvingMonths >= 3 && worldRand(w, 'famine_riot', b.id, 'trigger') < riotChance) {
         const owner = b.ownerId ? (charById ? charById.get(b.ownerId) : w.characters?.find((c) => c.id === b.ownerId)) : undefined;
         if (owner) {
           owner.stress = Math.min(300, (owner.stress || 0) + 20);
@@ -465,7 +487,7 @@ export class CarryingCapacityEngine {
         });
       }
     } else if (b.starvingMonths && b.starvingMonths > 0) {
-      b.starvingMonths = Math.max(0, b.starvingMonths - 3);
+      b.starvingMonths = Math.max(0, b.starvingMonths - 3 * stepMonths);
     }
 
     // B. Continuous Verhulst Logistic Demographic Model
@@ -588,7 +610,7 @@ export class CarryingCapacityEngine {
         const mitigation = 0.35 + 0.15 * medCoverage;
         plagueLoss *= (1 - mitigation);
         if (applyDemographicTick && medMarket) {
-          medMarket.stockpile = Math.max(0, Math.round((medStock - Math.min(medStock, medNeed * 0.25)) * 10) / 10);
+          medMarket.stockpile = Math.max(0, Math.round((medStock - Math.min(medStock, medNeed * 0.25 * stepMonths)) * 10) / 10);
         }
       }
       plagueRateComponent -= plagueLoss;
@@ -628,16 +650,17 @@ export class CarryingCapacityEngine {
 
     const annualGrowthRatePct = ((Math.pow(1 + monthlyDeltaRate, 12) - 1) * 100);
     if (applyDemographicTick) {
-      const nextPop = Math.max(popFloor, Math.round(currentPop * (1.0 + monthlyDeltaRate)));
+      const compoundDeltaRate = stepMonths === 1 ? monthlyDeltaRate : Math.pow(1 + monthlyDeltaRate, stepMonths) - 1;
+      const nextPop = Math.max(popFloor, Math.round(currentPop * (1.0 + compoundDeltaRate)));
       const popChangeRatio = nextPop / currentPop;
       const netDelta = nextPop - currentPop;
       // WD1: Exact-integer cause attribution reconciling precisely to netDelta
-      const rawBirths = growthRateComponent > 0 ? Math.round(currentPop * growthRateComponent) : 0;
-      const rawFamine = famineRateComponent < 0 ? Math.round(currentPop * Math.abs(famineRateComponent)) : 0;
-      const rawPlague = plagueRateComponent < 0 ? Math.round(currentPop * Math.abs(plagueRateComponent)) : 0;
-      const rawWar = warRateComponent < 0 ? Math.round(currentPop * Math.abs(warRateComponent)) : 0;
-      const rawRuin = ruinRateComponent < 0 ? Math.round(currentPop * Math.abs(ruinRateComponent)) : 0;
-      const crowdingOut = growthRateComponent < 0 ? Math.round(currentPop * Math.abs(growthRateComponent)) : 0;
+      const rawBirths = growthRateComponent > 0 ? Math.round(currentPop * growthRateComponent * stepMonths) : 0;
+      const rawFamine = famineRateComponent < 0 ? Math.round(currentPop * Math.abs(famineRateComponent) * stepMonths) : 0;
+      const rawPlague = plagueRateComponent < 0 ? Math.round(currentPop * Math.abs(plagueRateComponent) * stepMonths) : 0;
+      const rawWar = warRateComponent < 0 ? Math.round(currentPop * Math.abs(warRateComponent) * stepMonths) : 0;
+      const rawRuin = ruinRateComponent < 0 ? Math.round(currentPop * Math.abs(ruinRateComponent) * stepMonths) : 0;
+      const crowdingOut = growthRateComponent < 0 ? Math.round(currentPop * Math.abs(growthRateComponent) * stepMonths) : 0;
       const attrDiff = (rawBirths - rawFamine - rawPlague - rawWar - rawRuin - crowdingOut) - netDelta;
       const birthsLogistic = Math.max(0, rawBirths - (attrDiff > 0 ? 0 : attrDiff));
       const ruinDeaths = Math.max(0, rawRuin + crowdingOut + (attrDiff > 0 ? attrDiff : 0));

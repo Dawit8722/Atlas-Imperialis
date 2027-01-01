@@ -1204,7 +1204,8 @@ function localBurgTreasuryAdd(
 export function stepCharacterTavernSocialMonthly(
   char: Character,
   world: WorldState,
-  idx?: WorldTickIndex
+  idx?: WorldTickIndex,
+  monthsDelta: number = 1
 ): void {
   if (
     !char ||
@@ -1236,13 +1237,20 @@ export function stepCharacterTavernSocialMonthly(
 
   if (!isTavernPatron) return;
 
-  // Deterministic ~14% monthly social visit cadence to keep playback lightweight
+  // Deterministic ~14% monthly social visit cadence, scaled for multi-month staggered buckets
+  const stepMonths = Math.max(1, monthsDelta);
   const month = world.month || 1;
   let hash = (month * 131 + (world.currentYear || 1042) * 37) >>> 0;
   for (let i = 0; i < char.id.length; i++) {
     hash = (hash * 31 + char.id.charCodeAt(i)) >>> 0;
   }
-  if (hash % 7 !== 0) return;
+  const visitHit =
+    stepMonths >= 6
+      ? hash % 5 < 3 // ~60% (approx 1 - (6/7)^6 = 60.3%)
+      : stepMonths >= 3
+      ? hash % 8 < 3 // ~37.5% (approx 1 - (6/7)^3 = 37.0%)
+      : hash % 7 === 0;
+  if (!visitHit) return;
 
   const personalGold = char.treasury ?? 0;
   const tabCost = 2 + (hash % 5); // 2..6g for an evening of pints, wine, and hearth platters

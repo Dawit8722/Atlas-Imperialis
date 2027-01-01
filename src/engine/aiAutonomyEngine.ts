@@ -690,6 +690,8 @@ const INDUSTRY_CIVIC_SLOT_IDS = new Set([
   'mt_guilds',
 ]);
 
+import { DEV_GOVERNOR } from './control/devGovernor';
+
 function pickBestUpgradeSlotForBurg(
   burg: Burg,
   availableGold: number,
@@ -715,6 +717,19 @@ function pickBestUpgradeSlotForBurg(
   const capRatio = popRaw / Math.max(1000, burg.carryingCapacity || popRaw * 1.25);
   const nearCap = capRatio >= 0.85;
   const ledgerNet = burg.economicLedger?.netMonthlyGold ?? 2;
+
+  // SLOW-BUILD: one live project per burg; Dev-scaled cooldown between starts.
+  // Military threat overrides — sieged towns still raise walls.
+  const queued = burg.constructionQueue || [];
+  if (queued.length >= DEV_GOVERNOR.maxConcurrentProjects) return null;
+  if (!hasMilitaryThreat && queued.length > 0) {
+    const curYear = w.currentYear || 1042;
+    const newestStart = queued.reduce((m, q) => Math.max(m, q.startedYear || 0), 0);
+    const cooldown =
+      DEV_GOVERNOR.cooldownBase +
+      Math.floor((burg.developmentLevel || 0) / DEV_GOVERNOR.cooldownDevStep);
+    if (curYear - newestStart < cooldown) return null;
+  }
 
   let best: { slotId: string; cost: number; score: number } | null = null;
 
@@ -3106,7 +3121,7 @@ export function ensureAIAutonomyAwakened(w: WorldState): void {
 
 export function stepAIAutonomy(
   w: WorldState,
-  options?: { idx?: WorldTickIndex; monthsDelta?: number }
+  options?: { idx?: WorldTickIndex; monthsDelta?: number; skipSyncLedger?: boolean }
 ): void {
   if (!w.realms || w.realms.length === 0) return;
   ensureAIAutonomyAwakened(w);
@@ -3152,7 +3167,9 @@ export function stepAIAutonomy(
 
   // Always drain due delayed ripples and ingest all emitted events into the immutable ledger
   stepPendingRipplesMonthly(w);
-  syncLedgerFromHistory(w);
+  if (!options?.skipSyncLedger) {
+    syncLedgerFromHistory(w);
+  }
 }
 
 export { calculateCharacterFeudalStanding, generateUniqueId };

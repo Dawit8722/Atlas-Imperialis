@@ -287,6 +287,7 @@ function runAction(
       realm.treasury = Math.round(((realm.treasury || 0) - cost) * 10) / 10;
       targetBurg.unrest = Math.max(0, Math.round(((targetBurg.unrest || 0) - 12) * 10) / 10);
       targetBurg.developmentLevel = Math.min(100, Math.round((targetBurg.developmentLevel || 20) + 4));
+      targetBurg.decreeDevThisYear = (targetBurg.decreeDevThisYear || 0) + 4;
       if (monarch) monarch.prestige = (monarch.prestige || 100) + 10;
       recordRealmBudgetExtra(realm, world, 'buildingSubsidies', cost);
       recordRealmJournalEntry(realm, world, {
@@ -757,6 +758,7 @@ function runAction(
       }
       if (targetBurg) {
         targetBurg.developmentLevel = Math.min(100, (targetBurg.developmentLevel || 20) + 2);
+        targetBurg.decreeDevThisYear = (targetBurg.decreeDevThisYear || 0) + 2;
         targetBurg.unrest = Math.max(0, Math.round(((targetBurg.unrest || 0) - 4) * 10) / 10);
       }
       recordRealmBudgetExtra(realm, world, 'buildingSubsidies', cost);

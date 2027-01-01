@@ -1957,9 +1957,10 @@ export function areHousesInFeud(
   );
 }
 
-export function stepHouseFeudsMonthly(world: WorldState): void {
+export function stepHouseFeudsMonthly(world: WorldState, monthsDelta: number = 1): void {
   if (!world.houseFeuds || world.houseFeuds.length === 0) return;
   const curYear = world.currentYear || 1042;
+  const stepScale = Math.max(1, monthsDelta);
 
   // Group living grudge-capable members by normalized house name once per tick
   const membersByHouse = new Map<string, Character[]>();
@@ -2005,19 +2006,21 @@ export function stepHouseFeudsMonthly(world: WorldState): void {
     if (evalRes.weightedAvgOpinion <= -25 || evalRes.hasActiveRivalPair) {
       // Active hostility keeps the feud burning indefinitely and intensifies deep hatred
       if (evalRes.weightedAvgOpinion <= -45) {
-        feud.severity = Math.min(100, feud.severity + 0.5);
+        feud.severity = Math.min(100, feud.severity + 0.5 * stepScale);
       }
-      recon = Math.max(0, recon - (evalRes.hasActiveRivalPair ? 10 : 6));
+      recon = Math.max(0, recon - (evalRes.hasActiveRivalPair ? 10 : 6) * stepScale);
     } else if (evalRes.weightedAvgOpinion < 0) {
       // Mild lingering distrust cools slowly only if personal bridges emerge
       if (!evalRes.hasActiveRivalPair) {
-        feud.severity = Math.max(10, feud.severity - (evalRes.hasPositiveBridge ? 0.8 : 0.25));
-        recon = evalRes.hasPositiveBridge ? Math.min(100, recon + 2.5) : Math.max(0, recon - 1);
+        feud.severity = Math.max(10, feud.severity - (evalRes.hasPositiveBridge ? 0.8 : 0.25) * stepScale);
+        recon = evalRes.hasPositiveBridge
+          ? Math.min(100, recon + 2.5 * stepScale)
+          : Math.max(0, recon - 1 * stepScale);
       }
     } else {
       // Neutral or warm opinions across living kin steadily mend the breach
-      const warmthBoost = 2.5 + evalRes.weightedAvgOpinion * 0.14 + (evalRes.hasPositiveBridge ? 3.5 : 0);
-      feud.severity = Math.max(10, feud.severity - (evalRes.hasPositiveBridge ? 1.8 : 0.9));
+      const warmthBoost = (2.5 + evalRes.weightedAvgOpinion * 0.14 + (evalRes.hasPositiveBridge ? 3.5 : 0)) * stepScale;
+      feud.severity = Math.max(10, feud.severity - (evalRes.hasPositiveBridge ? 1.8 : 0.9) * stepScale);
       recon = Math.min(100, recon + warmthBoost);
     }
 

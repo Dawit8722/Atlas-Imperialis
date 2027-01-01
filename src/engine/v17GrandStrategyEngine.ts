@@ -2536,10 +2536,48 @@ export function rebuildProvinceLandNeighbors(w: WorldState): void {
  * realm's main territory / capital (for instance after losing connecting borderlands in a war).
  * Marks `prov.isExclave = true | false` and returns the set of exclave province IDs.
  */
-export function computeExclaveProvinceIds(w: WorldState): Set<string> {
+const _exclaveTopologyCache = new WeakMap<WorldState, { sig: number; ids: Set<string> }>();
+
+function hashExclaveTopologySig(w: WorldState): number {
+  let h = 2166136261 >>> 0;
+  const provs = w.provinces || [];
+  const counties = w.counties || [];
+  const realms = w.realms || [];
+  h = Math.imul(h ^ provs.length, 16777619) >>> 0;
+  h = Math.imul(h ^ counties.length, 16777619) >>> 0;
+  h = Math.imul(h ^ realms.length, 16777619) >>> 0;
+  for (let i = 0; i < provs.length; i++) {
+    const rid = provs[i].realmId || '';
+    for (let j = 0; j < rid.length; j++) {
+      h = Math.imul(h ^ rid.charCodeAt(j), 16777619) >>> 0;
+    }
+    h = Math.imul(h ^ (i + 1), 16777619) >>> 0;
+  }
+  for (let i = 0; i < counties.length; i++) {
+    const rid = counties[i].realmId || '';
+    for (let j = 0; j < rid.length; j++) {
+      h = Math.imul(h ^ rid.charCodeAt(j), 16777619) >>> 0;
+    }
+  }
+  for (let i = 0; i < realms.length; i++) {
+    const cap = realms[i].capitalBurgId || '';
+    for (let j = 0; j < cap.length; j++) {
+      h = Math.imul(h ^ cap.charCodeAt(j), 16777619) >>> 0;
+    }
+  }
+  return h;
+}
+
+export function computeExclaveProvinceIds(w: WorldState, forceRecompute: boolean = false): Set<string> {
   const exclaveIds = new Set<string>();
   const provinces = w.provinces || [];
   if (provinces.length === 0) return exclaveIds;
+
+  const sig = hashExclaveTopologySig(w);
+  const cached = _exclaveTopologyCache.get(w);
+  if (!forceRecompute && cached && cached.sig === sig) {
+    return cached.ids;
+  }
 
   const provById = new Map<string, Province>(provinces.map((p) => [p.id, p]));
   const countyById = new Map((w.counties || []).map((c) => [c.id, c]));
@@ -2630,6 +2668,7 @@ export function computeExclaveProvinceIds(w: WorldState): Set<string> {
     }
   }
 
+  _exclaveTopologyCache.set(w, { sig, ids: exclaveIds });
   return exclaveIds;
 }
 
@@ -10576,8 +10615,10 @@ export class AutonomousAIBrain {
       charsByLowerHouse?: Map<string, Character[]>;
       lastGlobalWarYear?: number;
       activeWarLeaderIds?: Set<string>;
+      monthsDelta?: number;
     }
   ): void {
+    const actorMonthsDelta = Math.max(1, aiCtx?.monthsDelta || 1);
     const idx = sharedIdx || buildWorldIndex(w);
     const isObserverMode = !w.playerRealmId;
     const playerRealm = isObserverMode
@@ -10685,29 +10726,31 @@ export class AutonomousAIBrain {
       if (isInExclave && liege) {
         if (!c.opinions) c.opinions = {};
         if ((c.opinions[liege.id] ?? 0) > -45) {
-          c.opinions[liege.id] = Math.max(-45, (c.opinions[liege.id] ?? 0) - 2);
+          c.opinions[liege.id] = Math.max(-45, (c.opinions[liege.id] ?? 0) - 2 * actorMonthsDelta);
         }
       }
-      c.loyalty = Math.max(5, Math.min(100, Math.round((c.loyalty ?? targetLoyalty) * 0.72 + targetLoyalty * 0.28)));
+      const retention = actorMonthsDelta === 1 ? 0.72 : Math.pow(0.72, actorMonthsDelta);
+      const blend = 1 - retention;
+      c.loyalty = Math.max(5, Math.min(100, Math.round((c.loyalty ?? targetLoyalty) * retention + targetLoyalty * blend)));
     }
 
     // Organic Prestige progression & diminishing-returns fame decay + status trait piety/unrest pacing
     const stMech = getStatusTraitMechanics(c.statusTrait);
     const annualPrestigeNet = computeAnnualPrestigeNetDelta(c, w, idx);
     if (annualPrestigeNet !== 0) {
-      c.prestige = Math.max(-200, Math.round(((c.prestige ?? 0) + annualPrestigeNet / 12) * 10) / 10);
+      c.prestige = Math.max(-200, Math.round(((c.prestige ?? 0) + (annualPrestigeNet / 12) * actorMonthsDelta) * 10) / 10);
     }
     if (stMech.annualPietyBonus !== 0) {
-      c.piety = Math.max(0, Math.round(((c.piety || 0) + stMech.annualPietyBonus / 12) * 10) / 10);
+      c.piety = Math.max(0, Math.round(((c.piety || 0) + (stMech.annualPietyBonus / 12) * actorMonthsDelta) * 10) / 10);
     }
-    const stressStep = getCharacterTraitAwareStressRelief(c) / 12;
+    const stressStep = (getCharacterTraitAwareStressRelief(c) / 12) * actorMonthsDelta;
     if (stressStep !== 0) {
       c.stress = Math.max(0, Math.min(300, Math.round(((c.stress || 0) + stressStep) * 10) / 10));
     }
     if (stMech.unrestDelta !== 0) {
       const ownedBurgs = idx.burgsByOwner.get(c.id) || [];
       for (const ob of ownedBurgs) {
-        ob.unrest = Math.max(0, Math.min(100, Math.round(((ob.unrest || 0) + stMech.unrestDelta / 12) * 10) / 10));
+        ob.unrest = Math.max(0, Math.min(100, Math.round(((ob.unrest || 0) + (stMech.unrestDelta / 12) * actorMonthsDelta) * 10) / 10));
       }
     }
 
@@ -14239,18 +14282,34 @@ export function advanceV17GrandStrategyStep(
   // 1. Geography & Spatial Travel
   GeographyAndTravelEngine.step(w, monthsDelta);
 
-  // 2. Ecological Carrying Capacity & Food Deficit Check
-  CarryingCapacityEngine.updateAllBurgs(w);
+  const tickMonth = Math.max(1, w.month || 1);
+  const qSlot = tickMonth % 3;
+  const fullQuarterSweep = monthsDelta >= 3;
+  const runCourtSlot = fullQuarterSweep || qSlot === 0;      // Slot 0: Dynasty, secrets, feuds, unlanded marriages
+  const runMindFaithSlot = fullQuarterSweep || qSlot === 1;  // Slot 1: AI councils/justice, tech/culture/religion, canon law, PUs
+  const runStatecraftSlot = fullQuarterSweep || qSlot === 2; // Slot 2: Diplomacy, estates, trade nodes, AE, governance, MAA, revolts
+  const stateDelta = fullQuarterSweep ? monthsDelta : 3;
+
+  // 2. Ecological Carrying Capacity & Food Deficit Check (staggered quarterly across burgs)
+  CarryingCapacityEngine.updateAllBurgs(
+    w,
+    true,
+    fullQuarterSweep
+      ? { staggerMod: 1, monthsDelta, sharedIdx: { countyById: idx.countyById, charById: idx.charById } }
+      : { staggerMod: 3, staggerSlot: qSlot, monthsDelta: 3, sharedIdx: { countyById: idx.countyById, charById: idx.charById } }
+  );
 
   // 3. Dynamic Flow Economy & Caravans (settle/remove arrivals first, then spawn if conditions met)
   FlowEconomyEngine.stepFlowCaravans(w, !!options?.skipCaravanProgress, idx.charById);
   FlowEconomyEngine.spawnFlowCaravans(w, 6, false);
 
-  // 4. Plague, Climate Epochs & Continental Cataclysms
+  // 4. Plague, Climate Epochs & Continental Cataclysms (plague monthly, climate semi-annual)
   PlagueEngine.step(w, monthsDelta);
-  stepClimateEpochAndCataclysms(w, monthsDelta);
+  if (monthsDelta >= 6 || tickMonth % 6 === 3) {
+    stepClimateEpochAndCataclysms(w, monthsDelta >= 6 ? monthsDelta : 6);
+  }
 
-  // 5. Marching Armies, Pitched Clashes, Sieges, Mercenary Contracts & Active War Resolution
+  // 5. Marching Armies, Pitched Clashes, Sieges, Mercenary Contracts & Active War Resolution (Tier A: Monthly)
   ClaimAndWarEngine.stepArmies(w, monthsDelta);
   SiegeAndPeaceEngine.step(w, monthsDelta);
   stepMercenaryCompaniesMonthly(w, monthsDelta);
@@ -14271,22 +14330,33 @@ export function advanceV17GrandStrategyStep(
       adjustRealmWarExhaustion(r.id, -monthlyRecovery * monthsDelta, w);
     }
   }
-  RealmDiplomacyEngine.stepAI(w);
-  stepPopularRevoltsMonthly(w, monthsDelta);
-  stepSecededRealmAmbition(w, idx);
+  if (runStatecraftSlot) {
+    RealmDiplomacyEngine.stepAI(w);
+    stepPopularRevoltsMonthly(w, stateDelta);
+    stepSecededRealmAmbition(w, idx);
+  }
   stepPendingRipplesMonthly(w);
 
-  // 6. Lust, Dynasty, Tavern Fellowship, Psycho-Environment, D1 Regulation, AI Marriages & Solvent Peacetime Reinforcement
-  for (const c of idx.livingChars) {
-    LustAndDynastyEngine.process(c, w, monthsDelta, idx);
-    stepCharacterTavernSocialMonthly(c, w, idx);
-    const actorBurg =
-      idx.burgsByOwner.get(c.id)?.[0] ||
-      (c.homeBurgId ? idx.burgById.get(c.homeBurgId) : undefined);
-    const envDelta = stepActorPsychoEnvironment(c, actorBurg, w);
-    if (getDepthFlag(w, 'disposition_engine') === 'LIVE' && (c.stress || 0) >= 65) {
-      const reg = selectRegulationStrategy(c, Math.max(4, Math.abs(envDelta) + (c.stress || 0) * 0.04), w);
-      c.stress = Math.max(0, Math.min(300, Math.round(((c.stress || 0) + reg.stressDelta) * 10) / 10));
+  // 6. Lust, Dynasty, Tavern Fellowship, Psycho-Environment & D1 Regulation
+  // Gestating mothers stay monthly so births land on the exact 9th month; all others stagger quarterly (delta=3).
+  const dispLive = getDepthFlag(w, 'disposition_engine') === 'LIVE';
+  for (let ci = 0; ci < idx.livingChars.length; ci++) {
+    const c = idx.livingChars[ci];
+    const isGestating = c.monthsPregnant !== undefined && c.monthsPregnant >= 0;
+    const isSlotHit = fullQuarterSweep || ci % 3 === qSlot;
+    if (!isSlotHit && !isGestating) continue;
+    const charDelta = fullQuarterSweep ? monthsDelta : isSlotHit ? (isGestating ? 1 : 3) : 1;
+    LustAndDynastyEngine.process(c, w, charDelta, idx);
+    if (isSlotHit) {
+      stepCharacterTavernSocialMonthly(c, w, idx, charDelta);
+      const actorBurg =
+        idx.burgsByOwner.get(c.id)?.[0] ||
+        (c.homeBurgId ? idx.burgById.get(c.homeBurgId) : undefined);
+      const envDelta = stepActorPsychoEnvironment(c, actorBurg, w, charDelta);
+      if (dispLive && (c.stress || 0) >= 65) {
+        const reg = selectRegulationStrategy(c, Math.max(4, Math.abs(envDelta) + (c.stress || 0) * 0.04), w);
+        c.stress = Math.max(0, Math.min(300, Math.round(((c.stress || 0) + reg.stressDelta * charDelta) * 10) / 10));
+      }
     }
   }
 
@@ -14739,33 +14809,37 @@ export function advanceV17GrandStrategyStep(
       return bScore - aScore;
     });
 
-  const maxUnlandedAttempts = Math.min(6, Math.floor(unlandedSuitors.length / 2));
-  let unlandedForged = 0;
-  for (const suitor of unlandedSuitors) {
-    if (unlandedForged >= maxUnlandedAttempts) break;
-    if (tryArrangeFromPool(suitor, false)) {
-      unlandedForged++;
+  if (runCourtSlot) {
+    const maxUnlandedAttempts = Math.min(6, Math.floor(unlandedSuitors.length / 2));
+    let unlandedForged = 0;
+    for (const suitor of unlandedSuitors) {
+      if (unlandedForged >= maxUnlandedAttempts) break;
+      if (tryArrangeFromPool(suitor, false)) {
+        unlandedForged++;
+      }
     }
   }
 
-  // Solvent peacetime Men-at-Arms reinforcement toward feudal standing ceiling
+  // Solvent peacetime Men-at-Arms reinforcement toward feudal standing ceiling (Slot 2 quarterly, scaled)
   const sharedStandingIdx = { burgsByOwner: idx.burgsByOwner, childrenByLiege: idx.vassalsByLiege };
   const atWarLeaderIds = new Set<string>();
   for (const war of w.activeWars || []) {
     atWarLeaderIds.add(war.attackerLeaderId);
     atWarLeaderIds.add(war.defenderLeaderId);
   }
-  for (const c of idx.livingChars) {
-    const cRealm = idx.realmByRulerId.get(c.id);
-    const availGold = cRealm?.treasury !== undefined ? cRealm.treasury : (c.treasury || 0);
-    const realmNet = cRealm?.budget?.lastReport?.netBalance ?? 0;
-    if (!c.isImprisoned && availGold >= 80 && realmNet >= -15 && !atWarLeaderIds.has(c.id)) {
-      const standingCap = calculateCharacterFeudalStanding(c, w, sharedStandingIdx).menAtArms;
-      const cap = cRealm ? Math.min(standingCap, computeFiscalMenAtArmsCap(cRealm, c, w)) : standingCap;
-      const cur = c.menAtArms ?? cap;
-      if (cur < cap) {
-        const gain = Math.max(1, Math.ceil(cap * 0.1 * Math.min(3, monthsDelta)));
-        c.menAtArms = Math.min(cap, cur + gain);
+  if (runStatecraftSlot) {
+    for (const c of idx.livingChars) {
+      const cRealm = idx.realmByRulerId.get(c.id);
+      const availGold = cRealm?.treasury !== undefined ? cRealm.treasury : (c.treasury || 0);
+      const realmNet = cRealm?.budget?.lastReport?.netBalance ?? 0;
+      if (!c.isImprisoned && availGold >= 80 && realmNet >= -15 && !atWarLeaderIds.has(c.id)) {
+        const standingCap = calculateCharacterFeudalStanding(c, w, sharedStandingIdx).menAtArms;
+        const cap = cRealm ? Math.min(standingCap, computeFiscalMenAtArmsCap(cRealm, c, w)) : standingCap;
+        const cur = c.menAtArms ?? cap;
+        if (cur < cap) {
+          const gain = Math.max(1, Math.ceil(cap * 0.1 * Math.min(6, stateDelta)));
+          c.menAtArms = Math.min(cap, cur + gain);
+        }
       }
     }
   }
@@ -14809,13 +14883,33 @@ export function advanceV17GrandStrategyStep(
       lastGlobalWarYear = r.lastWarDeclaredYear || 0;
     }
   }
+  const semiSlot = tickMonth % 6;
+  const fullSemiSweep = monthsDelta >= 6;
   const sharedAiCtx = {
     feudEnemyHousesByLowerHouse,
     charsByLowerHouse,
     lastGlobalWarYear,
     activeWarLeaderIds: atWarLeaderIds,
+    monthsDelta: 1,
   };
-  for (const c of idx.livingChars) {
+  for (let ci = 0; ci < idx.livingChars.length; ci++) {
+    const c = idx.livingChars[ci];
+    const isUrgentActor =
+      c.isImprisoned ||
+      atWarLeaderIds.has(c.id) ||
+      Boolean(idx.realmByRulerId.get(c.id));
+    let actorDelta = 0;
+    if (isUrgentActor || fullSemiSweep) {
+      actorDelta = fullQuarterSweep ? monthsDelta : 1;
+    } else if (landedSet.has(c.id) || c.role === 'Marshal' || c.role === 'Steward' || c.role === 'Spymaster' || c.role === 'Chancellor') {
+      if (fullQuarterSweep || ci % 3 === qSlot) {
+        actorDelta = fullQuarterSweep ? monthsDelta : 3;
+      }
+    } else if (ci % 6 === semiSlot) {
+      actorDelta = 6;
+    }
+    if (actorDelta === 0) continue;
+    sharedAiCtx.monthsDelta = actorDelta;
     AutonomousAIBrain.act(
       c,
       w,
@@ -14828,9 +14922,11 @@ export function advanceV17GrandStrategyStep(
     );
   }
 
-  // 8. Advance & Resolve ALL Active Plots & Intrigue Schemes Monthly + Dynamic Secret Revelations
+  // 8. Advance & Resolve Active Plots & Intrigue Schemes Monthly + Staggered Secret Revelations (Slot 0)
   stepActivePlotsAndSchemes(w, monthsDelta, idx);
-  maybeRevealCharacterSecretsStep(w, monthsDelta, idx);
+  if (runCourtSlot) {
+    maybeRevealCharacterSecretsStep(w, stateDelta, idx);
+  }
 
   // 9. Civil War Resolution (ensure realmState doesn't remain stuck if no active war/faction exists)
   const hasRebelFaction = (w.factions || []).some((f) => f.ultimatumIssued);
@@ -14892,45 +14988,55 @@ export function advanceV17GrandStrategyStep(
     recalculateAllGravitas(w, postIdx);
   }
 
-  // 13. Political System Reforms, Anti-Corruption, Canon Law, Personal Unions & Feuds
-  stepGovernanceSystem(w);
-  ReligionEngine.stepCanonLawMonthly(w, monthsDelta);
-  stepPersonalUnionsMonthly(w, monthsDelta);
-  stepHouseFeudsMonthly(w);
+  // 13. Political System Reforms, Anti-Corruption, Canon Law, Personal Unions & Feuds (staggered quarterly slots)
+  if (runStatecraftSlot) {
+    stepGovernanceSystem(w, stateDelta);
+  }
+  if (runMindFaithSlot) {
+    ReligionEngine.stepCanonLawMonthly(w, stateDelta);
+    stepPersonalUnionsMonthly(w, stateDelta);
+  }
+  if (runCourtSlot) {
+    stepHouseFeudsMonthly(w, stateDelta);
+  }
 
   // 13B. Contextual Natural Events (AI auto-resolves unless user rules a country)
   stepNaturalWorldEvents(w, monthsDelta);
 
-  // 14. Macro-Statecraft: Topologically Sorted Trade Nodes, Estates, AE Coalitions & Monarch Lifestyles
-  TradeNodeEngine.stepTradeNodes(w, monthsDelta);
-  EstatesEngine.stepEstatesMonthly(w, monthsDelta);
-  AggressiveExpansionEngine.stepAEAndCoalitions(w, monthsDelta);
-  LifestylePerksEngine.stepMonarchLifestyleMonthly(w, monthsDelta);
-  if (monthsDelta >= 3 || (w.month || 1) % 3 === 1) {
-    const qSteps = Math.max(1, Math.round(monthsDelta / 3));
+  // 14. Macro-Statecraft: Topologically Sorted Trade Nodes, Estates, AE Coalitions & Monarch Lifestyles (Slot 2 quarterly)
+  if (runStatecraftSlot) {
+    TradeNodeEngine.stepTradeNodes(w, stateDelta);
+    EstatesEngine.stepEstatesMonthly(w, stateDelta);
+    AggressiveExpansionEngine.stepAEAndCoalitions(w, stateDelta);
+    LifestylePerksEngine.stepMonarchLifestyleMonthly(w, stateDelta);
+    for (const r of w.realms || []) {
+      if ((r.overextensionScore || 0) > 0) {
+        r.overextensionScore = Math.max(0, Math.round((r.overextensionScore! - 0.55 * stateDelta) * 10) / 10);
+      }
+    }
+  }
+  if (runMindFaithSlot) {
+    const qSteps = Math.max(1, Math.round(stateDelta / 3));
     stepTechnologyAndDiffusion(w, qSteps);
     stepCultureEvolutionQuarterly(w, qSteps);
     stepReligionDynamicsQuarterly(w, qSteps);
   }
-  for (const r of w.realms || []) {
-    if ((r.overextensionScore || 0) > 0) {
-      r.overextensionScore = Math.max(0, Math.round((r.overextensionScore! - 0.55 * monthsDelta) * 10) / 10);
-    }
-  }
 
   // 15. Staggered AI Autonomy Orchestrator (all 12 systems, unless caller runs stepAIAutonomy directly)
   if (!options?.skipAIAutonomy) {
-    stepAIAutonomy(w, { idx, monthsDelta });
+    stepAIAutonomy(w, { idx, monthsDelta, skipSyncLedger: true });
   }
   syncLedgerFromHistory(w);
 
-  // 16. Quarterly Crime Emergence, Cold Cases & Autonomous Court Trials
-  if (!options?.skipAutonomousJustice && (monthsDelta >= 3 || (w.month || 1) % 3 === 1)) {
+  // 16. Quarterly Crime Emergence, Cold Cases & Autonomous Court Trials (Slot 1)
+  if (!options?.skipAutonomousJustice && runMindFaithSlot) {
     stepAutonomousJustice(w, { idx, onKillCharacter: killCharacter });
   }
 
   // 16B. Periodic Post-Genesis High Saga Weaving from Major Historical Turning Points
-  maybeGenerateEmergentHighSaga(w);
+  if (runCourtSlot) {
+    maybeGenerateEmergentHighSaga(w);
+  }
 
   // 17. Final Debt Leverage, Crown Fisc, Market Clearing & Ledger Close
   // Runs LAST with a fresh WorldTickIndex so Trade Nodes, AI upgrades, wars, and succession all reconcile identically.

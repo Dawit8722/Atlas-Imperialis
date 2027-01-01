@@ -1306,13 +1306,14 @@ export function dismissBill(world: WorldState, billId: string): void {
  * Applies institutional reforms (anti-corruption, civil service efficiency, citizen participation,
  * minority power-sharing, crisis catalyst windows) to the living world.
  */
-export function stepGovernanceSystem(world: WorldState): void {
+export function stepGovernanceSystem(world: WorldState, monthsDelta: number = 1): void {
   ensureGovernanceInitialized(world);
   const ps = world.politicalSystem!;
   const prevHealth = world.governanceHealth!;
+  const stepScale = Math.max(1, monthsDelta);
 
   // 1. Check Crisis Catalysts ("Institutional Crises as Catalysts")
-  let catalystMonths = Math.max(0, (prevHealth.crisisCatalystMonths || 0) - 1);
+  let catalystMonths = Math.max(0, (prevHealth.crisisCatalystMonths || 0) - stepScale);
   let catalystReason = catalystMonths > 0 ? prevHealth.crisisCatalystReason : undefined;
 
   const hasUltimatum = (world.factions || []).some((f) => f.ultimatumIssued);
@@ -1341,8 +1342,8 @@ export function stepGovernanceSystem(world: WorldState): void {
       if (b.cultureId === ownerRealm.cultureId) {
         b.culturalGrievanceUnrest = 0;
       } else {
-        b.assimilationProgress = Math.min(100, (b.assimilationProgress || 0) + 0.6);
-        b.culturalGrievanceUnrest = Math.max(0, Math.round(((b.culturalGrievanceUnrest || 0) - 0.3) * 10) / 10);
+        b.assimilationProgress = Math.min(100, (b.assimilationProgress || 0) + 0.6 * stepScale);
+        b.culturalGrievanceUnrest = Math.max(0, Math.round(((b.culturalGrievanceUnrest || 0) - 0.3 * stepScale) * 10) / 10);
         if (b.assimilationProgress >= 100 && ownerRealm.cultureId) {
           b.minorityCultureId = b.cultureId;
           b.minorityCulture = b.culture;
@@ -1359,7 +1360,8 @@ export function stepGovernanceSystem(world: WorldState): void {
       if (ps.citizensAssembly === 'Sortition Citizens Assembly') unrestMod -= 1.2;
       if (ps.participatoryBudgeting === 'Participatory Budgeting') {
         unrestMod -= 1.6;
-        if (worldRand(world, 'gov_budget', b.id, 'participatory_dev') < 0.06) {
+        const devChance = 1 - Math.pow(1 - 0.06, stepScale);
+        if (worldRand(world, 'gov_budget', b.id, 'participatory_dev') < devChance) {
           b.developmentLevel = Math.min(100, (b.developmentLevel || 30) + 1);
         }
       }
@@ -1369,8 +1371,9 @@ export function stepGovernanceSystem(world: WorldState): void {
 
       if (ps.civilService === 'Merit-Based Civil Service' || ps.eGovernance === 'Open Data & E-Services') {
         const efficiencyGain =
-          (ps.civilService === 'Merit-Based Civil Service' ? 0.6 : 0) +
-          (ps.eGovernance === 'Open Data & E-Services' ? 0.5 : 0);
+          ((ps.civilService === 'Merit-Based Civil Service' ? 0.6 : 0) +
+            (ps.eGovernance === 'Open Data & E-Services' ? 0.5 : 0)) *
+          stepScale;
         b.treasury = Math.round(((b.treasury ?? 30) + efficiencyGain) * 10) / 10;
       }
     }
@@ -1388,7 +1391,7 @@ export function stepGovernanceSystem(world: WorldState): void {
     }
 
     if (unrestMod !== 0 && b.unrest !== undefined) {
-      b.unrest = Math.max(0, Math.min(100, Math.round((b.unrest + unrestMod) * 10) / 10));
+      b.unrest = Math.max(0, Math.min(100, Math.round((b.unrest + unrestMod * stepScale) * 10) / 10));
     }
   }
 
@@ -1405,7 +1408,7 @@ export function stepGovernanceSystem(world: WorldState): void {
       (ps.votingSystem === 'Proportional Representation' ? 0.5 : 0);
     for (const c of world.characters || []) {
       if (c.isAlive && c.realmId === primaryRealmId && c.id !== world.monarchId) {
-        c.loyalty = Math.min(100, (c.loyalty ?? 55) + loyaltyBoost * 0.5);
+        c.loyalty = Math.min(100, (c.loyalty ?? 55) + loyaltyBoost * 0.5 * stepScale);
       }
     }
   }
@@ -1446,8 +1449,9 @@ export function stepGovernanceSystem(world: WorldState): void {
         exhaustion * 0.5;
 
       let amendment: { title: string; desc: string } | undefined;
+      const resistChance = 1 - Math.pow(1 - Math.min(0.08, Math.max(0, (resistancePressure - 45) / 360)), stepScale);
 
-      if (resistancePressure >= 55 && rng() < Math.min(0.08, (resistancePressure - 45) / 360)) {
+      if (resistancePressure >= 55 && rng() < resistChance) {
         const lords = (world.characters || []).filter(
           (c) =>
             c.isAlive !== false &&

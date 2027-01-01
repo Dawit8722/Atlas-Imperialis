@@ -711,6 +711,10 @@ export interface Burg {
   lastBombardBreachYear?: number;
   censorshipUnrestScore?: number;
   constructionQueue?: ConstructionProject[];
+  /** Dev-governor: Dev at start of current year; organic growth clamped against it. */
+  devGovernorBaseline?: number;
+  /** Dev added by player decrees this year (exempt from the organic cap). */
+  decreeDevThisYear?: number;
 }
 
 export type ConstructionProjectKind = 'building' | 'ship' | 'rebuild' | 'grand_project';

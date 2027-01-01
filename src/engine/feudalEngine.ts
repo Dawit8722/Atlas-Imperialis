@@ -1538,15 +1538,25 @@ export function calculateBurgEconomicLedger(
   // Base tax: land revenue, poll taxes, civic charters, bespoke slot tax yields & mineral royalties
   const landModifier = Math.min(2.35, Math.max(0.65, area / 150));
   const mineRoyalty = getBurgMiningSummary(burg).monthlyTaxBonus;
-  const coreTaxBase = (popK * 2.1 + dev * 0.72) * landModifier * profile.taxEfficiencyMult;
-  const bespokeTaxPart = maint.taxBonus * 0.95 * profile.devastationMult;
+  // Capital without workers yields nothing: scale dev/slot/mine-derived revenue
+  // by the surviving workforce, living standards and granary state.
+  const workforceRatio = Math.min(1, popRaw / Math.max(1, burg.rollingPeakPop10Yr || popRaw));
+  const solFactor = Math.min(1.05, Math.max(0.5, (burg.standardOfLiving ?? 1.0) / 1.3));
+  const foodFactor =
+    burg.isStarving || burg.foodSecurity === 'FAMINE' ? 0.55
+      : burg.foodSecurity === 'RATIONED' ? 0.80
+      : burg.foodSecurity === 'STRAINED' ? 0.93
+      : 1.0;
+  const laborFactor = Math.max(0.25, workforceRatio * solFactor * foodFactor);
+  const coreTaxBase = (popK * 2.1 + dev * 0.72 * laborFactor) * landModifier * profile.taxEfficiencyMult;
+  const bespokeTaxPart = maint.taxBonus * 0.95 * profile.devastationMult * laborFactor;
   const baseTax = Math.round((coreTaxBase + bespokeTaxPart + mineRoyalty) * taxMult * 10) / 10;
 
   // Trade tolls: road/sea commerce, bourses, harbors, customs houses & commercial development
   const connectivity = burg.tradeConnectivity || (burg.tier === 'port' || burg.type.includes('Port') ? 1.4 : 1.0);
   const routeCount = burg.connectedRouteCount || 1;
   const tradeTolls =
-    Math.round((routeCount * 4.0 + dev * 0.62) * connectivity * profile.tradeVolumeMult * tradeMult * 10) / 10;
+    Math.round((routeCount * 4.0 + dev * 0.62) * connectivity * profile.tradeVolumeMult * tradeMult * laborFactor * 10) / 10;
 
   const isOccupied =
     opts?.isOccupied !== undefined
@@ -1571,10 +1581,14 @@ export function calculateBurgEconomicLedger(
   const garrisonUpkeep = burg.garrisonUpkeepGold ?? (Math.round(baseGarrison * 0.005 * 10) / 10);
 
   // Civic & infrastructure maintenance (real bespoke building upkeep + municipal works)
-  const civicMaintenance = Math.round((totalRevenue * 0.19 + maint.monthlyGoldUpkeep * 0.65) * 10) / 10;
+  // Upkeep is a FIXED cost of the built stock, not a tithe on income. Over-building
+  // now squeezes municipal margins instead of scaling harmlessly with revenue.
+  const civicMaintenance = Math.round((totalRevenue * 0.14 + maint.monthlyGoldUpkeep * 1.25) * 10) / 10;
 
   // Municipal administrative overhead (bailiff courts, guilds, weighmasters, scaled by dev)
-  const adminOverhead = Math.round((totalRevenue * 0.18 + (dev / 20) * 1.4) * 10) / 10;
+  // Superlinear administrative burden past Dev ~60: the diminishing-returns brake
+  // that stops Dev 95+ from being strictly better than Dev 60.
+  const adminOverhead = Math.round((totalRevenue * 0.14 + Math.pow(dev / 10, 1.6) * 1.8) * 10) / 10;
 
   // Total municipal expenses
   const totalExpenses = Math.round((titheToLiege + garrisonUpkeep + civicMaintenance + adminOverhead) * 10) / 10;

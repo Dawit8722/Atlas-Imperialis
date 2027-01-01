@@ -23,6 +23,7 @@ import { stepAiDeliberationMonthly } from './ai/deliberationPlanner';
 import { stepAiTheoryOfMindMonthly } from './ai/theoryOfMindEngine';
 import { CarryingCapacityEngine } from './carryingCapacityEngine';
 import { compactLongDead } from './v17/characterCompaction';
+import { applyDevelopmentGovernor } from './control/devGovernor';
 import { stepEpidemicSirMonthly } from './dynamics/epidemicSirEngine';
 import {
   stepCultureEthnogenesisMonthly,
@@ -1205,6 +1206,8 @@ function recordSimulationWarning(state: WorldState, message: string): void {
   }
 }
 
+const _unsettledEconomyMonths = new WeakMap<WorldState, number>();
+
 export function advanceTimelineMonths(
   currentState: WorldState,
   monthsToAdvance: number,
@@ -1229,7 +1232,9 @@ export function advanceTimelineMonths(
   for (let i = 0; i < safeMonths; i++) {
     try {
       const prevMonth = ((newState.month || 1) - 1) % 12;
+      let hadPlayerCommand = false;
       if (pendingQueue && pendingQueue.length > 0) {
+        hadPlayerCommand = true;
         const qRes = resolvePlayerCommandQueue(newState, pendingQueue);
         pendingQueue = undefined;
         if (qRes.lapsed.length > 0) {
@@ -1249,6 +1254,7 @@ export function advanceTimelineMonths(
           });
         }
       }
+      const tickIdx = buildWorldIndex(newState);
       advanceV17GrandStrategyStep(newState, {
         skipCaravanProgress: false,
         skipInit: true,
@@ -1256,20 +1262,24 @@ export function advanceTimelineMonths(
         skipAIAutonomy: true,
         skipAutonomousJustice: true,
         skipEconomySettlement: true,
+        sharedIdx: tickIdx,
       });
-      stepAIAutonomy(newState, { monthsDelta: 1 });
+      stepAIAutonomy(newState, { idx: tickIdx, monthsDelta: 1, skipSyncLedger: true });
       // Monthly ghost purge: orphan sieges, dead-war armies, stale occupations —
       // don't let them accumulate for the whole duration of a +25y jump.
       sanitizeWarsArmiesAndOccupations(newState);
       stepAiDeliberationMonthly(newState);
       stepAiTheoryOfMindMonthly(newState);
-      CarryingCapacityEngine.stepPopulationMigrationConservation(newState);
+      const tickMonth = Math.max(1, newState.month || 1);
+      if (tickMonth % 3 === 2) {
+        CarryingCapacityEngine.stepPopulationMigrationConservation(newState);
+        stepMarketPriceElasticityMonthly(newState);
+      }
       stepEpidemicSirMonthly(newState);
       stepCultureEthnogenesisMonthly(newState);
       stepReligionSchismCascadeMonthly(newState);
       stepTechDiffusionAndLeaksMonthly(newState);
       stepClimateMarkovChainsMonthly(newState);
-      stepMarketPriceElasticityMonthly(newState);
       const activePlugins = getActiveOptionalPlugins(newState);
       if (activePlugins.length > 0) {
         for (const plugin of activePlugins) {
@@ -1287,28 +1297,39 @@ export function advanceTimelineMonths(
           }
         }
       }
-      if ((newState.month || 1) % 3 === 1) {
+      if (tickMonth % 3 === 1) {
         stepDelegatedCouncilPortfolios(newState);
-        const justiceIdx = buildWorldIndex(newState);
-        stepAutonomousJustice(newState, { idx: justiceIdx, onKillCharacter: killCharacter });
+        stepAutonomousJustice(newState, { idx: tickIdx, onKillCharacter: killCharacter });
       }
-      const nextMonth = ((newState.month || 1) - 1) % 12;
+      const nextMonth = (tickMonth - 1) % 12;
 
       // Sync season cleanly from canonical 12-month cycle (1-3 Spring, 4-6 Summer, 7-9 Autumn, 10-12 Winter)
       newState.currentSeason =
         nextMonth < 3 ? 'Spring' : nextMonth < 6 ? 'Summer' : nextMonth < 9 ? 'Autumn' : 'Winter';
 
       // Year rollover strictly when month 12 wraps to month 1
+      let rolledThisIter = false;
       if (nextMonth < prevMonth) {
         yearRolled = true;
+        rolledThisIter = true;
         newState.currentYear += 1;
         runAnnualLifeAndPolitics(newState, newState.currentYear, prng, newEvents, true);
-        // PERF3: release runtime state of long-dead characters (2y in low-RAM mode, 8y standard).
-        compactLongDead(newState, compactYears);
+        // PERF3: release runtime state of characters dead >= 25 years.
+        compactLongDead(newState);
+        // SLOW-BUILD: clamp organic settlement dev growth once per year.
+        applyDevelopmentGovernor(newState);
       }
 
-      // Settle Crown Fisc, General Ledger & Cash Flow LAST so all monthly/annual events reconcile cleanly
-      processDebtLeverageAndDefaults(newState, 1);
+      // Settle Crown Fisc, General Ledger & Cash Flow on staggered Slot 2 (quarterly, exact accumulated months)
+      // or immediately after a player command decree / year rollover so treasury always stays crisp and exact.
+      const ecoAccum = (_unsettledEconomyMonths.get(newState) || 0) + 1;
+      const shouldSettleEconomy = tickMonth % 3 === 2 || hadPlayerCommand || ecoAccum >= 3;
+      if (shouldSettleEconomy) {
+        processDebtLeverageAndDefaults(newState, ecoAccum, rolledThisIter ? buildWorldIndex(newState) : tickIdx);
+        _unsettledEconomyMonths.set(newState, 0);
+      } else {
+        _unsettledEconomyMonths.set(newState, ecoAccum);
+      }
       consecutiveMonthErrors = 0;
     } catch (err) {
       consecutiveMonthErrors += 1;
@@ -1390,6 +1411,7 @@ export function advanceTimeline(
       const isLastYear = y === targetYear;
       runAnnualLifeAndPolitics(newState, y, prng, newEvents, isLastYear);
       compactLongDead(newState);
+      applyDevelopmentGovernor(newState);
       stepDelegatedCouncilPortfolios(newState);
       // Settle final period of the year AFTER annual events (Tournaments, Trade Fairs, Knightings)
       processDebtLeverageAndDefaults(newState, monthsPerStep);
