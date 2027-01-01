@@ -877,8 +877,10 @@ function getSmoothTerrainCanvases(
     geometryKey,
     colorKey,
   });
+  const maxCacheEntries =
+    typeof document !== 'undefined' && document.documentElement?.dataset?.perf === 'legacy' ? 2 : 4;
   if (webglResult) {
-    while (smoothTerrainCanvasCache.size >= 8) {
+    while (smoothTerrainCanvasCache.size >= maxCacheEntries) {
       const firstKey = smoothTerrainCanvasCache.keys().next().value;
       if (firstKey === undefined) break;
       const evicted = smoothTerrainCanvasCache.get(firstKey);
@@ -1225,7 +1227,7 @@ function getSmoothTerrainCanvases(
   oceanCtx.putImageData(oceanImg, 0, 0);
   landCtx.putImageData(landImg, 0, 0);
 
-  while (smoothTerrainCanvasCache.size >= 8) {
+  while (smoothTerrainCanvasCache.size >= maxCacheEntries) {
     const firstKey = smoothTerrainCanvasCache.keys().next().value;
     if (firstKey === undefined) break;
     const evicted = smoothTerrainCanvasCache.get(firstKey);

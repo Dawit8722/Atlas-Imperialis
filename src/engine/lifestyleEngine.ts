@@ -1065,22 +1065,44 @@ export interface RealmEffectiveMasteriesResult {
   activeContributors: Array<{ id: string; name: string; role: string; factor: number; masteries: string[] }>;
 }
 
+const realmMasteryCache = new WeakMap<
+  WorldState,
+  { key: string; map: Map<string, RealmEffectiveMasteriesResult> }
+>();
+
+function computeRealmMasteryCacheKey(w: WorldState): string {
+  return `${w.currentYear || 0}|${w.month || 0}|c${w.characters?.length || 0}|s${w.courtScholars?.length || 0}`;
+}
+
 export function getRealmEffectiveMasteries(
   realm: Realm | undefined,
   w: WorldState,
   precomputedChars?: Character[]
 ): RealmEffectiveMasteriesResult {
-  const weights = new Map<string, number>();
-  const activeContributors: Array<{ id: string; name: string; role: string; factor: number; masteries: string[] }> = [];
-
   if (!realm) {
     return {
-      weights,
+      weights: new Map<string, number>(),
       has: () => false,
       strength: () => 0,
-      activeContributors,
+      activeContributors: [],
     };
   }
+
+  // Fast tick-scoped memo keyed by world date, population/scholar counts, and ruler/mastery signature
+  // so callers inside carryingCapacity/economy/warfare don't rescan all characters thousands of times/month.
+  const tickKey = computeRealmMasteryCacheKey(w);
+  let bucket = realmMasteryCache.get(w);
+  if (!bucket || bucket.key !== tickKey) {
+    bucket = { key: tickKey, map: new Map() };
+    realmMasteryCache.set(w, bucket);
+  }
+  if (!precomputedChars) {
+    const cached = bucket.map.get(realm.id);
+    if (cached) return cached;
+  }
+
+  const weights = new Map<string, number>();
+  const activeContributors: Array<{ id: string; name: string; role: string; factor: number; masteries: string[] }> = [];
 
   const realmChars =
     precomputedChars ||
@@ -1145,7 +1167,7 @@ export function getRealmEffectiveMasteries(
     }
   }
 
-  return {
+  const result: RealmEffectiveMasteriesResult = {
     weights,
     has: (masteryId: string) => {
       const mapped = LEGACY_PERK_MIGRATION[masteryId] || masteryId;
@@ -1157,6 +1179,10 @@ export function getRealmEffectiveMasteries(
     },
     activeContributors,
   };
+  if (!precomputedChars) {
+    bucket.map.set(realm.id, result);
+  }
+  return result;
 }
 
 export function getRealmLifestyleModifierSummary(
@@ -1749,11 +1775,18 @@ export function stepLifestyleAndScholarsMonthly(w: WorldState, monthsDelta = 1):
       ch.lifestyleXp = Math.min(900, Math.round(((ch.lifestyleXp || 0) + councilGain) * 10) / 10);
 
       // AI councilors gradually unlock up to 3 masteries when genuinely eligible
-      if (cst.masteries.length < 3) {
+      if (cst.masteries.length < 3 && isCharacterCapableForMastery(ch)) {
+        const ownedSet = new Set(cst.masteries);
+        const domXp = cst.domainXp?.[cDom] ?? 0;
+        const xpCurrent = Math.round(Math.max(domXp, ch.lifestyleXp || 0));
         const candidate = MASTERY_CATALOG.find((m) => {
-          if (m.domain !== cDom || m.tier > 3 || cst.masteries.includes(m.id)) return false;
-          const status = getMasteryUnlockStatus(ch, m, w);
-          return status.canUnlock;
+          if (m.domain !== cDom || m.tier > 3 || ownedSet.has(m.id)) return false;
+          // Fast numeric/state pre-checks avoid calling computeLifestyleXpBreakdown (which scans all characters/burgs)
+          if (xpCurrent < m.xpCost) return false;
+          if (!getMasteryPrereqInfo(m, ownedSet).met) return false;
+          if (getMasteryCooldownRemainingYears(ch, m, w.currentYear) > 0) return false;
+          if (m.deedGate && !m.deedGate(ch, w)) return false;
+          return true;
         });
         if (candidate) {
           unlockMasteryForCharacter(ch, candidate.id, w);

@@ -128,7 +128,7 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
 
   useEffect(() => {
     if (!visible) return;
-    setAmbientScene(backdropId);
+    setAmbientScene(getLandingBackdropSpec(backdropId).ambientScene);
   }, [visible, backdropId]);
 
   const activeBackdrop = getLandingBackdropSpec(backdropId);

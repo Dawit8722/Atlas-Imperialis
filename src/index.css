@@ -536,6 +536,135 @@
   will-change: transform, opacity;
 }
 
+@keyframes backdrop-snow-fall {
+  0% {
+    transform: translate3d(0px, -24px, 0);
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.78;
+  }
+  50% {
+    transform: translate3d(-18px, 140px, 0);
+    opacity: 0.65;
+  }
+  88% {
+    opacity: 0.55;
+  }
+  100% {
+    transform: translate3d(-34px, 310px, 0);
+    opacity: 0;
+  }
+}
+
+@keyframes backdrop-rain-fall {
+  0% {
+    transform: translate3d(18px, -110px, 0);
+    opacity: 0;
+  }
+  14% {
+    opacity: 0.42;
+  }
+  86% {
+    opacity: 0.36;
+  }
+  100% {
+    transform: translate3d(-52px, 520px, 0);
+    opacity: 0;
+  }
+}
+
+@keyframes backdrop-dust-drift {
+  0% {
+    transform: translate3d(0px, 12px, 0) scale(0.8);
+    opacity: 0;
+  }
+  25% {
+    opacity: 0.72;
+  }
+  65% {
+    transform: translate3d(-14px, -26px, 0) scale(1.08);
+    opacity: 0.58;
+  }
+  100% {
+    transform: translate3d(10px, -58px, 0) scale(0.75);
+    opacity: 0;
+  }
+}
+
+@keyframes backdrop-water-shimmer {
+  0%, 100% {
+    transform: translateX(-6px) scaleX(0.92);
+    opacity: 0.28;
+  }
+  50% {
+    transform: translateX(8px) scaleX(1.1);
+    opacity: 0.72;
+  }
+}
+
+@keyframes backdrop-beam-pulse {
+  0%, 100% {
+    opacity: 0.32;
+  }
+  50% {
+    opacity: 0.62;
+  }
+}
+
+@keyframes backdrop-glint {
+  0%, 72%, 100% {
+    transform: scale(0.5);
+    opacity: 0;
+  }
+  82% {
+    transform: scale(1.25);
+    opacity: 0.92;
+  }
+  92% {
+    transform: scale(0.7);
+    opacity: 0.18;
+  }
+}
+
+.backdrop-snow-fall {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: backdrop-snow-fall 9s linear infinite;
+  will-change: transform, opacity;
+}
+
+.backdrop-rain-fall {
+  animation: backdrop-rain-fall 1.35s linear infinite;
+  will-change: transform, opacity;
+}
+
+.backdrop-dust-drift {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: backdrop-dust-drift 7.5s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.backdrop-water-shimmer {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: backdrop-water-shimmer 3.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.backdrop-beam-pulse {
+  animation: backdrop-beam-pulse 6.5s ease-in-out infinite;
+  will-change: opacity;
+}
+
+.backdrop-glint {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: backdrop-glint 5.6s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
 @keyframes realmsmith-compass-seek {
   0%, 100% {
     transform: rotate(-18deg);
@@ -634,7 +763,13 @@
   .candle-room-glow,
   .candle-ember,
   .cabin-mist-drift,
-  .star-twinkle {
+  .star-twinkle,
+  .backdrop-snow-fall,
+  .backdrop-rain-fall,
+  .backdrop-dust-drift,
+  .backdrop-water-shimmer,
+  .backdrop-beam-pulse,
+  .backdrop-glint {
     animation: none !important;
   }
 }

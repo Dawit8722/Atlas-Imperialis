@@ -1543,6 +1543,8 @@ export default function App() {
   const simSpeedRef = useRef(simSpeed);
   simSpeedRef.current = simSpeed;
   const monthAccumRef = useRef(0);
+  const dayStepAccumRef = useRef(0);
+  const DAYS_PER_MONTH = 30;
   useEffect(() => {
     seasonPhaseRef.current = seasonPhase;
   }, [seasonPhase]);
@@ -1614,13 +1616,9 @@ export default function App() {
       isSteppingRef.current = true;
 
       try {
-        // At 1x speed: 1 month = 1.0s (12s per year); scales proportionally by simSpeed (0.5x..4x)
-        const speed = Math.max(0.25, simSpeedRef.current || 1);
-        const totalAccum = monthAccumRef.current + dtSec * speed;
-        const wholeMonths = Math.floor(totalAccum);
-        const remainder = totalAccum - wholeMonths;
-        monthAccumRef.current = Math.min(remainder, 0.999);
-
+        const rawSpeed = simSpeedRef.current || 1;
+        const speed = Math.max(0.25, rawSpeed);
+        const isDayMode = speed <= 0.5;
         const curWorld = worldRef.current;
         const isHidden = typeof document !== 'undefined' && document.hidden;
         const prefs = uxPrefsRef.current;
@@ -1629,13 +1627,73 @@ export default function App() {
         const activeRules: AutoPauseRules = isEffectiveObserver
           ? prefs.autoPauseObserver
           : prefs.autoPauseRuler;
-        if (wholeMonths > 0) {
+
+        let monthsToAdvance = 0;
+        let nextRemainder = monthAccumRef.current;
+        let forceProgressSync = false;
+
+        if (isDayMode) {
+          // At 0.5x speed: strictly step day-by-day (1 day per ~160ms, rolling over after Day 30).
+          const DAY_STEP_SEC = 0.16;
+          dayStepAccumRef.current += dtSec;
+          if (dayStepAccumRef.current >= DAY_STEP_SEC) {
+            dayStepAccumRef.current = 0;
+            const curDay = Math.min(
+              DAYS_PER_MONTH,
+              Math.max(1, Math.floor(monthAccumRef.current * DAYS_PER_MONTH + 1e-6) + 1)
+            );
+            if (curDay >= DAYS_PER_MONTH) {
+              monthsToAdvance = 1;
+              nextRemainder = 0;
+              monthAccumRef.current = 0;
+            } else {
+              nextRemainder = curDay / DAYS_PER_MONTH;
+              monthAccumRef.current = Math.min(nextRemainder, 0.999);
+              forceProgressSync = true;
+            }
+          }
+        } else {
+          dayStepAccumRef.current = 0;
+          // At 1x speed: 1 month = 1.0s, strictly advancing 1 month at a time (never multi-month jumps).
+          // At 2x/4x speeds: scale proportionally with per-tick cap matched to speed.
+          const totalAccum = monthAccumRef.current + dtSec * speed;
+          const wholeMonths = Math.floor(totalAccum);
+          if (wholeMonths > 0) {
+            const maxStep = speed <= 1 ? 1 : Math.min(4, Math.round(speed));
+            monthsToAdvance = Math.min(maxStep, wholeMonths);
+            nextRemainder = speed <= 1 ? 0 : Math.min(totalAccum - wholeMonths, 0.999);
+            monthAccumRef.current = nextRemainder;
+          } else {
+            nextRemainder = Math.min(totalAccum, 0.999);
+            monthAccumRef.current = nextRemainder;
+          }
+        }
+
+        if (monthsToAdvance > 0) {
           try {
-            const safeStep = Math.min(4, wholeMonths);
-            const stepped = advanceTimelineMonths(curWorld, safeStep, { mutateInPlace: true });
-          stepped.burgRevision = (stepped.burgRevision || 0) + 1;
-          const updated = { ...stepped };
-            const nextPhase = computeCanonicalPhase(updated.month, remainder);
+            let prevBurgSig = 0;
+            const prevBurgs = curWorld.burgs || [];
+            for (let bi = 0; bi < prevBurgs.length; bi++) {
+              const b = prevBurgs[bi];
+              const popTier = (b.population || 0) >= 25000 ? 3 : (b.population || 0) >= 8000 ? 2 : (b.population || 0) >= 2000 ? 1 : 0;
+              const ownerHash = b.stateId ? b.stateId.charCodeAt(b.stateId.length - 1) : 0;
+              prevBurgSig = (prevBurgSig * 31 + popTier + ownerHash * 7 + (b.isCapital ? 13 : 0)) | 0;
+            }
+            const prevBurgCount = prevBurgs.length;
+            const stepped = advanceTimelineMonths(curWorld, monthsToAdvance, { mutateInPlace: true });
+            const nextBurgs = stepped.burgs || [];
+            let nextBurgSig = 0;
+            for (let bi = 0; bi < nextBurgs.length; bi++) {
+              const b = nextBurgs[bi];
+              const popTier = (b.population || 0) >= 25000 ? 3 : (b.population || 0) >= 8000 ? 2 : (b.population || 0) >= 2000 ? 1 : 0;
+              const ownerHash = b.stateId ? b.stateId.charCodeAt(b.stateId.length - 1) : 0;
+              nextBurgSig = (nextBurgSig * 31 + popTier + ownerHash * 7 + (b.isCapital ? 13 : 0)) | 0;
+            }
+            if (nextBurgs.length !== prevBurgCount || nextBurgSig !== prevBurgSig) {
+              stepped.burgRevision = (stepped.burgRevision || 0) + 1;
+            }
+            const updated = { ...stepped };
+            const nextPhase = computeCanonicalPhase(updated.month, nextRemainder);
             const nextSeason = computeSeasonalState(nextPhase, undefined, updated.settings?.climateTemplate).currentSeason;
             const seasonChanged = nextSeason !== prevSeasonRef.current;
             prevSeasonRef.current = nextSeason;
@@ -1670,8 +1728,10 @@ export default function App() {
             }
             worldRef.current = updated;
             lastProgressSyncAtRef.current = now;
+            // Reset clock baseline after heavy step so simulation compute time never triggers multi-month catch-up
+            lastTickAt = Date.now();
             startTransition(() => {
-              setMonthProgress(remainder);
+              setMonthProgress(nextRemainder);
               setSeasonPhase(nextPhase);
               setWorld(updated);
             });
@@ -1680,13 +1740,13 @@ export default function App() {
             setPauseReason('Paused after simulation error');
             setIsPlaying(false);
           }
-        } else if (!isHidden && now - lastProgressSyncAtRef.current >= 220) {
+        } else if (!isHidden && (forceProgressSync || now - lastProgressSyncAtRef.current >= 220)) {
           // Skip purely visual sub-month progress bar repaints while tab is hidden
           lastProgressSyncAtRef.current = now;
-          const nextPhase = computeCanonicalPhase(curWorld.month, remainder);
+          const nextPhase = computeCanonicalPhase(curWorld.month, nextRemainder);
           seasonPhaseRef.current = nextPhase;
           startTransition(() => {
-            setMonthProgress(remainder);
+            setMonthProgress(nextRemainder);
             setSeasonPhase(nextPhase);
           });
         }
@@ -3815,6 +3875,7 @@ export default function App() {
           <TimelineBar
             currentYear={world.currentYear}
             currentMonth={world.month || 1}
+            currentDay={Math.min(30, Math.max(1, Math.floor(monthProgress * 30 + 1e-6) + 1))}
             monthProgress={monthProgress}
             currentSeason={seasonalState.currentSeason}
             onCycleSeason={() => {

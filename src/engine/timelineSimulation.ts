@@ -1218,6 +1218,11 @@ export function advanceTimelineMonths(
   let preRulers = new Map((newState.realms || []).map((r) => [r.id, r.rulerId]));
   let pendingQueue = options?.commandQueue ? [...options.commandQueue] : undefined;
 
+  const isLowRamMode =
+    typeof document !== 'undefined' && document.documentElement?.dataset?.perf === 'legacy';
+  const compactYears = isLowRamMode ? 2 : 8;
+  let yearRolled = false;
+
   const safeMonths = Math.max(1, Math.min(600, Math.round(monthsToAdvance || 1)));
   newState.month = newState.month || 1;
   let consecutiveMonthErrors = 0;
@@ -1295,10 +1300,11 @@ export function advanceTimelineMonths(
 
       // Year rollover strictly when month 12 wraps to month 1
       if (nextMonth < prevMonth) {
+        yearRolled = true;
         newState.currentYear += 1;
         runAnnualLifeAndPolitics(newState, newState.currentYear, prng, newEvents, true);
-        // PERF3: release runtime state of characters dead >= 25 years.
-        compactLongDead(newState);
+        // PERF3: release runtime state of long-dead characters (2y in low-RAM mode, 8y standard).
+        compactLongDead(newState, compactYears);
       }
 
       // Settle Crown Fisc, General Ledger & Cash Flow LAST so all monthly/annual events reconcile cleanly
@@ -1331,7 +1337,9 @@ export function advanceTimelineMonths(
   if (newEvents.length > 0) {
     newState.history = mergeAndPruneHistory(newState.history, newEvents, 1200, newState);
   }
-  newState.loreEntities = refreshLoreEntities(newState);
+  if (yearRolled || safeMonths >= 12 || !newState.loreEntities || newState.loreEntities.length === 0) {
+    newState.loreEntities = refreshLoreEntities(newState);
+  }
   return newState;
 }
 

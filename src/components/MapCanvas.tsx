@@ -666,7 +666,9 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const dpr = Math.min(2.5, Math.max(1.0, window.devicePixelRatio || 1));
+    const isLegacyPerf =
+      typeof document !== 'undefined' && document.documentElement?.dataset?.perf === 'legacy';
+    const dpr = isLegacyPerf ? 1.0 : Math.min(2.0, Math.max(1.0, window.devicePixelRatio || 1));
     const targetW = Math.max(1, Math.round(viewport.w * dpr));
     const targetH = Math.max(1, Math.round(viewport.h * dpr));
 
@@ -996,7 +998,9 @@ export const MapCanvas = React.memo(React.forwardRef<MapCanvasHandle, MapCanvasP
       const dt = state.isPlaying ? rawDt * (state.simSpeed || 1) : 0;
       animTime += dt;
 
-      const dpr = Math.min(2.5, Math.max(1.0, window.devicePixelRatio || 1));
+      const isLegacyPerf =
+        typeof document !== 'undefined' && document.documentElement?.dataset?.perf === 'legacy';
+      const dpr = isLegacyPerf ? 1.0 : Math.min(2.0, Math.max(1.0, window.devicePixelRatio || 1));
       const curVp = viewportRef.current;
       const curPan = panRef.current;
       const curZoom = zoomRef.current;

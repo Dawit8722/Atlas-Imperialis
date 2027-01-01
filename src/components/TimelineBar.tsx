@@ -25,6 +25,7 @@ import { playSfx, toggleSoundEnabled, useSoundSettings } from '../utils/soundEng
 interface TimelineBarProps {
   currentYear: number;
   currentMonth?: number;
+  currentDay?: number;
   monthProgress?: number;
   currentSeason?: Season;
   onCycleSeason?: () => void;
@@ -75,6 +76,7 @@ const SIM_SPEED_OPTIONS = [0.5, 1, 2, 4] as const;
 export const TimelineBar: React.FC<TimelineBarProps> = ({
   currentYear,
   currentMonth = 1,
+  currentDay = 1,
   monthProgress = 0,
   currentSeason = 'Spring',
   onCycleSeason,
@@ -142,6 +144,11 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
               >
                 <SeasonIcon className={`w-3.5 h-3.5 shrink-0 ${seasonMeta.colorClass}`} />
                 <span>{monthLabel}</span>
+                {simSpeed <= 0.5 && (
+                  <span className="font-mono text-[11px] font-medium text-amber-200/90 tabular-nums min-w-[3.4rem] text-left">
+                    Day {currentDay}
+                  </span>
+                )}
                 <span className="hidden sm:inline font-mono text-[10px] text-stone-400 tabular-nums">
                   ({monthIndex + 1}/12)
                 </span>
@@ -284,6 +291,15 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
                   key={spd}
                   type="button"
                   disabled={isBuilderMode}
+                  title={
+                    isBuilderMode
+                      ? lockedTitle
+                      : spd <= 0.5
+                      ? '0.5× — Advances day by day'
+                      : spd === 1
+                      ? '1× — Advances 1 month at a time'
+                      : `${spd}× — Faster simulation`
+                  }
                   onClick={() => {
                     if (isBuilderMode) return;
                     playSfx('click');

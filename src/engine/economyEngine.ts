@@ -2410,10 +2410,15 @@ export function recordRealmJournalEntry(
     memo: entry.memo,
     counterparty: entry.counterparty,
   });
-  const cutoffYear = (world.currentYear || 1042) - 20;
-  if (budget.financialJournal.length > 2600) {
+  const isLowRam =
+    typeof document !== 'undefined' && document.documentElement?.dataset?.perf === 'legacy';
+  const maxYears = isLowRam ? 2 : 5;
+  const maxTrigger = isLowRam ? 280 : 700;
+  const maxKeep = isLowRam ? 240 : 600;
+  const cutoffYear = (world.currentYear || 1042) - maxYears;
+  if (budget.financialJournal.length > maxTrigger) {
     const filtered = budget.financialJournal.filter((je) => je.year >= cutoffYear);
-    budget.financialJournal = filtered.length > 2400 ? filtered.slice(-2400) : filtered;
+    budget.financialJournal = filtered.length > maxKeep ? filtered.slice(-maxKeep) : filtered;
   }
 }
 
@@ -4097,6 +4102,16 @@ export function getActiveProductionRecipes(): Record<string, ProductionRecipe> {
   return out;
 }
 
+const recipesListCache = new WeakMap<object, ReturnType<typeof Object.values>>();
+function getCachedRecipesList<T extends Record<string, unknown>>(recipes: T): Array<T[keyof T]> {
+  let list = recipesListCache.get(recipes) as Array<T[keyof T]> | undefined;
+  if (!list) {
+    list = Object.values(recipes) as Array<T[keyof T]>;
+    recipesListCache.set(recipes, list);
+  }
+  return list;
+}
+
 export function processDebtLeverageAndDefaults(
   world: WorldState,
   monthsDelta: number = 1,
@@ -4105,7 +4120,7 @@ export function processDebtLeverageAndDefaults(
   const r1 = (n: number) => Math.round((Number.isFinite(n) ? n : 0) * 10) / 10;
   const economy = ensureEconomy(world);
   const activeRecipes = getActiveProductionRecipes();
-  const activeRecipesList = Object.values(activeRecipes);
+  const activeRecipesList = getCachedRecipesList(activeRecipes);
   const activeCommodities = getActiveCommodities();
   const idx = sharedIdx || buildWorldIndex(world);
 

@@ -434,7 +434,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       Simulation Speed
                     </h3>
                     <p className="mt-1 text-xs text-stone-400">
-                      Controls how quickly monthly ticks advance when unpaused.
+                      0.5× advances day by day, 1× advances 1 month at a time, and 2×/4× run faster.
                     </p>
                   </div>
                   <div className="grid grid-cols-4 gap-2">

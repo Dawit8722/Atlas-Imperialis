@@ -14220,6 +14220,7 @@ export function advanceV17GrandStrategyStep(
     skipAIAutonomy?: boolean;
     skipAutonomousJustice?: boolean;
     skipEconomySettlement?: boolean;
+    sharedIdx?: WorldTickIndex;
   }
 ): WorldState {
   const w = options?.skipInit ? world : ensureV17WorldInitialized(world);
@@ -14233,7 +14234,7 @@ export function advanceV17GrandStrategyStep(
     }
   }
 
-  const idx = buildWorldIndex(w);
+  const idx = options?.sharedIdx || buildWorldIndex(w);
 
   // 1. Geography & Spatial Travel
   GeographyAndTravelEngine.step(w, monthsDelta);
@@ -14274,7 +14275,6 @@ export function advanceV17GrandStrategyStep(
   stepPopularRevoltsMonthly(w, monthsDelta);
   stepSecededRealmAmbition(w, idx);
   stepPendingRipplesMonthly(w);
-  syncLedgerFromHistory(w);
 
   // 6. Lust, Dynasty, Tavern Fellowship, Psycho-Environment, D1 Regulation, AI Marriages & Solvent Peacetime Reinforcement
   for (const c of idx.livingChars) {
@@ -14547,6 +14547,8 @@ export function advanceV17GrandStrategyStep(
   let fallbackUsedHouses: Set<string> | null = null;
   let fallbackReg: WorldNameRegistry | null = null;
   let fallbackUsedHeraldry: Set<string> | null = null;
+  let royalHouseLowerSet: Set<string> | null = null;
+  let livingCountByLowerHouse: Map<string, number> | null = null;
 
   for (const landedLord of landedSingleSuitors) {
     if (tryArrangeFromPool(landedLord, true)) continue;
@@ -14595,18 +14597,25 @@ export function advanceV17GrandStrategyStep(
         : '';
       let peerHouseOverCap = false;
       if (peerHouseName && peerHouseName !== 'commoners') {
-        const peerIsRoyal = Boolean(w.realms?.some((r) => r.rulerId && w.characters?.some((c) => c.id === r.rulerId && sanitizeHouseName(c.houseName).toLowerCase() === peerHouseName)));
-        const peerCap = peerIsRoyal ? 55 : 38;
-        let peerLiving = 0;
-        for (const ch of w.characters || []) {
-          if (ch.isAlive !== false && sanitizeHouseName(ch.houseName).toLowerCase() === peerHouseName) {
-            peerLiving++;
-            if (peerLiving >= peerCap) {
-              peerHouseOverCap = true;
-              break;
+        if (!royalHouseLowerSet) {
+          royalHouseLowerSet = new Set<string>();
+          for (const r of w.realms || []) {
+            const ruler = r.rulerId ? idx.charById.get(r.rulerId) : undefined;
+            if (ruler?.houseName) {
+              const rh = sanitizeHouseName(ruler.houseName).toLowerCase();
+              if (rh) royalHouseLowerSet.add(rh);
             }
           }
         }
+        if (!livingCountByLowerHouse) {
+          livingCountByLowerHouse = new Map<string, number>();
+          for (const ch of idx.livingChars) {
+            const lh = sanitizeHouseName(ch.houseName).toLowerCase();
+            if (lh) livingCountByLowerHouse.set(lh, (livingCountByLowerHouse.get(lh) || 0) + 1);
+          }
+        }
+        const peerCap = royalHouseLowerSet.has(peerHouseName) ? 55 : 38;
+        peerHouseOverCap = (livingCountByLowerHouse.get(peerHouseName) || 0) >= peerCap;
       }
       const pHouse =
         existingPeerHouse?.houseName && !peerHouseOverCap
