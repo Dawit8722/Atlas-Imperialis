@@ -33,6 +33,7 @@ import {
 import type { ActiveWar, RecentBattleMarker, SiegeState } from '../types/warfare';
 import { getCachedHeraldryCanvasImage } from '../utils/heraldryBridge';
 import { computeSeasonalState, blend4Colors, lerpColorHex } from './weatherSimulation';
+import { renderSmoothTerrainWebGL2 } from './webglTerrainRenderer';
 import {
   buildHydraulicRiverNetwork,
   customRiverToChain,
@@ -848,6 +849,51 @@ function getSmoothTerrainCanvases(
 
   const rw = 1200;
   const rh = 840;
+  const grid = getMeshSpatialGrid(mesh, width, height);
+  const packIceActive = seasonal.packIceAlpha > 0.35;
+
+  // Attempt hardware-accelerated WebGL2 smooth terrain synthesis first;
+  // falls back transparently to the exact CPU Canvas2D path below (and in Potato Mode).
+  const geometryKey = `${numRegions}|${Math.round(r_x[0] * 10)}|${elevSig}|p${options.paintRevision || 0}|${width}x${height}`;
+  const colorKey = `${geometryKey}|${layerMode}|${theme.id}|${seaLevel.toFixed(3)}|${seasonBucket}|${densitySig}|${climateSig}`;
+  const webglResult = renderSmoothTerrainWebGL2({
+    mesh,
+    sim,
+    grid,
+    regionRgb,
+    width,
+    height,
+    rw,
+    rh,
+    seaLevel,
+    snowline: seasonal.snowline,
+    packIceActive,
+    oceanStops: theme.oceanStops,
+    hatchOcean: !!theme.hatchOcean,
+    themeId: theme.id,
+    isDensityMode: !!options.activeLayers.density,
+    isPopulationMode: activeMapMode === 'population',
+    useUniformThematicBase,
+    geometryKey,
+    colorKey,
+  });
+  if (webglResult) {
+    while (smoothTerrainCanvasCache.size >= 8) {
+      const firstKey = smoothTerrainCanvasCache.keys().next().value;
+      if (firstKey === undefined) break;
+      const evicted = smoothTerrainCanvasCache.get(firstKey);
+      if (evicted) {
+        evicted.ocean.width = 0;
+        evicted.ocean.height = 0;
+        evicted.land.width = 0;
+        evicted.land.height = 0;
+      }
+      smoothTerrainCanvasCache.delete(firstKey);
+    }
+    smoothTerrainCanvasCache.set(cacheKey, webglResult);
+    return webglResult;
+  }
+
   const scaleX = width / rw;
   const scaleY = height / rh;
 
@@ -865,7 +911,6 @@ function getSmoothTerrainCanvases(
   const landImg = landCtx.createImageData(rw, rh);
   const lData = landImg.data;
 
-  const grid = getMeshSpatialGrid(mesh, width, height);
   const { cols, rows, cellW, cellH, buckets } = grid;
   const sigmaOcean = 180;
   // Tighter quartic color kernel keeps biome edges crisp & organic without airbrushed mushing,
@@ -876,7 +921,6 @@ function getSmoothTerrainCanvases(
   const kernelRadius = Math.min(cellW, cellH) * 0.99;
   const kernelR2 = kernelRadius * kernelRadius;
   const coldThresholdY = height * 0.36;
-  const packIceActive = seasonal.packIceAlpha > 0.35;
   const landElevGrid = new Float32Array(rw * rh);
 
   for (let py = 0; py < rh; py++) {
