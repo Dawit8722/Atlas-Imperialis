@@ -6060,6 +6060,15 @@ export class ClaimAndWarEngine {
     }
     const holding = w.holdings?.find((h) => h.id === claim.holdingId);
     if (!holding || !holding.ownerId) return { won: false, summary: 'Holding has no ruler.' };
+    // D1: the 12-year contest cooldown written at peace was only read by
+    // fabricateClaim. Enforce it here too, or ancestral/de jure claims re-war
+    // the same city every time the 8-year truce lapses.
+    if ((holding.contestCooldownUntilYear || 0) > (w.currentYear || 1042)) {
+      return {
+        won: false,
+        summary: `${holding.name} is bound by a post-war contest settlement until ${holding.contestCooldownUntilYear} AC.`,
+      };
+    }
     const defender = w.characters.find((c) => c.id === holding.ownerId);
     if (!defender || defender.id === attacker.id) return { won: false, summary: 'Invalid defender.' };
     if (!(w.burgs || []).some((b) => b.stateId === attacker.realmId)) {
