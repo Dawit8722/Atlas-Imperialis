@@ -23,6 +23,7 @@ import { stepAiDeliberationMonthly } from './ai/deliberationPlanner';
 import { stepAiTheoryOfMindMonthly } from './ai/theoryOfMindEngine';
 import { CarryingCapacityEngine } from './carryingCapacityEngine';
 import { compactLongDead } from './v17/characterCompaction';
+import { stepFactionAttainder } from './control/factionAttainder';
 import { applyDevelopmentGovernor } from './control/devGovernor';
 import { stepEpidemicSirMonthly } from './dynamics/epidemicSirEngine';
 import {
@@ -1299,6 +1300,7 @@ export function advanceTimelineMonths(
       }
       if (tickMonth % 3 === 1) {
         stepDelegatedCouncilPortfolios(newState);
+        stepFactionAttainder(newState);
         stepAutonomousJustice(newState, { idx: tickIdx, onKillCharacter: killCharacter });
       }
       const nextMonth = (tickMonth - 1) % 12;

@@ -725,9 +725,14 @@ function pickBestUpgradeSlotForBurg(
   if (!hasMilitaryThreat && queued.length > 0) {
     const curYear = w.currentYear || 1042;
     const newestStart = queued.reduce((m, q) => Math.max(m, q.startedYear || 0), 0);
+    const topTier = Object.values(burg.buildingSlots || {}).reduce(
+      (m, s) => Math.max(m, s?.level || 0),
+      0
+    );
     const cooldown =
       DEV_GOVERNOR.cooldownBase +
-      Math.floor((burg.developmentLevel || 0) / DEV_GOVERNOR.cooldownDevStep);
+      Math.floor((burg.developmentLevel || 0) / DEV_GOVERNOR.cooldownDevStep) +
+      Math.max(0, topTier - 2) * 2;
     if (curYear - newestStart < cooldown) return null;
   }
 

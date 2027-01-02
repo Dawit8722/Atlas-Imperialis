@@ -3132,12 +3132,13 @@ export function estimateBuildingConstructionMonths(
     /wonder|monument|cathedral|grand_palace|citadel/i.test(slotDef.id);
   let baseMonths = 8;
   if (isWonder) {
-    // Grand Projects & Monuments take realistic medieval timelines: 4 to 12 years
-    const wonderByLvl: Record<number, number> = { 1: 48, 2: 72, 3: 108, 4: 144 };
-    baseMonths = wonderByLvl[nextLevelNum] || Math.min(180, 48 + (nextLevelNum - 1) * 32);
+    // SLOW-BUILD: wonders span reigns, not administrations (~2.3x per tier).
+    const wonderByLvl: Record<number, number> = { 1: 72, 2: 132, 3: 228, 4: 360, 5: 540 };
+    baseMonths = wonderByLvl[nextLevelNum] || Math.min(600, Math.round(72 * Math.pow(1.7, nextLevelNum - 1)));
   } else {
-    const levelBase: Record<number, number> = { 1: 7, 2: 14, 3: 24, 4: 40 };
-    baseMonths = levelBase[nextLevelNum] || 12 + nextLevelNum * 12;
+    // ~2.3x duration per tier: L1 a season, L3 four years, L4 a decade, L5 a generation.
+    const levelBase: Record<number, number> = { 1: 8, 2: 20, 3: 48, 4: 108, 5: 228 };
+    baseMonths = levelBase[nextLevelNum] || Math.round(8 * Math.pow(2.3, nextLevelNum - 1));
     if (slotDef.category === 'military' || slotDef.category === 'maritime') {
       baseMonths = Math.round(baseMonths * 1.25);
     } else if (slotDef.category === 'ecclesiastical') {
@@ -3145,7 +3146,8 @@ export function estimateBuildingConstructionMonths(
     }
   }
   const dev = burg.developmentLevel ?? 15;
-  const devSpeedMult = dev >= 60 ? 0.85 : dev >= 35 ? 0.92 : 1.05;
+  // Wealth no longer buys speed: dense cities run *harder* works, not faster ones.
+  const devSpeedMult = dev >= 80 ? 1.25 : dev >= 60 ? 1.1 : 1.0;
   const devastationSlowMult =
     (burg.devastation || 0) >= 40 ? 1.35 : (burg.devastation || 0) >= 20 ? 1.15 : 1.0;
   const market = world?.economy?.burgMarkets?.[burg.id];
@@ -3153,7 +3155,7 @@ export function estimateBuildingConstructionMonths(
     (market?.markets?.Stone?.stockpile || 0) >= 15 &&
     (market?.markets?.['Bricks & Mortar']?.stockpile || 0) >= 8;
   const matBonus = hasMasonMaterials ? 0.9 : 1.0;
-  const minMonths = isWonder ? 48 : 4;
+  const minMonths = isWonder ? 72 : 6;
   return Math.max(minMonths, Math.round(baseMonths * devSpeedMult * devastationSlowMult * matBonus));
 }
 
@@ -3207,6 +3209,33 @@ export function constructOrUpgradeBespokeSlot(
       success: false,
       message: `${activeSameSlot.name} is already under construction in ${burg.name} (${activeSameSlot.monthsRemaining} mo remaining).`,
     };
+  }
+
+  // COUNTY WORKS CAP: at most one active settlement development per county at a
+  // time — masons, timberwrights and coin are county-scale resources, so three
+  // towns in one shire cannot raise cathedrals simultaneously.
+  const countyId = burg.countyId;
+  if (countyId) {
+    let busyBurg: Burg | undefined;
+    let busyProj: ConstructionProject | undefined;
+    for (const b of world.burgs || []) {
+      if (b.countyId !== countyId) continue;
+      const q = (b.constructionQueue || []).find(
+        (p) => (p.kind === 'building' || p.kind === 'grand_project') && p.monthsRemaining > 0
+      );
+      if (q) {
+        busyBurg = b;
+        busyProj = q;
+        break;
+      }
+    }
+    if (busyBurg && busyProj) {
+      const countyName = world.counties?.find((c) => c.id === countyId)?.name || 'this county';
+      return {
+        success: false,
+        message: `County works cap: ${busyBurg.name} is already raising ${busyProj.name} (${Math.ceil(busyProj.monthsRemaining)} mo left). Only one development may proceed in ${countyName} at a time.`,
+      };
+    }
   }
 
   // Evaluate local market commodity availability + 1.45x import surcharge for missing goods
@@ -3380,6 +3409,9 @@ function finalizeBuildingProject(burg: Burg, proj: ConstructionProject, world: W
   const curDevExact = burg.developmentLevel ?? 15;
   const devGain = proj.devGain ?? Math.round((0.75 + nextLevelNum * 0.35) * 10) / 10;
   burg.developmentLevel = Math.min(100, Math.round((curDevExact + devGain) * 10) / 10);
+  // Completed works are earned dev, not organic drift: exempt from the governor
+  // clamp or the year-end pass silently erases the +Dev the chronicle announced.
+  burg.builtDevThisYear = Math.round(((burg.builtDevThisYear || 0) + devGain) * 10) / 10;
 
   if (proj.carryingCapBonus) {
     burg.carryingCapacity = Math.round((burg.carryingCapacity || 8000) + proj.carryingCapBonus * 0.55);
@@ -3499,10 +3531,15 @@ export function stepConstructionQueues(world: WorldState, monthsDelta: number = 
         remaining.push(proj);
         continue;
       }
-      proj.pausedReason = undefined;
-      const effectiveProgress =
-        (burg.devastation || 0) >= 45 ? stepM * 0.7 : blockaded ? stepM * 0.8 : stepM;
-      proj.monthsRemaining = Math.max(0, Math.round((proj.monthsRemaining - effectiveProgress) * 10) / 10);
+    proj.pausedReason = undefined;
+    // SLOW-BUILD: a shrunken workforce cannot man the scaffolds — post-plague
+    // labor scarcity stretches every active project proportionally (floor 25%).
+    const laborDrag = 1 / Math.max(1, burg.laborScarcityMult || 1);
+    const effectiveProgress = Math.max(
+      stepM * 0.25,
+      ((burg.devastation || 0) >= 45 ? stepM * 0.7 : blockaded ? stepM * 0.8 : stepM) * laborDrag
+    );
+    proj.monthsRemaining = Math.max(0, Math.round((proj.monthsRemaining - effectiveProgress) * 10) / 10);
       proj.progressPct = Math.min(
         100,
         Math.round(((proj.totalMonths - proj.monthsRemaining) / Math.max(1, proj.totalMonths)) * 100)

@@ -108,9 +108,17 @@ for (let y = 1; y <= TOTAL_YEARS; y++) {
 }
 
 const elapsedMs = Date.now() - t0;
+let fastHighTier = 0;
+for (const ev of world.canonicalLedger || []) {
+  const d = ev.description || '';
+  const yrs = /After (\d+(?:\.\d+)?) years of labor/.exec(d);
+  const lvl = /Lvl ([45])\) stood complete/.exec(d);
+  if (yrs && lvl && Number(yrs[1]) < 8) fastHighTier++;
+}
 const summary = {
   startYear,
   endYear: world.currentYear,
+  fastHighTierCompletions: fastHighTier,
   yearsSimulated: TOTAL_YEARS,
   elapsedSeconds: Math.round(elapsedMs / 100) / 10,
   realms: world.realms.length,
@@ -126,7 +134,11 @@ const summary = {
   orphanSiegeIssues,
   nanIssues,
 };
-
+let fastGrandWorks = 0;
+for (const ev of world.canonicalLedger || []) {
+  const m = /After (\d+(?:\.\d+)?) years of labor/.exec(ev.description || '');
+  if (m && Number(m[1]) < 5) fastGrandWorks++;
+}
 console.log('SOAK COMPLETE', summary);
 
 if (warningCount > 0 || fiscalFailures > 0 || bridgeFailures > 0 || orphanSiegeIssues > 0 || nanIssues > 0) {

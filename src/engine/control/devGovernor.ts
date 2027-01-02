@@ -23,7 +23,8 @@ export function applyDevelopmentGovernor(world: WorldState): number {
     const dev = b.developmentLevel ?? 0;
     const baseline = b.devGovernorBaseline ?? dev;
     const decree = b.decreeDevThisYear || 0;
-    const organic = dev - baseline - decree;
+    const built = b.builtDevThisYear || 0;
+    const organic = dev - baseline - decree - built;
 
     // Recovery allowance: rebuilding lost Dev is not new development.
     const recovering =
@@ -33,11 +34,12 @@ export function applyDevelopmentGovernor(world: WorldState): number {
     const cap = maxAnnualDevGain(baseline) + (recovering ? 1.2 : 0);
 
     if (organic > cap) {
-      b.developmentLevel = Math.round((baseline + decree + cap) * 100) / 100;
+      b.developmentLevel = Math.round((baseline + decree + built + cap) * 100) / 100;
       clamped++;
     }
     b.devGovernorBaseline = b.developmentLevel ?? 0;
     b.decreeDevThisYear = 0;
+    b.builtDevThisYear = 0;
   }
   return clamped;
 }

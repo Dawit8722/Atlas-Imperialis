@@ -715,6 +715,8 @@ export interface Burg {
   devGovernorBaseline?: number;
   /** Dev added by player decrees this year (exempt from the organic cap). */
   decreeDevThisYear?: number;
+  /** Dev added by completed construction this year (exempt from the organic cap). */
+  builtDevThisYear?: number;
 }
 
 export type ConstructionProjectKind = 'building' | 'ship' | 'rebuild' | 'grand_project';
